@@ -75,6 +75,12 @@ namespace actionet {
         BackedDenseMatrixOperator(BackedDenseMatrixOperator&& other) noexcept;
         BackedDenseMatrixOperator& operator=(BackedDenseMatrixOperator&& other) noexcept;
 
+        /// @brief Close all HDF5 identifiers before object destruction.
+        ///
+        /// Idempotent so a language binding can enforce scoped ownership even
+        /// when its wrapper object remains referenced after the scope exits.
+        void close() { close_handles_(); }
+
         arma::uword rows() const override { return n_obs_; }  // rows = cells (obs)
         arma::uword cols() const override { return n_var_; }  // cols = genes (var)
 
