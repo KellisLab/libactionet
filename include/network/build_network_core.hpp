@@ -37,21 +37,28 @@ namespace actionet {
 
     /// Parameters for the core kNN graph builder.
     /// Mirrors the public buildNetwork() parameter set exactly.
+    ///
+    /// HNSW parameters (M, ef_construction, ef) use 0 to mean "auto"; negative
+    /// values are rejected.  Resolution, where kNN = min(n-1, 5*round(sqrt(n)))
+    /// is the k*nn adaptive query size:
+    ///
+    ///   M                 auto = 16 (both algorithms); explicit values must be >= 2.
+    ///   algorithm="knn"   ef_construction auto = max(200, 4*k)
+    ///                     ef              auto = max(200, 5*k)
+    ///                     Explicit values are used as given.
+    ///   algorithm="k*nn"  ef_construction auto = max(200, kNN)
+    ///                     ef              auto = max(200, kNN)
+    ///                     Explicit values are floored at kNN: the adaptive search
+    ///                     radius grows to O(sqrt(N)) and a lower value would
+    ///                     degrade recall at the required query sizes.
     struct BuildNetworkParams {
         std::string algorithm        = "k*nn"; ///< "k*nn" or "knn"
         std::string distance_metric  = "jsd";  ///< "jsd", "l2", or "ip"
         double      density          = 1.0;
         int         thread_no        = 0;
-        double      M                = 16;
-        /// For algorithm="k*nn": effective ef_construction is max(ef_construction, kNN)
-        /// because the adaptive search radius grows to O(sqrt(N)) and a lower value
-        /// would degrade recall at the required query sizes.  User-supplied values
-        /// larger than kNN are respected, which can change graph topology relative
-        /// to older releases that always forced ef_construction = kNN.
-        double      ef_construction  = 200;
-        /// For algorithm="k*nn": effective ef is max(ef, kNN) for the same reason.
-        /// Larger user-supplied values are preserved instead of being discarded.
-        double      ef               = 200;
+        double      M                = 0;      ///< 0 = auto
+        double      ef_construction  = 0;      ///< 0 = auto
+        double      ef               = 0;      ///< 0 = auto
         bool        mutual_edges_only = true;
         int         k                = 10;     ///< Used only for algorithm="knn"
     };

@@ -88,16 +88,14 @@ inline int checked_hnsw_dim(std::size_t dim) {
     return static_cast<int>(dim);
 }
 
-inline std::size_t compute_hnsw_storage_dim(std::size_t dim, double M) {
+inline std::size_t compute_hnsw_storage_dim(std::size_t dim, std::size_t M) {
     constexpr std::size_t label_align = alignof(hnswlib::labeltype);
     constexpr std::size_t float_align = alignof(float);
     if (label_align <= float_align) {
         return dim;
     }
 
-    const std::size_t hnsw_m = (M <= 10000.0)
-        ? static_cast<std::size_t>(M)
-        : static_cast<std::size_t>(10000);
+    const std::size_t hnsw_m = std::min<std::size_t>(M, 10000);
     const std::size_t size_links_level0 =
         (hnsw_m * 2U) * sizeof(hnswlib::tableint) + sizeof(hnswlib::linklistsizeint);
     const std::size_t record_size = size_links_level0 + dim * sizeof(float);
@@ -210,6 +208,59 @@ inline std::size_t compute_kstar_knn(std::size_t n) {
     }
     const auto heuristic = static_cast<std::size_t>(5.0 * std::round(std::sqrt(static_cast<double>(n))));
     return std::min(n - 1, heuristic);
+}
+
+// ---------------------------------------------------------------------------
+// HNSW parameter resolution.  See BuildNetworkParams for the documented rules;
+// 0 means "auto" for M, ef_construction, and ef.
+// ---------------------------------------------------------------------------
+constexpr std::size_t kDefaultHnswM  = 16;
+constexpr std::size_t kMinHnswEf     = 200;
+constexpr std::size_t kKnnEfcPerK    = 4;
+constexpr std::size_t kKnnEfPerK     = 5;
+
+struct ResolvedHnswParams {
+    std::size_t M;
+    std::size_t ef_construction;
+    std::size_t ef;
+};
+
+// Returns 0 for "auto"; throws on negative, non-finite, or non-integral input.
+inline std::size_t checked_hnsw_param(double value, const char* name) {
+    if (!std::isfinite(value) || value < 0.0) {
+        throw std::runtime_error(std::string(name) + " must be a non-negative integer (0 = auto)");
+    }
+    if (std::floor(value) != value) {
+        throw std::runtime_error(std::string(name) + " must be an integer");
+    }
+    if (value > static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::runtime_error(std::string(name) + " exceeds the supported HNSW range");
+    }
+    return static_cast<std::size_t>(value);
+}
+
+inline ResolvedHnswParams resolve_hnsw_params(const actionet::BuildNetworkParams& p, std::size_t n) {
+    ResolvedHnswParams r{};
+    r.M = checked_hnsw_param(p.M, "M");
+    r.ef_construction = checked_hnsw_param(p.ef_construction, "ef_construction");
+    r.ef = checked_hnsw_param(p.ef, "ef");
+
+    if (r.M == 0) {
+        r.M = kDefaultHnswM;
+    } else if (r.M < 2) {
+        throw std::runtime_error("M must be at least 2");
+    }
+
+    if (p.algorithm == "k*nn") {
+        const std::size_t kNN = compute_kstar_knn(n);
+        r.ef_construction = std::max(r.ef_construction == 0 ? kMinHnswEf : r.ef_construction, kNN);
+        r.ef              = std::max(r.ef == 0 ? kMinHnswEf : r.ef, kNN);
+    } else {
+        const auto k = static_cast<std::size_t>(std::max(p.k, 0));
+        if (r.ef_construction == 0) r.ef_construction = std::max(kMinHnswEf, kKnnEfcPerK * k);
+        if (r.ef == 0)              r.ef              = std::max(kMinHnswEf, kKnnEfPerK * k);
+    }
+    return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -484,9 +535,11 @@ static actionet::CSRGraph
 buildNetworkCore_KstarNN(const float*                        X,
                          std::size_t                         n,
                          std::size_t                         dim,
-                         const actionet::BuildNetworkParams& p)
+                         const actionet::BuildNetworkParams& p,
+                         const ResolvedHnswParams&           h)
 {
-    stdout_printf("Building adaptive network (density = %.2f)\n", p.density);
+    stdout_printf("Building adaptive network (density = %.2f, M = %zu, ef_construction = %zu, ef = %zu)\n",
+                  p.density, h.M, h.ef_construction, h.ef);
     FLUSH;
 
     if (p.density <= 0.0) {
@@ -502,18 +555,11 @@ buildNetworkCore_KstarNN(const float*                        X,
 
     const double LC     = 1.0 / p.density;
     const auto   kNN    = compute_kstar_knn(n);
-    // ef and ef_construction are floored at kNN: the adaptive search radius
-    // grows to O(sqrt(N)) and a smaller value would degrade recall.
-    // Larger user-supplied values are also respected; this is intentional and
-    // can change graph topology relative to older releases that always forced
-    // both values to kNN.
-    const double ef_c   = std::max(p.ef_construction, static_cast<double>(kNN));
-    const double ef_q   = std::max(p.ef,               static_cast<double>(kNN));
 
     const bool   jsd    = (p.distance_metric == "jsd");
     const int    threads_use = checked_hnsw_threads(n, p.thread_no);
     const auto   n_ll   = static_cast<long long>(n);
-    const auto   hnsw_dim = compute_hnsw_storage_dim(dim, p.M);
+    const auto   hnsw_dim = compute_hnsw_storage_dim(dim, h.M);
 
     ContiguousFloat32Reader reader(X, n, dim, hnsw_dim, jsd);
 
@@ -524,8 +570,9 @@ buildNetworkCore_KstarNN(const float*                        X,
     stdout_printf("\tBuilding index ... ");
     FLUSH;
 
-    auto idx_kstar = actionet::makeHnswIndex(p.distance_metric, n, checked_hnsw_dim(reader.dim()), p.M, ef_c);
-    idx_kstar.hnsw->setEf(ef_q);
+    auto idx_kstar = actionet::makeHnswIndex(p.distance_metric, n, checked_hnsw_dim(reader.dim()),
+                                             h.M, h.ef_construction);
+    idx_kstar.hnsw->setEf(h.ef);
 
     // Each thread uses its own row_buf scratch for load_row().
     #pragma omp parallel num_threads(threads_use)
@@ -687,9 +734,11 @@ static actionet::CSRGraph
 buildNetworkCore_KNN(const float*                        X,
                      std::size_t                         n,
                      std::size_t                         dim,
-                     const actionet::BuildNetworkParams& p)
+                     const actionet::BuildNetworkParams& p,
+                     const ResolvedHnswParams&           h)
 {
-    stdout_printf("Building fixed-degree network (k = %d)\n", p.k);
+    stdout_printf("Building fixed-degree network (k = %d, M = %zu, ef_construction = %zu, ef = %zu)\n",
+                  p.k, h.M, h.ef_construction, h.ef);
     FLUSH;
 
     if (p.k < 0) {
@@ -705,7 +754,7 @@ buildNetworkCore_KNN(const float*                        X,
     const bool jsd         = (p.distance_metric == "jsd");
     const int  threads_use = checked_hnsw_threads(n, p.thread_no);
     const auto n_ll        = static_cast<long long>(n);
-    const auto hnsw_dim    = compute_hnsw_storage_dim(dim, p.M);
+    const auto hnsw_dim    = compute_hnsw_storage_dim(dim, h.M);
 
     ContiguousFloat32Reader reader(X, n, dim, hnsw_dim, jsd);
 
@@ -713,8 +762,8 @@ buildNetworkCore_KNN(const float*                        X,
     FLUSH;
 
     auto idx_knn = actionet::makeHnswIndex(p.distance_metric, n, checked_hnsw_dim(reader.dim()),
-                                  p.M, p.ef_construction);
-    idx_knn.hnsw->setEf(p.ef);
+                                  h.M, h.ef_construction);
+    idx_knn.hnsw->setEf(h.ef);
 
     {
     PhaseTimer _t("knn:index_build");
@@ -851,10 +900,12 @@ CSRGraph buildNetworkCore(const float*              X,
         throw std::runtime_error("buildNetworkCore received a null data pointer");
     }
 
+    const ResolvedHnswParams hnsw = resolve_hnsw_params(params, n_points);
+
     if (params.algorithm == "k*nn") {
-        return buildNetworkCore_KstarNN(X, n_points, dim, params);
+        return buildNetworkCore_KstarNN(X, n_points, dim, params, hnsw);
     }
-    return buildNetworkCore_KNN(X, n_points, dim, params);
+    return buildNetworkCore_KNN(X, n_points, dim, params, hnsw);
 }
 
 arma::sp_mat armaSpMatFromCSR(const CSRGraph& g)

@@ -45,8 +45,8 @@ inline HnswIndex
 makeHnswIndex(const std::string& distance_metric,
               std::size_t        max_elements,
               int                dim,
-              double             M,
-              double             ef_construction) {
+              std::size_t        M,
+              std::size_t        ef_construction) {
     HnswIndex idx;
     idx.space = makeHnswSpace(distance_metric, dim);
     idx.hnsw  = new hnswlib::HierarchicalNSW<float>(idx.space, max_elements, M, ef_construction);
