@@ -1,4 +1,5 @@
 #include "decomposition/orthogonalization.hpp"
+#include "decomposition/matrix_operator.hpp"
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
 #include <cmath>
@@ -65,65 +66,52 @@ namespace {
         return out;
     }
 
-    // Threshold below which classical Gram-Schmidt is faster than LAPACK QR for
-    // orthonormalising the (rows × c) batch / basal subspace matrix `Z`.  At
-    // very small c the LAPACK dispatch overhead dominates the actual flops.
-    // Mirrors the threshold used in perturbedSVD; see svd_main.cpp.
-    static constexpr arma::uword ORTHOG_SMALL_C_THRESHOLD = 16;
-
-    // Replace `Z` (rows × c) with an orthonormal basis for its column space.
-    // Picks the cheaper of classical Gram-Schmidt (small c) and Householder QR
-    // (large c).  Modifies `Z` in place.
-    inline void orthonormalize_columns_(arma::mat& Z) {
-        if (Z.n_cols == 0) return;
-        if (Z.n_cols <= ORTHOG_SMALL_C_THRESHOLD) {
-            actionet::gram_schmidt(Z);
-        } else {
-            arma::mat Q_orth, R_unused;
-            arma::qr_econ(Q_orth, R_unused, Z);
-            Z = std::move(Q_orth);
+    // Orthonormal basis of the gene-space directions the kernel no longer carries: every
+    // column of the accumulated history A (for reduce_kernel output, the gene-mean
+    // direction and the all-ones vector) plus the all-ones vector removed by row-centering.
+    arma::mat prior_gene_basis_(const actionet::KernelReductionResult& reduction) {
+        const arma::uword n_genes = reduction.U.n_rows;
+        arma::mat prior = arma::ones<arma::mat>(n_genes, 1);
+        if (reduction.A.n_elem != 0) {
+            prior = arma::join_rows(reduction.A, prior);
         }
+        return actionet::orthonormal_basis(prior);
     }
 
-    actionet::PerturbedSVDResult deflate_reduction_struct_(const actionet::SVDResult& svd,
-                                                           const actionet::PerturbedSVDResult* prior,
-                                                           const arma::mat& A,
-                                                           const arma::mat& B) {
-        if (A.n_rows != svd.V.n_rows) {
-            throw std::runtime_error("orthogonalization: gene-space perturbation rows must match reduction U rows (genes)");
+    // Orthonormal basis for span(Z_raw) after projecting out the prior gene-space
+    // directions. Projecting first guarantees K * Z == S * Z for the current kernel K, so
+    // the deflation never re-removes a direction (re-removing the gene-mean direction
+    // reflects it back into the embedding) and never breaks row-centering, which makes
+    // the former intercept augmentation identically zero.
+    arma::mat correction_basis_(const arma::mat& Z_raw, const arma::mat& prior) {
+        const double ref_norm = actionet::max_column_norm(Z_raw);
+        arma::mat Z = Z_raw;
+        for (int pass = 0; pass < 2; ++pass) {
+            Z -= prior * (prior.t() * Z);
         }
-        if (B.n_rows != svd.U.n_rows) {
-            throw std::runtime_error("orthogonalization: cell-space perturbation rows must match S_r rows (cells)");
-        }
-        if (A.n_cols != B.n_cols) {
-            throw std::runtime_error("orthogonalization: gene-space and cell-space perturbation column counts must match");
-        }
-
-        arma::vec mu_A = arma::vec(arma::trans(arma::mean(A, 0)));
-        arma::vec mu = B * mu_A;
-
-        arma::mat A_aug = arma::join_rows(arma::ones(A.n_rows), A);   // genes x (q + 1)
-        arma::mat B_aug = arma::join_rows(-mu, B);                    // cells x (q + 1)
-
-        // perturbedSVD expects (left / row-space, right / col-space).
-        return actionet::perturbedSVD(svd, B_aug, A_aug, prior);
+        Z = actionet::orthonormal_basis(Z, ref_norm);
+        Z -= prior * (prior.t() * Z);
+        return actionet::orthonormal_basis(Z);
     }
 
-    // Deflate a public-layout reduction field {S_r, sigma, U, A, B} against perturbation
-    // matrices `A` (genes x q) and `B` (cells x q).  Only used from the field-based
-    // orthogonalize* overloads below.
-    arma::field<arma::mat> deflate_reduction_field_(arma::field<arma::mat>& reduction_results,
-                                                    const arma::mat& A, const arma::mat& B) {
-        stdout_printf("\tDeflating reduction ... ");
+    // Shared body for every orthogonalize* entry point. Callers supply the raw gene-space
+    // subspace (S' * design for batch correction, the basal profile for basal correction);
+    // the deflation adds the rank-q update -(S Z) Z' to the reduction.
+    actionet::KernelReductionResult orthogonalize_core_(const actionet::MatrixOperator& S,
+                                                        const actionet::KernelReductionResult& reduction,
+                                                        const arma::mat& Z_raw,
+                                                        const char* label) {
+        stdout_printf("Orthogonalizing %s:\n", label);
         FLUSH;
 
-        if (reduction_results.n_elem != 5) {
-            throw std::runtime_error("deflateReduction: expected reduction field layout {S_r, sigma, U, A, B}");
+        if (Z_raw.n_rows != reduction.U.n_rows || Z_raw.n_rows != S.cols()) {
+            throw std::runtime_error("orthogonalization: correction subspace rows must match the number of genes");
+        }
+        if (reduction.S_r.n_rows != S.rows()) {
+            throw std::runtime_error("orthogonalization: S_r rows must match the number of cells");
         }
 
-        actionet::KernelReductionResult reduction = actionet::kernelResultFromField(reduction_results);
         actionet::SVDResult svd = svd_from_reduction_(reduction);
-
         actionet::PerturbedSVDResult prior_buf;
         const actionet::PerturbedSVDResult* prior_ptr = nullptr;
         if (has_prior_history_(reduction)) {
@@ -131,49 +119,61 @@ namespace {
             prior_ptr = &prior_buf;
         }
 
-        actionet::PerturbedSVDResult perturbed = deflate_reduction_struct_(svd, prior_ptr, A, B);
+        arma::mat Z = correction_basis_(Z_raw, prior_gene_basis_(reduction));
+        stdout_printf("\tCorrection rank: %llu of %llu requested directions\n",
+                      static_cast<unsigned long long>(Z.n_cols),
+                      static_cast<unsigned long long>(Z_raw.n_cols));
+        if (Z.n_cols == 0) {
+            stdout_printf("\tNo directions remain outside the prior perturbation terms; reduction unchanged.\n");
+            FLUSH;
+            return reduction;
+        }
+
+        // B = -(S * Z): cells x q
+        arma::mat B;
+        S.matmat(Z, B);
+        B *= -1.0;
+
+        stdout_printf("\tDeflating reduction ... ");
+        FLUSH;
+        // perturbedSVD expects (left / row-space = cells, right / col-space = genes).
+        actionet::PerturbedSVDResult result = actionet::perturbedSVD(svd, B, Z, prior_ptr);
         stdout_printf("done\n");
         FLUSH;
 
-        return actionet::kernelFieldFromResult(reduction_from_perturbed_(perturbed));
+        return reduction_from_perturbed_(result);
     }
+
+    arma::field<arma::mat> orthogonalize_field_(const actionet::MatrixOperator& S,
+                                                arma::field<arma::mat>& reduction_results,
+                                                const arma::mat& Z_raw,
+                                                const char* label) {
+        if (reduction_results.n_elem != 5) {
+            throw std::runtime_error("orthogonalization: expected reduction field layout {S_r, sigma, U, A, B}");
+        }
+        actionet::KernelReductionResult reduction = actionet::kernelResultFromField(reduction_results);
+        return actionet::kernelFieldFromResult(orthogonalize_core_(S, reduction, Z_raw, label));
+    }
+
+    void check_design_rows_(arma::uword design_rows, arma::uword n_cells) {
+        if (design_rows != n_cells) {
+            throw std::runtime_error("orthogonalizeBatchEffect: design rows must match the number of cells");
+        }
+    }
+
+    actionet::DenseMatrixOperator as_operator_(const arma::mat& S) { return actionet::DenseMatrixOperator(S); }
+    actionet::SparseMatrixOperator as_operator_(const arma::sp_mat& S) { return actionet::SparseMatrixOperator(S); }
 } // namespace
 
 namespace actionet {
 
-    namespace {
-        // Shared body for the in-memory templated orthogonalize* variants.
-        // The only difference between batch and basal is how the initial
-        // subspace @c Z is constructed: batch uses @c S.t() * design, basal
-        // uses @c basal_state directly. After orthonormalisation the flow
-        // is identical (A = Z, B = -S*Z, deflate).
-        template <typename T>
-        arma::field<arma::mat> orthogonalize_common_(T& S,
-                                                     arma::field<arma::mat>& reduction_results,
-                                                     arma::mat&& Z_init,
-                                                     const char* label) {
-            stdout_printf("Orthogonalizing %s:\n", label);
-            FLUSH;
-
-            arma::mat Z = std::move(Z_init);
-            orthonormalize_columns_(Z);
-
-            // S is cells x genes.  B = -(S * Z): (cells x genes)(genes x q) = cells x q
-            arma::mat A = Z;
-            arma::mat B = arma::mat(S * Z);
-            B *= -1.0;
-
-            arma::field<arma::mat> perturbed_SVD = deflate_reduction_field_(reduction_results, A, B);
-            FLUSH;
-            return perturbed_SVD;
-        }
-    } // namespace
-
-template <typename T>
-arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& reduction_results, arma::mat& design) {
-    // Z = S.t() * design: (cells x genes)' * (cells x q) = genes x q
-    return orthogonalize_common_(S, reduction_results, arma::mat(S.t() * design), "batch effect");
-}
+    template <typename T>
+    arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& reduction_results, arma::mat& design) {
+        check_design_rows_(design.n_rows, S.n_rows);
+        // Z = S.t() * design: (cells x genes)' * (cells x q) = genes x q
+        arma::mat Z_raw = arma::mat(S.t() * design);
+        return orthogonalize_field_(as_operator_(S), reduction_results, Z_raw, "batch effect");
+    }
 
     template arma::field<arma::mat>
         orthogonalizeBatchEffect<arma::mat>(arma::mat& S, arma::field<arma::mat>& SVD_results, arma::mat& design);
@@ -185,7 +185,7 @@ arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& re
     template <typename T>
     arma::field<arma::mat> orthogonalizeBasal(T& S, arma::field<arma::mat>& reduction_results,
                                               arma::mat& basal_state) {
-        return orthogonalize_common_(S, reduction_results, arma::mat(basal_state), "basal");
+        return orthogonalize_field_(as_operator_(S), reduction_results, basal_state, "basal");
     }
 
     template arma::field<arma::mat>
@@ -202,9 +202,6 @@ arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& re
         const arma::Col<arma::sword>& batch_labels,
         arma::uword n_batches) {
 
-        stdout_printf("Orthogonalizing batch effect (sparse one-hot fast path):\n");
-        FLUSH;
-
         const arma::uword n_cells = S.n_rows;
         const arma::uword n_genes = S.n_cols;
         if (batch_labels.n_elem != n_cells) {
@@ -216,10 +213,8 @@ arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& re
                 "orthogonalizeBatchEffect_sparse_labels: n_batches must be positive");
         }
 
-        // Pass 1: build Z = S' * D  (genes × n_batches) directly from the CSC
-        // nonzeros of S.  S is stored cells × genes, so iterating in column-major
-        // order gives column = gene, row = cell.  Each nonzero v at (cell i, gene j)
-        // contributes v to Z(j, label(i)).  Cells with negative labels are skipped.
+        // Z = S' * D (genes × n_batches) from one pass over the CSC nonzeros of S
+        // (column = gene, row = cell). Cells with negative labels are skipped.
         arma::mat Z(n_genes, n_batches, arma::fill::zeros);
         for (auto it = S.begin(); it != S.end(); ++it) {
             const arma::sword lbl = batch_labels(it.row());
@@ -232,71 +227,22 @@ arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& re
             Z(it.col(), col) += (*it);
         }
 
-        // Orthonormalize Z (genes × n_batches); GS for small c, QR for large.
-        orthonormalize_columns_(Z);
-
-        // B = -(S * Z): cells × n_batches.  Use the standard sparse-dense product;
-        // this is a single pass over the nnz with width = Z.n_cols (after QR,
-        // possibly truncated to rank ≤ n_batches).
-        arma::sp_mat S_ref = S;  // make non-const for templated path
-        arma::mat A = Z;
-        arma::mat B = arma::mat(S_ref * Z);
-        B *= -1.0;
-
-        arma::field<arma::mat> perturbed_SVD = deflate_reduction_field_(reduction_results, A, B);
-        FLUSH;
-        return perturbed_SVD;
+        return orthogonalize_field_(SparseMatrixOperator(S), reduction_results, Z,
+                                    "batch effect (sparse one-hot fast path)");
     }
 
     // ---- Operator-backed orthogonalization ------------------------------------------------
-
-    namespace {
-        // Shared body for operator-backed orthogonalization. Batch initialises
-        // Z via @c S.rmatmat(design, Z); basal initialises Z directly from the
-        // caller-supplied basal_state. The rest (orthonormalise, B = -S*Z,
-        // deflate) is identical.
-        KernelReductionResult orthogonalize_common_op_(const MatrixOperator& S,
-                                                       const KernelReductionResult& reduction,
-                                                       arma::mat&& Z_init,
-                                                       const char* label) {
-            stdout_printf("Orthogonalizing %s (operator):\n", label);
-            FLUSH;
-
-            SVDResult svd = svd_from_reduction_(reduction);
-            PerturbedSVDResult prior_buf;
-            const PerturbedSVDResult* prior_ptr = nullptr;
-            if (has_prior_history_(reduction)) {
-                prior_buf = prior_from_reduction_(reduction);
-                prior_ptr = &prior_buf;
-            }
-
-            arma::mat Z = std::move(Z_init);
-            orthonormalize_columns_(Z);
-
-            // B = -(S * Z): matmat computes S * X -> cells x q
-            arma::mat B;
-            S.matmat(Z, B);
-            B *= -1.0;
-
-            stdout_printf("\tDeflating reduction ... ");
-            FLUSH;
-            PerturbedSVDResult result = deflate_reduction_struct_(svd, prior_ptr, Z, B);
-            stdout_printf("done\n");
-            FLUSH;
-
-            return reduction_from_perturbed_(result);
-        }
-    } // namespace
 
     KernelReductionResult orthogonalizeBatchEffect_Operator(
         const MatrixOperator& S,
         const KernelReductionResult& reduction,
         const arma::mat& design) {
 
+        check_design_rows_(design.n_rows, S.rows());
         // Z = S.t() * design: rmatmat computes S' * X where X is (n_obs x q) -> (n_var x q)
-        arma::mat Z;
-        S.rmatmat(design, Z);
-        return orthogonalize_common_op_(S, reduction, std::move(Z), "batch effect");
+        arma::mat Z_raw;
+        S.rmatmat(design, Z_raw);
+        return orthogonalize_core_(S, reduction, Z_raw, "batch effect (operator)");
     }
 
     KernelReductionResult orthogonalizeBasal_Operator(
@@ -304,7 +250,7 @@ arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& re
         const KernelReductionResult& reduction,
         const arma::mat& basal_state) {
 
-        return orthogonalize_common_op_(S, reduction, arma::mat(basal_state), "basal");
+        return orthogonalize_core_(S, reduction, basal_state, "basal (operator)");
     }
 
 } // namespace actionet

@@ -5,19 +5,29 @@
 #include "libactionet_config.hpp"
 #include "action/reduce_kernel.hpp"
 
+// Every entry point below builds a raw gene-space subspace Z_raw (genes × q) and then:
+//   1. projects Z_raw off span([A, 1]): the accumulated gene-space history A of the
+//      reduction (for reduce_kernel output, the gene-mean direction and the all-ones
+//      vector) plus the all-ones vector removed by row-centering;
+//   2. orthonormalizes the remainder, dropping numerically dependent directions
+//      (rank-deficient designs such as within-group centered one-hots are allowed);
+//   3. deflates the reduction by the rank-q update -(S Z) Z' through perturbedSVD and
+//      appends Z (genes) and -S Z (cells) to the history A / B.
+// Step 1 makes S Z equal to K Z for the current kernel K, so a correction never removes
+// a direction the kernel already excludes. If nothing remains after step 1 the reduction
+// is returned unchanged.
+
 namespace actionet {
 
     /// @brief Orthogonalize a reduced representation against a batch design matrix.
     ///
-    /// AnnData-native orientation (Plan 02): S is cells × genes.
-    ///   Z = orth(S.t() * design)  (genes × q — gene-space projection)
-    ///   B = -(S * Z)              (cells × q — direct product, no extra transpose)
+    /// AnnData-native orientation (Plan 02): S is cells × genes and Z_raw = S.t() * design.
     ///
     /// @tparam T Dense or sparse matrix type.
     /// @param S Original input matrix (cells × genes).
     /// @param reduction_results Reduction field from reduceKernel(), in public
     ///                          Plan 02 layout {S_r, sigma, U, A, B}.
-    /// @param design Batch design matrix (cells × covariates).
+    /// @param design Batch design matrix (cells × covariates). May be rank deficient.
     ///
     /// @return Corrected reduction field in the same public layout.
     template <typename T>
@@ -30,7 +40,7 @@ namespace actionet {
     /// @param S Original input matrix (cells × genes).
     /// @param reduction_results Reduction field from reduceKernel(), in public
     ///                          Plan 02 layout {S_r, sigma, U, A, B}.
-    /// @param basal_state Basal expression vector/matrix (genes × q).
+    /// @param basal_state Basal expression vector/matrix (genes × q), used as Z_raw.
     ///
     /// @return Corrected reduction field in the same public layout.
     template <typename T>
@@ -40,8 +50,8 @@ namespace actionet {
     /// @brief Sparse-matrix fast path for batch correction with one-hot batch labels.
     ///
     /// When the design matrix is one-hot (each cell belongs to exactly one batch),
-    /// `Z = S' * D` can be computed by a single linear pass over the sparse
-    /// nonzeros: each (cell i, gene j, value v) contributes v to Z(j, label(i)).
+    /// `Z_raw = S' * D` can be computed by a single linear pass over the sparse
+    /// nonzeros: each (cell i, gene j, value v) contributes v to Z_raw(j, label(i)).
     /// Cost is O(nnz + g*b), independent of the number of batches `b`,
     /// versus O(nnz * b) for the generic sparse-dense product.
     ///
@@ -64,13 +74,13 @@ namespace actionet {
     ///        using a MatrixOperator for the backed matrix products.
     ///
     /// AnnData-native orientation (Plan 02): S operator is cells × genes.
-    ///   Z = orth(S.rmatmat(design))  (genes × q via S' * design)
-    ///   B = -(S.matmat(Z))           (cells × q via S * Z)
+    ///   Z_raw = S.rmatmat(design)  (genes × q via S' * design)
+    ///   B     = -(S.matmat(Z))     (cells × q via S * Z)
     ///
     /// @param S       Matrix operator (cells × genes, obs × var).
     /// @param reduction Current reduction state from reduceKernel(), in public
     ///                  Plan 02 layout {S_r, sigma, U, A, B}.
-    /// @param design  Batch design matrix (cells × covariates).
+    /// @param design  Batch design matrix (cells × covariates). May be rank deficient.
     ///
     /// @return Updated reduction state in the same public layout.
     KernelReductionResult orthogonalizeBatchEffect_Operator(
@@ -82,8 +92,8 @@ namespace actionet {
     ///        profile using a MatrixOperator for the backed matrix products.
     ///
     /// AnnData-native orientation (Plan 02): S operator is cells × genes.
-    ///   Z = orth(basal_state)   (genes × q)
-    ///   B = -(S.matmat(Z))      (cells × q via S * Z)
+    ///   Z_raw = basal_state        (genes × q)
+    ///   B     = -(S.matmat(Z))     (cells × q via S * Z)
     ///
     /// @param S           Matrix operator (cells × genes, obs × var).
     /// @param reduction   Current reduction state from reduceKernel(), in public

@@ -6,7 +6,43 @@
 namespace actionet {
 
 /// @brief Gram-Schmidt orthogonalization.
+///
+/// Stops at the first column whose residual norm is below the absolute
+/// threshold `1e-4` and zeroes it together with every later column. Callers
+/// that need rank detection should use `orthonormal_basis` or
+/// `orthonormal_factor` instead.
 void gram_schmidt(arma::mat &A);
+
+/// Default relative tolerance below which a direction is treated as numerically dependent.
+constexpr double kRankRelTol = 1e-10;
+
+/// @brief Orthonormal basis for the column space of @p X, dropping dependent directions.
+///
+/// Directions whose singular value is at most `rel_tol * max(ref_norm, sigma_max(X))`
+/// are discarded. Pass the norm of the matrix @p X was derived from as @p ref_norm when
+/// @p X is a residual, so roundoff left after a projection is not mistaken for signal.
+///
+/// @return Matrix with `X.n_rows` rows and one column per retained direction.
+arma::mat orthonormal_basis(const arma::mat& X, double ref_norm = 0.0, double rel_tol = kRankRelTol);
+
+/// @brief Rank-revealing thin factorization `X ≈ Q * R` with `Q` orthonormal or zero by column.
+///
+/// Well-conditioned inputs reproduce the existing kernels bit for bit: classical
+/// Gram-Schmidt with `R = Q' * X` when @p prefer_gram_schmidt is true, Householder
+/// `qr_econ` otherwise. If a column's residual falls below `rel_tol * ref_norm` (or below
+/// the absolute `gram_schmidt` threshold on that path), the factorization falls back to an
+/// SVD that keeps only independent directions; `Q` then carries zero columns and `R` zero
+/// rows for the dropped directions, so both stay `n_rows × c` and `c × c`.
+///
+/// @param X        Input matrix (n_rows × c).
+/// @param ref_norm Scale used for the relative test, typically the largest column norm of
+///                 the matrix @p X was projected from. Non-positive uses the largest column
+///                 norm of @p X.
+void orthonormal_factor(const arma::mat& X, double ref_norm, bool prefer_gram_schmidt,
+                        arma::mat& Q, arma::mat& R, double rel_tol = kRankRelTol);
+
+/// @brief Largest Euclidean column norm of @p X (0 for empty input).
+double max_column_norm(const arma::mat& X);
 
 /// @brief Generate standard normal random matrix.
 arma::mat randNorm(int l, int m, int seed);

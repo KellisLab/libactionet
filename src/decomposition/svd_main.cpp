@@ -120,29 +120,17 @@ namespace actionet {
         // Orthonormalise the residual column space.
         //   - Large c:  Householder QR (LAPACK, Level-3 BLAS) — `qr_econ`.
         //   - Small c:  Classical Gram-Schmidt (tight in-place column loop).
-        // Both produce an orthonormal P; R_P is the upper-triangular part of
-        // P' * A_ortho.  For the GS path we materialise R_P explicitly via a
-        // narrow (c × c) GEMM, which is cheap when c is small.
+        // A residual column that is numerically dependent (e.g. a perturbation
+        // column lying inside span(U)) switches to an SVD factorization that
+        // drops only that direction; P then has zero columns and R_P zero rows.
         arma::mat P, R_P;
-        if (small_c) {
-            P = A_ortho;
-            gram_schmidt(P);
-            R_P = P.t() * A_ortho;          // c × c, exact when GS succeeded
-        } else {
-            arma::qr_econ(P, R_P, A_ortho);
-        }
+        orthonormal_factor(A_ortho, max_column_norm(Apert), small_c, P, R_P);
 
         arma::mat N = V.t() * Bpert;
         arma::mat B_ortho = Bpert - V * N;
 
         arma::mat Q, R_Q;
-        if (small_c) {
-            Q = B_ortho;
-            gram_schmidt(Q);
-            R_Q = Q.t() * B_ortho;
-        } else {
-            arma::qr_econ(Q, R_Q, B_ortho);
-        }
+        orthonormal_factor(B_ortho, max_column_norm(Bpert), small_c, Q, R_Q);
 
         // Assemble the (k + c) × (k + c) inner matrix K block-wise without join_vert/trans:
         //   K = [[Σ + M N',   M R_Q'],
