@@ -36,31 +36,57 @@ For sparse-backed operators, the new controls are:
 
 Behavior:
 
-- If `io_target_chunk_bytes > 0`, that explicit byte budget is used.
+- If `io_target_chunk_bytes > 0`, that explicit byte budget is used. It is
+  not capped.
 - If `io_target_chunk_bytes == 0`, an automatic target is computed from
-  `chunk_size`, sparse structure, and `io_target_chunk_fraction_of_cap`.
+  `chunk_size`, sparse structure, and `io_target_chunk_fraction_of_cap`, and
+  capped at 256 MiB.
+
+The resolved target is readable as `targetChunkNnz()` in C++ and as the
+`target_chunk_nnz` property in Python.
+
+Every streaming pass splits the major axis (rows for CSR, columns for CSC)
+into blocks of at most `chunk_size` entries. A block also ends at the first
+entry that brings its NNZ to `target_chunk_nnz` or above. A block always
+holds at least one major-axis entry, so one entry denser than the target
+still loads whole. The operator products, `rowStats`, CSR column
+extraction, and the backed specificity scans all use this partition.
 
 ## Mathematical relationship
 
 Let:
 
-- `bytes_per_nnz = sizeof(double) + sizeof(uint64_t) = 16`
-- `axis_len = n_obs` for CSR, `n_var` for CSC
-- `mean_nnz_axis = total_nnz / axis_len`
-- `estimated_cap_nnz = chunk_size * mean_nnz_axis`
+- `bytes_per_nnz = sizeof(double) + sizeof(uint64_t) = 16`, the size of one
+  cached value plus its index
+- `mean_nnz_per_obs = total_nnz / n_obs`, for both CSR and CSC
+- `estimated_cap_nnz = chunk_size * mean_nnz_per_obs`
+- `byte_cap = 256 MiB` (the dense operator's default slab budget)
 
 Then auto-targeting uses:
 
-- `target_chunk_nnz = ceil(io_target_chunk_fraction_of_cap * estimated_cap_nnz)`
-- `target_chunk_bytes = ceil(target_chunk_nnz * bytes_per_nnz)`
+- `target_chunk_nnz = min(ceil(io_target_chunk_fraction_of_cap * estimated_cap_nnz), byte_cap / bytes_per_nnz)`
+- `target_chunk_bytes = target_chunk_nnz * bytes_per_nnz`
+
+The budget is in observation-row equivalents for both orientations. A CSC
+major-axis entry is a whole gene column, and its NNZ grows with the cell
+count. Under the old per-axis-entry mean, the CSC target grew with the cell
+count too. An atlas-shaped CSC (1.58M cells, about 195k NNZ per gene) got
+about 8e8 NNZ, a 12.8 GB cache. The CSR target is unchanged below the cap.
+The same matrix gets the same target in either orientation.
 
 Equivalent MB form (sparse cap estimate):
 
-- `estimated_cap_mb ~= chunk_size * mean_nnz_axis * 16 / 2^20`
-- `auto_target_mb ~= io_target_chunk_fraction_of_cap * estimated_cap_mb`
+- `estimated_cap_mb ~= chunk_size * mean_nnz_per_obs * 16 / 2^20`
+- `auto_target_mb ~= min(io_target_chunk_fraction_of_cap * estimated_cap_mb, 256)`
 
 So for a fixed dataset structure, auto target is approximately linear in
-`chunk_size`.
+`chunk_size` until it reaches the 256 MiB cap (`16,777,216` NNZ).
+
+Block boundaries do not change results. Each kernel either accumulates
+per major-axis entry into an output slot that starts at zero, or adds into
+the output in ascending major-axis order. Neither depends on where blocks
+start or end. A different target changes I/O granularity and peak memory,
+not values.
 
 ## Why default fraction is 0.5
 

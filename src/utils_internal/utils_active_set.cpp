@@ -93,8 +93,9 @@ arma::vec activeSet_arma(const arma::mat &M, const arma::vec &b, double lambda2,
     double *pr_UAiB = UAiB.memptr();
 
     // main loop active set
-    int iter = 0;
-    while (iter <= 100 * p) {
+    const long long max_iter = numeric_policy::active_set_max_iterations(p);
+    long long iter = 0;
+    while (iter <= max_iter) {
         ++iter;
         // update of na, NASet, NAMask, xRed, cRed, Gplus, GRedinv, already done
         // now update MRed, gRed, GinvA, Ginvg  (no need to update GRed)
@@ -102,7 +103,8 @@ arma::vec activeSet_arma(const arma::mat &M, const arma::vec &b, double lambda2,
         for (int i = 0; i < na; ++i) {
             // BLAS copy first columns of M to MRed
             small_dense::copy(m, pr_M + m * NASet[i], 1,
-                              pr_MRed + m * i, 1, inline_kernel);
+                              pr_MRed + small_dense::offset(i, m), 1,
+                              inline_kernel);
         }
         // gRed
         for (int i = 0; i < na; ++i) {
@@ -160,13 +162,14 @@ arma::vec activeSet_arma(const arma::mat &M, const arma::vec &b, double lambda2,
                 // Gplus inchange
 
                 // update GRedinv
+                const double *pr_M_min = pr_M + small_dense::offset(indexMin, m);
                 // BLAS UB = MRed.double * M[:, indexMin]
                 small_dense::gemv(true, m, na, 1.0, pr_MRed, m,
-                                  pr_M + indexMin * m, 0.0, pr_UB,
+                                  pr_M_min, 0.0, pr_UB,
                                   inline_kernel);
                 // BLAS UC = M[:,indexMin].double* M[:, indexMin]
-                double UC = small_dense::dot(m, pr_M + indexMin * m, 1,
-                                             pr_M + indexMin * m, 1,
+                double UC = small_dense::dot(m, pr_M_min, 1,
+                                             pr_M_min, 1,
                                              inline_kernel) + lam2sq;
                 // BLAS UAiB = GRedinv * UB
                 small_dense::symv_upper(na, 1.0, pr_GRedinv, L, pr_UB,
@@ -179,9 +182,11 @@ arma::vec activeSet_arma(const arma::mat &M, const arma::vec &b, double lambda2,
                 small_dense::rank_one_update(na, na, USi, pr_UAiB, pr_UAiB,
                                              pr_GRedinv, L, inline_kernel);
                 // copy -UAiB*USi, -UAiB.double*USi, USi to GRedinv
-                small_dense::copy(na, pr_UAiB, 1, pr_GRedinv + na * L, 1,
+                small_dense::copy(na, pr_UAiB, 1,
+                                  pr_GRedinv + small_dense::offset(na, L), 1,
                                   inline_kernel);
-                small_dense::scale(na, -USi, pr_GRedinv + na * L, 1,
+                small_dense::scale(na, -USi,
+                                   pr_GRedinv + small_dense::offset(na, L), 1,
                                    inline_kernel);
                 small_dense::copy(na, pr_UAiB, 1, pr_GRedinv + na, L,
                                   inline_kernel);
@@ -242,16 +247,19 @@ arma::vec activeSet_arma(const arma::mat &M, const arma::vec &b, double lambda2,
                 // downdate GRedinv
                 double UCi = double(1.0) / GRedinv(indexMin, indexMin);
                 // BLAS UB = GRedinv[ALL\indexMin,indexMin]
-                small_dense::copy(na + 1, pr_GRedinv + indexMin * L, 1,
-                                  pr_UB, 1, inline_kernel);
+                small_dense::copy(na + 1,
+                                  pr_GRedinv + small_dense::offset(indexMin, L),
+                                  1, pr_UB, 1, inline_kernel);
                 for (int i = indexMin; i < na; ++i)
                     UB[i] = UB[i + 1];
                 UB[na] = double();
                 // get (GRedinv translated)
                 // column first
                 for (int i = indexMin; i < na; ++i)
-                    small_dense::copy(na + 1, pr_GRedinv + (i + 1) * L, 1,
-                                      pr_GRedinv + i * L, 1, inline_kernel);
+                    small_dense::copy(na + 1,
+                                      pr_GRedinv + small_dense::offset(i + 1, L), 1,
+                                      pr_GRedinv + small_dense::offset(i, L), 1,
+                                      inline_kernel);
                 // row then
                 for (int i = indexMin; i < na; ++i)
                     small_dense::copy(na + 1, pr_GRedinv + i + 1, L,
@@ -348,8 +356,9 @@ arma::vec activeSetS_arma(const arma::mat &M, const arma::vec &b, const arma::ma
     arma::vec UAiB(L);
     double *pr_UAiB = UAiB.memptr();
     // main loop active set
-    int iter = 0;
-    while (iter <= 100 * p) {
+    const long long max_iter = numeric_policy::active_set_max_iterations(p);
+    long long iter = 0;
+    while (iter <= max_iter) {
         ++iter;
         // update of na, NASet, NAMask, xRed, cRed, Gplus, GRedinv, already done
         // now update gRed, GinvA, Ginvg  (no need to update GRed)
@@ -409,8 +418,9 @@ arma::vec activeSetS_arma(const arma::mat &M, const arma::vec &b, const arma::ma
                 cRed[na] = c[indexMin];
                 // Gplus inchange
                 // update MTMRed
-                small_dense::copy(p, pr_G + indexMin * p, 1,
-                                  pr_MTMRed + na * p, 1, inline_kernel);
+                small_dense::copy(p, pr_G + small_dense::offset(indexMin, p), 1,
+                                  pr_MTMRed + small_dense::offset(na, p), 1,
+                                  inline_kernel);
 
                 // update GRedinv
                 // BLAS UB = MRed.double * M[:, indexMin]
@@ -431,9 +441,11 @@ arma::vec activeSetS_arma(const arma::mat &M, const arma::vec &b, const arma::ma
                 small_dense::rank_one_update(na, na, USi, pr_UAiB, pr_UAiB,
                                              pr_GRedinv, L, inline_kernel);
                 // copy -UAiB*USi, -UAiB.double*USi, USi to GRedinv
-                small_dense::copy(na, pr_UAiB, 1, pr_GRedinv + na * L, 1,
+                small_dense::copy(na, pr_UAiB, 1,
+                                  pr_GRedinv + small_dense::offset(na, L), 1,
                                   inline_kernel);
-                small_dense::scale(na, -USi, pr_GRedinv + na * L, 1,
+                small_dense::scale(na, -USi,
+                                   pr_GRedinv + small_dense::offset(na, L), 1,
                                    inline_kernel);
                 small_dense::copy(na, pr_UAiB, 1, pr_GRedinv + na, L,
                                   inline_kernel);
@@ -486,22 +498,26 @@ arma::vec activeSetS_arma(const arma::mat &M, const arma::vec &b, const arma::ma
 
                 // downdate MTMRed
                 for (int i = indexMin; i < na; ++i)
-                    small_dense::copy(p, pr_MTMRed + (i + 1) * p, 1,
-                                      pr_MTMRed + i * p, 1, inline_kernel);
+                    small_dense::copy(p, pr_MTMRed + small_dense::offset(i + 1, p), 1,
+                                      pr_MTMRed + small_dense::offset(i, p), 1,
+                                      inline_kernel);
 
                 // downdate GRedinv
                 double UCi = double(1.0) / GRedinv(indexMin, indexMin);
                 // BLAS UB = GRedinv[ALL\indexMin,indexMin]
-                small_dense::copy(na + 1, pr_GRedinv + indexMin * L, 1,
-                                  pr_UB, 1, inline_kernel);
+                small_dense::copy(na + 1,
+                                  pr_GRedinv + small_dense::offset(indexMin, L),
+                                  1, pr_UB, 1, inline_kernel);
                 for (int i = indexMin; i < na; ++i)
                     UB[i] = UB[i + 1];
                 UB[na] = double();
                 // get (GRedinv translated)
                 // column first
                 for (int i = indexMin; i < na; ++i)
-                    small_dense::copy(na + 1, pr_GRedinv + (i + 1) * L, 1,
-                                      pr_GRedinv + i * L, 1, inline_kernel);
+                    small_dense::copy(na + 1,
+                                      pr_GRedinv + small_dense::offset(i + 1, L), 1,
+                                      pr_GRedinv + small_dense::offset(i, L), 1,
+                                      inline_kernel);
                 // row then
                 for (int i = indexMin; i < na; ++i)
                     small_dense::copy(na + 1, pr_GRedinv + i + 1, L,

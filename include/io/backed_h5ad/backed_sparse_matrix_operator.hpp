@@ -63,18 +63,21 @@ namespace actionet {
                                    //
                                    // Let:
                                    //   bytes_per_nnz = sizeof(double) + sizeof(uint64_t) = 16
-                                   //   mean_nnz_axis = total_nnz / axis_len
-                                   //   estimated_cap_nnz = chunk_size * mean_nnz_axis
+                                   //   mean_nnz_per_obs = total_nnz / n_obs  (CSR and CSC)
+                                   //   estimated_cap_nnz = chunk_size * mean_nnz_per_obs
+                                   //   byte_cap = 256 MiB
                                    //
                                    // Then:
-                                   //   target_chunk_nnz =
-                                   //     ceil(io_target_chunk_fraction_of_cap * estimated_cap_nnz)
+                                   //   target_chunk_nnz = min(
+                                   //     ceil(io_target_chunk_fraction_of_cap * estimated_cap_nnz),
+                                   //     byte_cap / bytes_per_nnz)
                                    //   target_chunk_bytes =
-                                   //     ceil(target_chunk_nnz * bytes_per_nnz)
+                                   //     target_chunk_nnz * bytes_per_nnz
                                    //
                                    // The default (0.5) was chosen from coarse atlas-scale
                                    // benchmarks to retain near-cap throughput while reducing
                                    // peak RSS substantially versus full-cap behavior.
+                                   // An explicit io_target_chunk_bytes is not capped.
                                    double io_target_chunk_fraction_of_cap = 0.5,
                                    int n_threads = 0);
         ~BackedSparseMatrixOperator() override;
@@ -101,6 +104,8 @@ namespace actionet {
         const std::string& filePath() const { return file_path_; }
         const std::string& groupPath() const { return group_path_; }
         bool isCSR() const { return is_csr_; }
+        /// @brief Resolved NNZ target per read chunk (0 for an empty matrix).
+        unsigned long long targetChunkNnz() const { return target_chunk_nnz_; }
 
         /// @brief Extract selected columns as a dense matrix.
         ///

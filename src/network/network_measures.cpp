@@ -86,9 +86,24 @@ namespace actionet {
     }
 
     arma::vec computeArchetypeCentrality(arma::sp_mat& G, const arma::uvec& sample_assignments) {
+        if (sample_assignments.n_elem != G.n_rows) {
+            throw std::invalid_argument(
+                "computeArchetypeCentrality: sample_assignments has " +
+                std::to_string(sample_assignments.n_elem) + " entries but G has " +
+                std::to_string(G.n_rows) + " rows");
+        }
+
         arma::vec conn = arma::zeros(G.n_cols);
+        if (sample_assignments.n_elem == 0) {
+            return conn;
+        }
 
         arma::uword max_assign = arma::max(sample_assignments);
+        if (max_assign >= G.n_rows) {
+            throw std::invalid_argument(
+                "computeArchetypeCentrality: assignment label " + std::to_string(max_assign) +
+                " must be smaller than the number of nodes (" + std::to_string(G.n_rows) + ")");
+        }
         for (arma::uword i = 0; i <= max_assign; i++) {
             arma::uvec mask = arma::conv_to<arma::uvec>::from(sample_assignments == i);
 

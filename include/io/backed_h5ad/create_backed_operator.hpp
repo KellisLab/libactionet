@@ -29,12 +29,13 @@ namespace actionet {
     /// @param n_threads         OpenMP thread count hint for backed operator compute
     ///                          loops (0 = auto, 1 = serial).
     ///
-    /// Auto-target math for sparse inputs:
+    /// Auto-target math for sparse inputs (CSR and CSC alike):
     ///   bytes_per_nnz = sizeof(double) + sizeof(uint64_t) = 16
-    ///   mean_nnz_axis = total_nnz / axis_len
-    ///   estimated_cap_nnz = chunk_size * mean_nnz_axis
-    ///   target_chunk_nnz = ceil(io_target_chunk_fraction_of_cap * estimated_cap_nnz)
-    ///   target_chunk_bytes = ceil(target_chunk_nnz * bytes_per_nnz)
+    ///   mean_nnz_per_obs = total_nnz / n_obs
+    ///   estimated_cap_nnz = chunk_size * mean_nnz_per_obs
+    ///   target_chunk_nnz = min(ceil(io_target_chunk_fraction_of_cap * estimated_cap_nnz),
+    ///                          256 MiB / bytes_per_nnz)
+    ///   target_chunk_bytes = target_chunk_nnz * bytes_per_nnz
     ///
     /// Default fraction is 0.5 (picked empirically for a memory-first default
     /// that preserves near-cap throughput on atlas-scale backed SVD workloads).

@@ -11,8 +11,12 @@ namespace actionet {
 
         k_min = std::max(k_min, 2);
         k_max = std::min(k_max, (int)S_r.n_cols);
+        if (k_max < k_min)
+            throw std::invalid_argument("decompACTION: empty k range after clamping to [2, n_cells]");
 
         ResACTION trace;
+        trace.k_min = k_min;
+        trace.k_max = k_max;
         trace.selected_cols = arma::field<arma::uvec>(k_max + 1);
 
         int k_tot = k_max - k_min + 1;
@@ -26,7 +30,8 @@ namespace actionet {
         // Pre-compute per-k column offsets so each OMP thread can write its slice
         // without coordination. col_offset[k] is the first column index in the
         // stacked buffers for level k.
-        std::vector<size_t> col_offset(k_max + 1, 0);
+        std::vector<size_t>& col_offset = trace.col_offset;
+        col_offset.assign(k_max + 1, 0);
         for (int k = k_min; k <= k_max; k++)
             col_offset[k] = (k == k_min) ? 0 : col_offset[k - 1] + (size_t)(k - 1);
 
@@ -36,8 +41,11 @@ namespace actionet {
 
         ProgressMonitor progress(k_tot);
 
-        #pragma omp parallel for num_threads(threads_use)
-        for (int k = k_min; k <= k_max; k++) {
+        // Levels are independent, so the order does not change results. Cost grows
+        // with k: hand out the largest levels first so they do not finish last.
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(threads_use)
+        for (int kk = 0; kk < k_tot; kk++) {
+            const int k = k_max - kk;
             OuterParallelRegionScope outer_parallel_scope;
             ResSPA SPA_res = runSPA(S_r, k);
             trace.selected_cols[k] = std::move(SPA_res.selected_cols);

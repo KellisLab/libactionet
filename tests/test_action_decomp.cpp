@@ -1,0 +1,144 @@
+// decompACTION: the clamped k-range and per-k block offsets it reports, and
+// per-k results that do not depend on loop order or thread count.
+//
+// Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_action_decomp
+
+#include "action/aa.hpp"
+#include "action/action_decomp.hpp"
+#include "action/spa.hpp"
+#include "utils_internal/utils_parallel.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace {
+
+int g_tests_run = 0;
+int g_tests_failed = 0;
+
+void report(bool ok, const std::string& name, const std::string& details = "") {
+    ++g_tests_run;
+    if (ok) {
+        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
+    } else {
+        ++g_tests_failed;
+        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
+        if (!details.empty()) {
+            std::fprintf(stderr, "        %s\n", details.c_str());
+        }
+    }
+}
+
+bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
+    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
+           std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
+}
+
+bool equal(const arma::uvec& a, const arma::uvec& b) {
+    return a.n_elem == b.n_elem &&
+           std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(arma::uword)) == 0;
+}
+
+// k x cells, nonnegative, unit L1 columns.
+arma::mat reduced_input(arma::uword dims, arma::uword cells, arma::uword seed) {
+    arma::arma_rng::set_seed(seed);
+    return arma::normalise(arma::abs(arma::randn(dims, cells)), 1, 0);
+}
+
+std::string check_layout(const actionet::ResACTION& trace, int k_min, int k_max,
+                         arma::uword n_cells) {
+    if (trace.k_min != k_min || trace.k_max != k_max) {
+        return "k range " + std::to_string(trace.k_min) + ".." + std::to_string(trace.k_max) +
+               ", expected " + std::to_string(k_min) + ".." + std::to_string(k_max);
+    }
+    if (trace.col_offset.size() != static_cast<size_t>(k_max) + 1) {
+        return "col_offset has " + std::to_string(trace.col_offset.size()) + " entries";
+    }
+    size_t expected = 0;
+    for (int k = k_min; k <= k_max; ++k) {
+        if (trace.col_offset[k] != expected) {
+            return "col_offset[" + std::to_string(k) + "] = " +
+                   std::to_string(trace.col_offset[k]) + ", expected " + std::to_string(expected);
+        }
+        if (trace.selected_cols(k).n_elem != static_cast<arma::uword>(k)) {
+            return "selected_cols[" + std::to_string(k) + "] has " +
+                   std::to_string(trace.selected_cols(k).n_elem) + " entries";
+        }
+        expected += k;
+    }
+    if (trace.C_stacked.n_rows != n_cells || trace.C_stacked.n_cols != expected ||
+        trace.H_stacked.n_rows != expected || trace.H_stacked.n_cols != n_cells) {
+        return "stacked shapes do not match sum(k_min..k_max) = " + std::to_string(expected);
+    }
+    return "";
+}
+
+void test_clamped_range() {
+    // More dimensions than cells, so SPA can select up to n_cells columns.
+    const arma::uword n_cells = 10;
+    const arma::mat S_r = reduced_input(12, n_cells, 11);
+
+    actionet::ResACTION trace = actionet::decompACTION(S_r, 1, n_cells + 5, 20, 1e-16, 1);
+    std::string failure = check_layout(trace, 2, n_cells, n_cells);
+    report(failure.empty(), "k_min=1, k_max=n+5 is reported as 2..n with matching offsets", failure);
+
+    trace = actionet::decompACTION(S_r, 2, -1, 20, 1e-16, 1);
+    failure = check_layout(trace, 2, n_cells, n_cells);
+    report(failure.empty(), "k_max=-1 is reported as n_cells", failure);
+
+    trace = actionet::decompACTION(S_r, 3, 6, 20, 1e-16, 1);
+    failure = check_layout(trace, 3, 6, n_cells);
+    report(failure.empty(), "an in-range request is reported unchanged", failure);
+}
+
+// Each level must equal SPA + AA run on its own, so neither the descending
+// dynamic schedule nor the thread count can change the stacked outputs.
+void test_levels_match_standalone() {
+    const arma::mat S_r = reduced_input(15, 250, 90210);
+    const int k_min = 2;
+    const int k_max = 14;
+    const int max_it = 40;
+    const double tol = 1e-16;
+
+    const actionet::ResACTION serial = actionet::decompACTION(S_r, k_min, k_max, max_it, tol, 1);
+    const actionet::ResACTION threaded = actionet::decompACTION(S_r, k_min, k_max, max_it, tol, 4);
+
+    std::string serial_failure;
+    std::string threaded_failure;
+    for (int k = k_min; k <= k_max; ++k) {
+        arma::uvec selected;
+        arma::field<arma::mat> aa;
+        {
+            actionet::OuterParallelRegionScope outer_parallel_scope;
+            selected = actionet::runSPA(S_r, k).selected_cols;
+            aa = actionet::runAA(S_r, S_r.cols(selected), max_it, tol);
+        }
+        for (const actionet::ResACTION* trace : {&serial, &threaded}) {
+            const size_t off = trace->col_offset[k];
+            const bool ok = equal(trace->selected_cols(k), selected) &&
+                            bitwise_equal(trace->C_stacked.cols(off, off + k - 1), aa(0)) &&
+                            bitwise_equal(trace->H_stacked.rows(off, off + k - 1), aa(1));
+            std::string& failure = (trace == &serial) ? serial_failure : threaded_failure;
+            if (!ok && failure.empty()) failure = "first mismatch at k = " + std::to_string(k);
+        }
+    }
+    report(serial_failure.empty(), "1 thread: every level equals standalone SPA + AA", serial_failure);
+    report(threaded_failure.empty(), "4 threads: every level equals standalone SPA + AA",
+           threaded_failure);
+    report(bitwise_equal(serial.C_stacked, threaded.C_stacked) &&
+               bitwise_equal(serial.H_stacked, threaded.H_stacked),
+           "1 and 4 threads give bitwise-identical stacked C and H");
+}
+
+} // anonymous namespace
+
+int main() {
+    std::fprintf(stderr, "Running decompACTION tests\n");
+
+    test_clamped_range();
+    test_levels_match_standalone();
+
+    std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
+    return g_tests_failed == 0 ? 0 : 1;
+}

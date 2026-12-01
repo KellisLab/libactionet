@@ -34,6 +34,8 @@ namespace {
     constexpr double kPointReadMaxBlockFraction = 0.05;
     constexpr arma::uword kDirectSelectedRowLimit = 4096;
     constexpr unsigned int kMaxSelectiveScanThreads = 8;
+    // Matches the dense operator's default slab budget.
+    constexpr size_t kAutoTargetChunkByteCap = 256ULL * 1024 * 1024;
 
     template <typename T>
     std::vector<T> read_integer_slice(
@@ -184,16 +186,21 @@ namespace actionet {
             check_h5(std::isfinite(io_target_chunk_fraction_of_cap) && io_target_chunk_fraction_of_cap > 0.0,
                      "io_target_chunk_fraction_of_cap must be finite and > 0 when io_target_chunk_bytes == 0");
             const unsigned long long total_nnz = indptr_.empty() ? 0ULL : indptr_.back();
-            const arma::uword axis_len = is_csr_ ? n_obs_ : n_var_;
-            if (total_nnz > 0ULL && axis_len > 0) {
-                const double mean_nnz_per_axis_entry =
-                    static_cast<double>(total_nnz) / static_cast<double>(axis_len);
+            if (total_nnz > 0ULL && n_obs_ > 0) {
+                // Sized in observation rows for both orientations: a CSC
+                // major entry is a whole gene column, whose NNZ grows with
+                // the cell count.
+                const double mean_nnz_per_obs =
+                    static_cast<double>(total_nnz) / static_cast<double>(n_obs_);
                 const double estimated_full_chunk_nnz =
-                    static_cast<double>(chunk_size_) * mean_nnz_per_axis_entry;
+                    static_cast<double>(chunk_size_) * mean_nnz_per_obs;
                 const double auto_target_nnz =
                     std::max<double>(1.0, std::ceil(
                         io_target_chunk_fraction_of_cap * estimated_full_chunk_nnz));
-                target_chunk_nnz_ = static_cast<unsigned long long>(auto_target_nnz);
+                const double cap_nnz =
+                    static_cast<double>(kAutoTargetChunkByteCap / bytes_per_nnz);
+                target_chunk_nnz_ = static_cast<unsigned long long>(
+                    std::min(auto_target_nnz, cap_nnz));
             }
         }
 

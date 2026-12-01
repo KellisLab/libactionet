@@ -12,14 +12,24 @@
 * GPU backend (see plans/GPU_BACKEND_PLAN.md)
 * Patch `actionet-r` package: remove `algorithm=2` (Feng) and `algorithm=3` (PRIMME) bindings from `wr_decomposition.cpp` (Roxygen entries, `C_runSVDSparse`/`C_runSVDDense` guards). `libactionet` no longer provides those SVD algorithms. Note: the `wrappers_r/` files inside this submodule are reference-only copies and were intentionally left untouched during the PRIMME/Feng deletion.
 * `actionet-r` after bumping this submodule: `orthogonalizeBatchEffect()` / `orthogonalizeBasal()` outputs change (correction basis projected off `span([A_prior, 1])`, intercept augmentation removed, full Brand update for every column count; see `include/decomposition/orthogonalization.hpp`). Regenerate any R golden outputs, note the change in NEWS, and consider porting the within-group design (`build_batch_design` in actionet-python `tools/batch_correction.py`) to R.
+* `actionet-r`: `ResACTION` now carries the clamped `k_min` / `k_max` and `col_offset` (first column of each k's block in `C_stacked`, first row in `H_stacked`; see `include/action/action_decomp.hpp`). R binds only `runACTION` today; a `decompACTION` wrapper should slice per-k matrices with these fields rather than recompute offsets from the requested range.
 * Patch `actionet-r` package: adopt auto-resolved HNSW parameters for `buildNetwork`. `BuildNetworkParams` / `buildNetwork()` now treat `M`, `ef_construction`, and `ef` = `0` as "auto" (see `include/network/build_network_core.hpp`). Change the defaults in `R/network_tools.R::buildNetwork` and `R/main.R::runACTIONet` (`network_M`, `network_ef_construction`, `network_ef`) from `16/200/200` to `NULL`, map `NULL` to `0` before calling `C_buildNetwork`, update the `C_buildNetwork` Rcpp defaults to `0`, and update the Roxygen docs. Until patched, R passes `16/200/200` explicitly: unchanged for `k*nn` and `knn` with `k <= 40`, but without the `max(200, 4k)` / `max(200, 5k)` scaling for larger `knn` `k`.
 
 ## Secondary
 * Compile to Windows x86
 * Add formal test infrastructure (test/ directory)
   * `tests/` scaffold added (2026-07-21) with golden regression tests for `xicor`, `XICOR`, and `assess_enrichment`; opt-in via `-DLIBACTIONET_BUILD_TESTS=ON`. Extend as needed.
+  * Tests are registered with CTest (2026-11-30): `ctest --test-dir <build-dir>`.
 
 ## Done
+* Fix 32-bit overflows and sparse-cache slow paths (2026-11-30); C++ and R outputs unchanged:
+  * Active-set simplex solvers: the `100 * p` iteration cap is computed in 64-bit (`numeric_policy::active_set_max_iterations`; the `int` product overflowed above ~21.5M design columns), and column offsets into the design, Gram, and inverse buffers are `ptrdiff_t` (`small_dense::offset`).
+  * Inline small-dense kernels (`gemv`, `symv_upper`, `rank_one_update`): column offsets are `ptrdiff_t`.
+  * `svdIRLB`: Lanczos buffer sizes, offsets, and `memset` / `memmove` byte counts are 64-bit; throws `std::length_error` when `dim + 7` exceeds `int` or the workspace is not addressable. BLAS arguments are unchanged.
+  * `normalizeGraph`: the unit diagonal for empty columns/rows is added with one sparse add instead of per-element inserts. The inserts went through Armadillo's `std::map` cache and left the CSC arrays stale until `sync()`; the Python bindings copy those arrays directly, so Python callers previously got the graph without the fill (R's converter syncs and was unaffected).
+  * `runLPA`: the inertia diagonal is set with `diag().fill(lambda)`; `lambda == 0` previously copied the graph into the `std::map` cache.
+  * `decompACTION`: k levels are scheduled largest first; `ResACTION` carries the clamped `k_min` / `k_max` and per-k `col_offset`; an empty range after clamping throws `std::invalid_argument` instead of sizing buffers from a negative count.
+  * Tests: `test_index_overflow`, `test_action_decomp`, `test_graph_diagonal_fill`.
 * Fix long-standing correctness bugs in `tools/xicor` and `tools/enrichment` (2026-07-21):
   * `rank_vec(method=1)` tie handling — now returns 1-based max-tie rank matching `R::rank(., ties.method="max")`.
   * `xicor` Z-score `ind` — switched to 1-based (`regspace(1, n)`) to match `XICOR::xicor` asymptotic. Prior 0-based version returned a systematically wrong Z on every input.

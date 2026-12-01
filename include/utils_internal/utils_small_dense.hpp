@@ -19,6 +19,12 @@ inline bool use_inline_kernel(arma::uword rows, arma::uword cols) noexcept {
     return std::min(rows, cols) <= INLINE_DIMENSION_LIMIT;
 }
 
+// Element offset of `index * stride`, e.g. the first element of column `index`
+// of a column-major buffer. Each factor fits in an int; the product may not.
+inline constexpr std::ptrdiff_t offset(int index, int stride) noexcept {
+    return static_cast<std::ptrdiff_t>(index) * stride;
+}
+
 inline void copy(int n, const double* x, int incx, double* y, int incy,
                  bool inline_kernel) {
     if (!inline_kernel) {
@@ -84,7 +90,7 @@ inline void gemv(bool transpose, int rows, int cols, double alpha,
 
     if (transpose) {
         for (int col = 0; col < cols; ++col) {
-            const double* matrix_col = matrix + col * leading_dimension;
+            const double* matrix_col = matrix + offset(col, leading_dimension);
             double sum = 0.0;
             #pragma omp simd reduction(+:sum)
             for (int row = 0; row < rows; ++row)
@@ -96,7 +102,7 @@ inline void gemv(bool transpose, int rows, int cols, double alpha,
 
     prepare_output(rows, beta, y);
     for (int col = 0; col < cols; ++col)
-        axpy(rows, alpha * x[col], matrix + col * leading_dimension, 1,
+        axpy(rows, alpha * x[col], matrix + offset(col, leading_dimension), 1,
              y, 1, true);
 }
 
@@ -111,7 +117,7 @@ inline void symv_upper(int n, double alpha, const double* matrix,
 
     prepare_output(n, beta, y);
     for (int col = 0; col < n; ++col) {
-        const double* matrix_col = matrix + col * leading_dimension;
+        const double* matrix_col = matrix + offset(col, leading_dimension);
         const double scaled_x = alpha * x[col];
         double off_diagonal = 0.0;
         for (int row = 0; row < col; ++row) {
@@ -132,8 +138,8 @@ inline void rank_one_update(int rows, int cols, double alpha,
     }
 
     for (int col = 0; col < cols; ++col)
-        axpy(rows, alpha * y[col], x, 1, matrix + col * leading_dimension,
-             1, true);
+        axpy(rows, alpha * y[col], x, 1,
+             matrix + offset(col, leading_dimension), 1, true);
 }
 
 inline arma::mat gram(const arma::mat& matrix, double element_offset = 0.0) {

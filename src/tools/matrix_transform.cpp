@@ -44,11 +44,14 @@ arma::sp_mat& normalize_matrix_internal(arma::sp_mat& X, const unsigned int p, c
         }
     }
 
-    if (fill_diag_if_empty) {
-        for (size_t i = 0; i < zidx.n_elem; i++) {
-            const size_t k = zidx(i);
-            X(k, k) = fill_val;
-        }
+    // Inserting missing entries one at a time copies X into Armadillo's
+    // std::map cache; a sparse add merges the CSC arrays instead.
+    if (fill_diag_if_empty && zidx.n_elem > 0) {
+        arma::umat locations(2, zidx.n_elem);
+        locations.row(0) = zidx.t();
+        locations.row(1) = zidx.t();
+        const arma::vec values(zidx.n_elem, arma::fill::value(fill_val));
+        X += arma::sp_mat(locations, values, X.n_rows, X.n_cols);
     }
 
     return X;

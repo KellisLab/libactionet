@@ -292,7 +292,9 @@ namespace actionet {
     // Loads each chunk once (respecting CSR / CSC storage) and invokes the
     // caller-provided @p visit_chunk callback with the loaded buffers,
     // outer-index range, and the operator's indptr array. Callers perform
-    // their own inner iteration.
+    // their own inner iteration. Chunks follow the operator's block
+    // partition, so they are bounded by its NNZ target as well as
+    // chunk_size.
     //
     // Callback signature:
     //   void visit_chunk(arma::uword outer_start,
@@ -311,14 +313,13 @@ namespace actionet {
                          ChunkFn&& visit_chunk) {
             const bool is_csr = op.is_csr_;
             const arma::uword axis_len = is_csr ? op.n_obs_ : op.n_var_;
-            const arma::uword cs = op.chunk_size_;
             const unsigned long long* indptr = op.indptr_.data();
 
             const std::vector<double>* data;
             const std::vector<unsigned long long>* indices;
 
-            for (arma::uword outer_start = 0; outer_start < axis_len; outer_start += cs) {
-                const arma::uword outer_end = std::min<arma::uword>(axis_len, outer_start + cs);
+            for (arma::uword outer_start = 0; outer_start < axis_len;) {
+                const arma::uword outer_end = op.next_block_end_(outer_start, axis_len);
                 const unsigned long long nnz_start = indptr[outer_start];
                 const unsigned long long nnz_end   = indptr[outer_end];
                 const unsigned long long nnz_count = nnz_end - nnz_start;
@@ -333,6 +334,7 @@ namespace actionet {
                 }
 
                 visit_chunk(outer_start, outer_end, nnz_start, *data, *indices, indptr);
+                outer_start = outer_end;
             }
         }
     };

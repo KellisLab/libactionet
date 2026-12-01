@@ -33,8 +33,9 @@ namespace actionet {
         arma::vec updated_labels = labels;
 
         arma::sp_mat H = G;
-        H.diag().ones();
-        H.diag() *= lambda; // add "inertia"
+        // diag().fill() merges CSC arrays. Element-wise diagonal updates that
+        // erase entries (lambda == 0) copy H into Armadillo's std::map cache.
+        H.diag().fill(lambda); // add "inertia"
         normalizeGraph(H, 1); // row-normalize in-place
         H *= n;
 

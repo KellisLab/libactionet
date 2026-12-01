@@ -14,6 +14,14 @@ inline constexpr double simplex_l2_regularization = 1e-5;
 inline constexpr double simplex_optimality_tolerance = 1e-5;
 inline constexpr double active_set_zero_step_tolerance = 1e-10;
 
+// The active-set solvers stop after this many iterations per design column.
+inline constexpr long long active_set_max_iter_factor = 100;
+
+// Computed in 64-bit: the product overflows int above ~21.5M columns.
+inline constexpr long long active_set_max_iterations(int n_columns) noexcept {
+    return active_set_max_iter_factor * static_cast<long long>(n_columns);
+}
+
 inline constexpr double landmark_proximity_tolerance = 1e-3;
 
 // Simplex coefficients are dimensionless and constrained to [0, 1]. Values
