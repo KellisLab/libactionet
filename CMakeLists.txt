@@ -16,11 +16,51 @@ option(LIBACTIONET_ENABLE_HDF5 "Build backed-h5ad IO code (requires HDF5)" ON)
 if (LIBACTIONET_ENABLE_HDF5)
     find_package(HDF5 REQUIRED COMPONENTS C)
 
-    # SKETCHY DEFENSIVE FIX. BUG MAY NOT EVEN EXIST.
-    # Use the modern imported target if available (avoids linking both system
-    # libhdf5_serial.so and a separately installed libhdf5.so simultaneously,
-    # which causes an HDF5 version mismatch abort at runtime when h5py is also
-    # loaded in the same process). The imported target resolves to a single lib.
+    # Floor: HDF5 >= 1.10.7, excluding 1.12.0. H5Pset_file_locking first
+    # shipped in 1.10.7 and 1.12.1. Checked here because FindHDF5 module mode
+    # and some config packages do not enforce a find_package version.
+    set(_LIBACTIONET_HDF5_VERSION "${HDF5_VERSION}")
+    if (NOT _LIBACTIONET_HDF5_VERSION)
+        set(_hdf5_header_dirs ${HDF5_INCLUDE_DIRS} ${HDF5_C_INCLUDE_DIRS} ${HDF5_INCLUDE_DIR})
+        foreach (_hdf5_target hdf5::hdf5-shared HDF5::HDF5 hdf5::hdf5)
+            if (TARGET ${_hdf5_target})
+                get_target_property(_hdf5_target_includes ${_hdf5_target} INTERFACE_INCLUDE_DIRECTORIES)
+                if (_hdf5_target_includes)
+                    list(APPEND _hdf5_header_dirs ${_hdf5_target_includes})
+                endif ()
+            endif ()
+        endforeach ()
+        foreach (_hdf5_dir IN LISTS _hdf5_header_dirs)
+            if (EXISTS "${_hdf5_dir}/H5public.h")
+                file(STRINGS "${_hdf5_dir}/H5public.h" _hdf5_version_lines
+                     REGEX "^#define[ \t]+H5_VERS_(MAJOR|MINOR|RELEASE)[ \t]+[0-9]+")
+                foreach (_hdf5_part MAJOR MINOR RELEASE)
+                    string(REGEX MATCH "H5_VERS_${_hdf5_part}[ \t]+([0-9]+)" _ "${_hdf5_version_lines}")
+                    set(_hdf5_${_hdf5_part} "${CMAKE_MATCH_1}")
+                endforeach ()
+                if (NOT "${_hdf5_MAJOR}" STREQUAL "" AND NOT "${_hdf5_MINOR}" STREQUAL ""
+                        AND NOT "${_hdf5_RELEASE}" STREQUAL "")
+                    set(_LIBACTIONET_HDF5_VERSION "${_hdf5_MAJOR}.${_hdf5_MINOR}.${_hdf5_RELEASE}")
+                    break()
+                endif ()
+            endif ()
+        endforeach ()
+    endif ()
+    if (NOT _LIBACTIONET_HDF5_VERSION)
+        message(FATAL_ERROR
+            "Could not determine the HDF5 version (HDF5_VERSION is empty and no H5public.h "
+            "was found in: ${_hdf5_header_dirs}). libactionet requires HDF5 >= 1.10.7, not 1.12.0.")
+    endif ()
+    if (_LIBACTIONET_HDF5_VERSION VERSION_LESS 1.10.7 OR _LIBACTIONET_HDF5_VERSION VERSION_EQUAL 1.12.0)
+        message(FATAL_ERROR
+            "HDF5 ${_LIBACTIONET_HDF5_VERSION} is not supported: libactionet requires HDF5 >= 1.10.7, "
+            "and not 1.12.0 (H5Pset_file_locking first shipped in 1.10.7 and 1.12.1). "
+            "Point CMAKE_PREFIX_PATH or HDF5_ROOT at a newer HDF5.")
+    endif ()
+    message(STATUS "HDF5 version: ${_LIBACTIONET_HDF5_VERSION}")
+
+    # Prefer the imported target: it resolves to a single libhdf5, where
+    # HDF5_LIBRARIES can name more than one copy (e.g. libhdf5_serial and libhdf5).
     if(TARGET hdf5::hdf5-shared)
         set(_HDF5_TARGET hdf5::hdf5-shared)
     elseif(TARGET HDF5::HDF5)

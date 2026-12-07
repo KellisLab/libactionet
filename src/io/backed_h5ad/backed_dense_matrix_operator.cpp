@@ -51,7 +51,7 @@ namespace actionet {
         // open/validate sequence and release partially-acquired handles before
         // rethrowing to avoid leaking the file/dataset ids.
         try {
-        file_id_ = actionet::detail::h5::open_h5_readonly_no_lock(
+        file_id_ = actionet::detail::h5::open_h5_readonly(
             file_path_, "BackedDenseMatrixOperator");
 
         dataset_id_ = H5Dopen2(file_id_, group_path_.c_str(), H5P_DEFAULT);

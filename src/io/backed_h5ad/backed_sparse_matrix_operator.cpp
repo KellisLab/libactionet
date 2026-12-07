@@ -104,10 +104,7 @@ namespace actionet {
         // whole open/validate sequence and release any partially-acquired
         // handles before rethrowing to avoid leaking file/group/dataset ids.
         try {
-        // Disable HDF5 advisory file locking so this reader can coexist with
-        // h5py/AnnData backed-mode handles that already hold a lock on the
-        // same inode (errno 11 / EAGAIN from H5FD__sec2_lock otherwise).
-        file_id_ = actionet::detail::h5::open_h5_readonly_no_lock(
+        file_id_ = actionet::detail::h5::open_h5_readonly(
             file_path_, "BackedSparseMatrixOperator", kSelectiveSieveBytes);
 
         group_id_ = H5Gopen2(file_id_, group_path_.c_str(), H5P_DEFAULT);

@@ -13,6 +13,14 @@
 #include <string>
 #include <vector>
 
+// H5Pset_file_locking first shipped in HDF5 1.10.7 and 1.12.1; 1.12.0 lacks it.
+#if !H5_VERSION_GE(1, 10, 7)
+#error "libactionet requires HDF5 >= 1.10.7 (H5Pset_file_locking)"
+#endif
+#if H5_VERS_MAJOR == 1 && H5_VERS_MINOR == 12 && H5_VERS_RELEASE == 0
+#error "libactionet does not support HDF5 1.12.0 (no H5Pset_file_locking); use 1.12.1 or newer"
+#endif
+
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
 #include <fcntl.h>
@@ -74,36 +82,71 @@ namespace actionet::detail::h5 {
         }
     }
 
-    /// Open an HDF5 file read-only with advisory file locking disabled.
+    /// Open an HDF5 file read-only.
     ///
-    /// Advisory locking must be disabled so this reader can coexist with an
-    /// h5py/AnnData backed-mode handle that already holds an OS lock on the
-    /// same inode (otherwise HDF5 fails with EAGAIN / errno 11 from
-    /// H5FD__sec2_lock).  ``H5Pset_file_locking(fapl, 0, 1)`` disables locking
-    /// and asks HDF5 to ignore the disable when the platform doesn't support
-    /// it (avoiding a hard error on those systems).
+    /// The first attempt uses HDF5's default file-locking flags, exactly like
+    /// h5py/AnnData, so ``HDF5_USE_FILE_LOCKING`` is honored. Within one
+    /// libhdf5, HDF5 refuses a second open of an already-open file whose
+    /// locking flags differ, so matching the defaults is what lets this reader
+    /// share a file AnnData holds open. If the first attempt fails (an
+    /// exclusive OS lock held through another libhdf5, a same-library holder
+    /// that disabled locking, a filesystem without lock support), it retries
+    /// once with locking disabled. HDF5's automatic error-stack printing is
+    /// suppressed for the first attempt only.
     ///
-    /// @param file_path      Path to the .h5ad file.
-    /// @param err_context    Context prefix included in the exception message
-    ///                       when opening fails (e.g. "createBackedOperator").
-    /// @returns              A valid HDF5 file id that the caller must close
-    ///                       via ``H5Fclose``.
-    inline hid_t open_h5_readonly_no_lock(const std::string& file_path,
-                                          const char* err_context,
-                                          size_t sieve_buffer_bytes = 0) {
-        hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
-        check_h5(fapl >= 0, "Failed to create file access property list");
-        H5Pset_file_locking(fapl, 0, 1);
+    /// @param file_path           Path to the .h5ad file.
+    /// @param err_context         Context prefix included in the exception
+    ///                            message when opening fails (e.g.
+    ///                            "createBackedOperator").
+    /// @param sieve_buffer_bytes  HDF5 data sieve buffer size; 0 keeps the
+    ///                            default. Ignored by HDF5 when the file is
+    ///                            already open in this library.
+    /// @returns                   A valid HDF5 file id that the caller must
+    ///                            close via ``H5Fclose``.
+    inline hid_t open_h5_readonly(const std::string& file_path,
+                                  const char* err_context,
+                                  size_t sieve_buffer_bytes = 0) {
+        Property fapl(H5Pcreate(H5P_FILE_ACCESS));
+        check_h5(static_cast<bool>(fapl),
+                 "Failed to create file access property list");
         if (sieve_buffer_bytes > 0) {
             check_h5(
-                H5Pset_sieve_buf_size(fapl, sieve_buffer_bytes) >= 0,
+                H5Pset_sieve_buf_size(fapl.get(), sieve_buffer_bytes) >= 0,
                 "Failed to configure HDF5 data sieve buffer");
         }
-        hid_t file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl);
-        H5Pclose(fapl);
+        hid_t file_id = -1;
+        H5E_BEGIN_TRY {
+            file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
+        } H5E_END_TRY
+        if (file_id < 0) {
+            check_h5(H5Pset_file_locking(fapl.get(), false, true) >= 0,
+                     "Failed to disable HDF5 file locking");
+            file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
+        }
         if (file_id < 0) {
             throw std::runtime_error(
                 std::string(err_context) + ": failed to open h5ad file: " + file_path);
+        }
+        return file_id;
+    }
+
+    /// Open an HDF5 file read-write with HDF5's default (strict) file
+    /// locking and no fallback. Native writers only open the private
+    /// destination file of a rewrite transaction.
+    ///
+    /// @param file_path    Path to the destination file.
+    /// @param err_context  Context prefix included in the exception message
+    ///                     when opening fails (e.g. "subset_matrix").
+    /// @returns            A valid HDF5 file id that the caller must close
+    ///                     via ``H5Fclose``.
+    inline hid_t open_h5_readwrite(const std::string& file_path,
+                                   const char* err_context) {
+        const hid_t file_id =
+            H5Fopen(file_path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+        if (file_id < 0) {
+            throw std::runtime_error(
+                std::string(err_context) +
+                ": failed to open destination HDF5 file: " + file_path);
         }
         return file_id;
     }

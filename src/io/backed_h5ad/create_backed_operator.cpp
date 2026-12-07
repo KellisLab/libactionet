@@ -24,7 +24,7 @@ namespace actionet {
         // operator reopen the file in its constructor.  Reopening keeps the
         // operator RAII-owned and lets it hold the exact HDF5 handles it
         // needs (sparse: group + 3 datasets; dense: dataset only).
-        hid_t file_id = detail::h5::open_h5_readonly_no_lock(
+        hid_t file_id = detail::h5::open_h5_readonly(
             file_path, "createBackedOperator");
         H5O_type_t obj_type;
         try {

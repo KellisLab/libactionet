@@ -56,19 +56,11 @@ std::pair<std::string, std::string> split_parent_name(const std::string& raw_pat
 }
 
 H5File open_readonly(const std::string& path, const char* context) {
-    return H5File(actionet::detail::h5::open_h5_readonly_no_lock(path, context));
+    return H5File(actionet::detail::h5::open_h5_readonly(path, context));
 }
 
 H5File open_readwrite(const std::string& path, const char* context) {
-    H5Property fapl(H5Pcreate(H5P_FILE_ACCESS));
-    check_h5(static_cast<bool>(fapl), "Failed to create HDF5 file access property list");
-    H5Pset_file_locking(fapl.get(), 0, 1);
-    const hid_t id = H5Fopen(path.c_str(), H5F_ACC_RDWR, fapl.get());
-    if (id < 0) {
-        throw std::runtime_error(std::string(context) +
-                                 ": failed to open destination HDF5 file: " + path);
-    }
-    return H5File(id);
+    return H5File(actionet::detail::h5::open_h5_readwrite(path, context));
 }
 
 std::string read_string_attr(hid_t object, const char* name) {

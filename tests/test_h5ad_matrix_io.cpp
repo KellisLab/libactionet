@@ -1,9 +1,11 @@
+#include "io/backed_h5ad/create_backed_operator.hpp"
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
 
 #include <hdf5.h>
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -251,6 +253,90 @@ std::vector<long long> dense_reference(
         }
     }
     return out;
+}
+
+struct HeldFile {
+    hid_t id = -1;
+    ~HeldFile() {
+        if (id >= 0) {
+            H5Fclose(id);
+        }
+    }
+};
+
+// Native reads of a file that another handle in this process already holds
+// open, as AnnData does through h5py. With a single libhdf5, HDF5 refuses a
+// second open whose file-locking flags differ from the holder's.
+void check_native_reads_while_held(
+    const std::string& source_path,
+    const std::string& destination_path,
+    const std::vector<long long>& dense,
+    const actionet::h5ad::TransferOptions& options,
+    const std::string& label,
+    unsigned holder_flags,
+    bool holder_disables_locking) {
+    hid_t holder_fapl = H5Pcreate(H5P_FILE_ACCESS);
+    require(holder_fapl >= 0, label + ": failed to create holder fapl");
+    if (holder_disables_locking) {
+        require(H5Pset_file_locking(holder_fapl, false, true) >= 0,
+                label + ": failed to disable holder file locking");
+    }
+    HeldFile holder;
+    holder.id = H5Fopen(source_path.c_str(), holder_flags, holder_fapl);
+    H5Pclose(holder_fapl);
+    require(holder.id >= 0, label + ": failed to open holder handle");
+
+    require(actionet::h5ad::inspect_matrix(source_path, "/csr").nnz == 11,
+            label + ": inspection of a held file failed");
+
+    const std::vector<std::uint64_t> rows = {4, 0, 2};
+    const std::vector<std::uint64_t> cols = {3, 1};
+    const auto expected = dense_reference(dense, 4, rows, cols);
+    for (const std::string encoding : {"dense", "csr"}) {
+        const std::string output = "/held_" + label + "_" + encoding;
+        actionet::h5ad::subset_matrix(
+            source_path, "/" + encoding, destination_path, output,
+            actionet::h5ad::AxisSelection::from_indices(rows),
+            actionet::h5ad::AxisSelection::from_indices(cols),
+            options);
+        hid_t file = H5Fopen(
+            destination_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        require(file >= 0, label + ": failed to reopen destination");
+        const auto observed = encoding == "dense"
+            ? read_dense(file, output)
+            : sparse_to_dense(file, output, true, rows.size(), cols.size());
+        H5Fclose(file);
+        require(observed == expected,
+                label + ": subset of a held file differs from reference");
+    }
+
+    const std::string copy_output = "/held_" + label + "_copy";
+    actionet::h5ad::copy_matrix(
+        source_path, "/csc", destination_path, copy_output, options);
+    require(actionet::h5ad::validate_matrix(
+                destination_path, copy_output,
+                actionet::h5ad::ValidationLevel::Full).valid,
+            label + ": copy of a held file is invalid");
+
+    std::vector<double> row_sums(5, 0.0);
+    for (std::size_t row = 0; row < 5; ++row) {
+        for (std::size_t col = 0; col < 4; ++col) {
+            row_sums[row] += static_cast<double>(dense[row * 4 + col]);
+        }
+    }
+    for (const std::string encoding : {"dense", "csr"}) {
+        const auto op = actionet::createBackedOperator(
+            source_path, "/" + encoding, 2);
+        require(op->rows() == 5 && op->cols() == 4,
+                label + ": backed operator shape mismatch");
+        arma::vec y;
+        op->matvec(arma::ones<arma::vec>(4), y);
+        for (std::size_t row = 0; row < 5; ++row) {
+            require(std::abs(y[row] - row_sums[row]) <=
+                        1e-12 * std::max(1.0, std::abs(row_sums[row])),
+                    label + ": backed operator matvec differs from reference");
+        }
+    }
 }
 
 } // namespace
@@ -522,6 +608,21 @@ int main() {
     };
     require(transformed == transformed_expected,
             "native sparse transform differs from expected values");
+
+    // Holder with HDF5's default flags, as h5py opens by default: native
+    // read-only opens share it on the first attempt.
+    check_native_reads_while_held(
+        source_path, destination_path, dense, options,
+        "default_ro", H5F_ACC_RDONLY, false);
+    // Holder with locking disabled: the first attempt is refused and the
+    // locking-disabled retry shares it.
+    check_native_reads_while_held(
+        source_path, destination_path, dense, options,
+        "nolock_ro", H5F_ACC_RDONLY, true);
+    // Read-write holder with default flags (AnnData backed="r+").
+    check_native_reads_while_held(
+        source_path, destination_path, dense, options,
+        "default_rw", H5F_ACC_RDWR, false);
 
     std::filesystem::remove(source_path);
     std::filesystem::remove(destination_path);
