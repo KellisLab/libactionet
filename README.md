@@ -64,12 +64,14 @@ Key CMake options (with defaults):
 OpenMP behavior:
 - Non-R builds: `AUTO` ⇒ GNU (if found) → LLVM/Clang fallback via `find_package(OpenMP)`. `INTEL` searches `libiomp5`. The build fails if no OpenMP runtime is found.
 - R builds: The R package passes `SHLIB_OPENMP_*` into these cache vars. If empty, standard OpenMP detection is attempted; the build fails if OpenMP cannot be found.
-- MKL mixing: If MKL is detected and a non-Intel OpenMP runtime is selected, a warning is emitted. Use `MKL_THREADING_LAYER=GNU` with `mkl_rt` or `MKL_THREADING=GNU` to keep a single runtime.
+- The resolved runtime is exported as `ACTIONET_OPENMP_RUNTIME_GNU|INTEL|LLVM`. GCC/Clang with `libiomp5` is supported through its GOMP compatibility layer.
+- MKL mixing: with `mkl_rt` (`BLA_VENDOR=Intel10_64_dyn`), the Python extension selects the matching MKL threading layer (GNU for libgomp, INTEL for libiomp5/libomp) and the LP64 interface at import, unless `MKL_THREADING_LAYER` / `MKL_INTERFACE_LAYER` are set. Explicit link lines must use the matching `mkl_gnu_thread` / `mkl_intel_thread` (`MKL_THREADING`); configure warns on a mismatch and when the BLAS/LAPACK libraries bring a second OpenMP runtime.
 
 BLAS behavior:
 - MKL is preferred when detectable (`MKLROOT`, `libmkl_rt`). With `MKL_THREADING` set, an explicit MKL link line is used to avoid unintended `mkl_intel_thread`.
 - Apple: Accelerate is supported and detected.
 - Generic/system BLAS is used otherwise; `cblas.h` is searched in common system/conda/Homebrew paths.
+- ILP64 (64-bit integer) BLAS/LAPACK is rejected at configure time: Armadillo is built without `ARMA_BLAS_LONG_LONG`.
 
 ## Building Standalone (C++)
 ```bash
@@ -99,7 +101,7 @@ Currently exercises `tools/xicor` and `tools/enrichment` (golden values against 
   ```bash
   pip install .                        # defaults
   # or, to force MKL GNU threading:
-  MKL_THREADING_LAYER=GNU pip install . -C cmake.define.MKL_THREADING=GNU
+  pip install . -C cmake.define.MKL_THREADING=GNU
   # or to switch OpenMP runtime:
   pip install . -C cmake.define.LIBACTIONET_OPENMP_RUNTIME=INTEL
   # to mirror R's native-tuned builds (when portability is not required):
@@ -110,7 +112,7 @@ Currently exercises `tools/xicor` and `tools/enrichment` (golden values against 
   ```
 
 ## Conda Environments
-- If MKL is present, it will be preferred. To avoid `libiomp5` when using GNU OpenMP, set `MKL_THREADING_LAYER=GNU` and/or `MKL_THREADING=GNU` so the link line uses `mkl_gnu_thread`.
+- If MKL is present, it will be preferred. To avoid `libiomp5` when using GNU OpenMP, link `mkl_rt` (the extension selects the GNU layer at import) or set `MKL_THREADING=GNU` so the link line uses `mkl_gnu_thread`.
 - Ensure `mkl-include` is installed if building against MKL.
 
 ## Troubleshooting

@@ -16,12 +16,267 @@ This module conditionally defines the following:
 ``BLAS_HEADERS_USE``
     Location of required CBLAS headers for Intel MKL and Apple Accelerate. Unset if other BLAS is used.
 
+``ACTIONET_BLAS_MKL_RT``
+    PUBLIC compile definition when the BLAS/LAPACK link line contains the MKL
+    single dynamic library ``mkl_rt``, whose threading and interface layers are
+    chosen at runtime (the Python extension selects them at import). Explicit
+    layer link lines (``Intel10_64lp``) fix the layers at link time.
+
+Outside R builds, ``CONFIGURE_BLAS`` rejects ILP64 BLAS/LAPACK and records the
+resolved configuration in ``actionet`` target properties ``LIBACTIONET_INFO_*``
+(``BLA_VENDOR``, ``BLAS_VENDOR``, ``BLAS_LIBRARIES``, ``LAPACK_LIBRARIES``,
+``CBLAS_INCLUDE_DIR``, ``BLAS_MKL``, ``BLAS_ACCELERATE``, ``BLAS_MKL_RT``).
+``CHECK_BLAS_OPENMP_RUNTIMES`` runs after ``CONFIGURE_OPENMP`` and warns
+about mixed OpenMP runtimes.
+
 The following variables control the behaviour of this module:
 
 ``BLA_VENDOR`` (optional)
     Specify vendor for BLAS and LAPACK
 
 ]=============================================================================]
+
+include(ConfigureOpenMP) # library name helpers
+
+## Armadillo is built without ARMA_BLAS_LONG_LONG, so it passes 32-bit
+## integers to BLAS/LAPACK; an ILP64 library would read them as 64-bit.
+function(LIBACTIONET_REJECT_ILP64 reason)
+    message(FATAL_ERROR
+        "ILP64 BLAS/LAPACK is not supported (${reason}).\n"
+        "libactionet builds Armadillo without ARMA_BLAS_LONG_LONG, so it passes 32-bit integers "
+        "to BLAS/LAPACK. Select an LP64 (32-bit integer) BLAS/LAPACK, e.g. BLA_VENDOR=OpenBLAS, "
+        "Intel10_64lp or Intel10_64_dyn.")
+endfunction()
+
+function(LIBACTIONET_CHECK_BLAS_VENDOR_LP64)
+    string(TOLOWER "${BLA_VENDOR}" _vendor)
+    if (_vendor MATCHES "ilp64|_64ilp")
+        libactionet_reject_ilp64("BLA_VENDOR=${BLA_VENDOR}")
+    endif ()
+    if (DEFINED BLA_SIZEOF_INTEGER AND "${BLA_SIZEOF_INTEGER}" STREQUAL "8")
+        libactionet_reject_ilp64("BLA_SIZEOF_INTEGER=8")
+    endif ()
+endfunction()
+
+function(LIBACTIONET_CHECK_BLAS_LIBRARIES_LP64)
+    foreach (_lib IN LISTS BLAS_LIBRARIES LAPACK_LIBRARIES)
+        libactionet_library_stem(_stem "${_lib}")
+        string(TOLOWER "${_stem}" _stem)
+        # mkl_intel_ilp64, armpl_ilp64, openblas64_, openblas_64, openblaso64
+        # (Fedora), flexiblas64, blas64 / lapack64 (Debian reference ILP64)
+        if (_stem MATCHES "ilp64|^openblas[op]?_?64|^flexiblas_?64|^c?blas64|^lapacke?64")
+            libactionet_reject_ilp64("${_lib}")
+        endif ()
+    endforeach ()
+
+    set(_openblas_config "${BLAS_HEADERS_USE}/openblas_config.h")
+    if (BLAS_HEADERS_USE AND EXISTS "${_openblas_config}")
+        file(STRINGS "${_openblas_config}" _openblas_int64
+             REGEX "^[ \t]*#[ \t]*define[ \t]+OPENBLAS_USE64BITINT")
+        if (_openblas_int64)
+            libactionet_reject_ilp64("${_openblas_config} defines OPENBLAS_USE64BITINT")
+        endif ()
+    endif ()
+endfunction()
+
+## Vendor family of a BLAS/LAPACK link line ("generic" if unrecognised).
+function(LIBACTIONET_BLAS_VENDOR_OF out)
+    set(_vendor "")
+    foreach (_lib IN LISTS ARGN)
+        libactionet_library_stem(_stem "${_lib}")
+        string(TOLOWER "${_stem}" _stem)
+        if (_stem MATCHES "^mkl")
+            set(_vendor "MKL")
+        elseif (_lib MATCHES "Accelerate|vecLib")
+            set(_vendor "Accelerate")
+        elseif (_stem MATCHES "^openblas")
+            set(_vendor "OpenBLAS")
+        elseif (_stem MATCHES "^flexiblas")
+            set(_vendor "FlexiBLAS")
+        elseif (_stem MATCHES "^blis")
+            set(_vendor "BLIS")
+        elseif (_stem MATCHES "^armpl")
+            set(_vendor "ArmPL")
+        elseif (_stem MATCHES "^nvpl")
+            set(_vendor "NVPL")
+        elseif (_stem MATCHES "^essl")
+            set(_vendor "ESSL")
+        endif ()
+        if (_vendor)
+            break()
+        endif ()
+    endforeach ()
+    if (NOT _vendor)
+        set(_vendor "generic")
+    endif ()
+    set(${out} "${_vendor}" PARENT_SCOPE)
+endfunction()
+
+## Libraries a shared library depends on directly (DT_NEEDED / LC_LOAD_DYLIB).
+## Empty when the item is not an existing shared library or no tool is found.
+function(LIBACTIONET_SHARED_LIBRARY_NEEDED out item)
+    set(_needed "")
+    if (IS_ABSOLUTE "${item}" AND EXISTS "${item}" AND NOT IS_DIRECTORY "${item}")
+        get_filename_component(_name "${item}" NAME)
+        if (APPLE AND _name MATCHES "\\.dylib$")
+            find_program(LIBACTIONET_OTOOL_EXECUTABLE NAMES otool)
+            mark_as_advanced(LIBACTIONET_OTOOL_EXECUTABLE)
+            if (LIBACTIONET_OTOOL_EXECUTABLE)
+                execute_process(COMMAND "${LIBACTIONET_OTOOL_EXECUTABLE}" -L "${item}"
+                                OUTPUT_VARIABLE _out ERROR_QUIET RESULT_VARIABLE _rc)
+                if (_rc EQUAL 0)
+                    string(REPLACE "\n" ";" _lines "${_out}")
+                    foreach (_line IN LISTS _lines)
+                        if (_line MATCHES "^[ \t]+([^ \t]+) \\(")
+                            list(APPEND _needed "${CMAKE_MATCH_1}")
+                        endif ()
+                    endforeach ()
+                endif ()
+            endif ()
+        elseif (NOT APPLE AND _name MATCHES "\\.so(\\.|$)")
+            find_program(LIBACTIONET_READELF_EXECUTABLE NAMES readelf)
+            find_program(LIBACTIONET_OBJDUMP_EXECUTABLE NAMES objdump)
+            mark_as_advanced(LIBACTIONET_READELF_EXECUTABLE LIBACTIONET_OBJDUMP_EXECUTABLE)
+            if (LIBACTIONET_READELF_EXECUTABLE)
+                set(_cmd "${LIBACTIONET_READELF_EXECUTABLE}" -d "${item}")
+                set(_regex "\\(NEEDED\\).*\\[(.+)\\]")
+            elseif (LIBACTIONET_OBJDUMP_EXECUTABLE)
+                set(_cmd "${LIBACTIONET_OBJDUMP_EXECUTABLE}" -p "${item}")
+                set(_regex "^[ \t]*NEEDED[ \t]+([^ \t]+)")
+            else ()
+                set(_cmd "")
+            endif ()
+            if (_cmd)
+                execute_process(COMMAND ${_cmd} OUTPUT_VARIABLE _out ERROR_QUIET RESULT_VARIABLE _rc)
+                if (_rc EQUAL 0)
+                    string(REPLACE "\n" ";" _lines "${_out}")
+                    foreach (_line IN LISTS _lines)
+                        if (_line MATCHES "${_regex}")
+                            list(APPEND _needed "${CMAKE_MATCH_1}")
+                        endif ()
+                    endforeach ()
+                endif ()
+            endif ()
+        endif ()
+    endif ()
+    set(${out} "${_needed}" PARENT_SCOPE)
+endfunction()
+
+## Reject ILP64 libraries, flag mkl_rt and record the resolved BLAS/LAPACK
+## configuration on the target (non-R builds).
+macro(CONFIGURE_BLAS_ABI libtarget)
+    libactionet_check_blas_libraries_lp64()
+
+    set(_blas_mkl_rt FALSE)
+    foreach (_lib IN LISTS BLAS_LIBRARIES LAPACK_LIBRARIES)
+        libactionet_library_stem(_stem "${_lib}")
+        if (_stem STREQUAL "mkl_rt")
+            set(_blas_mkl_rt TRUE)
+        endif ()
+    endforeach ()
+    if (_blas_mkl_rt)
+        target_compile_definitions(${libtarget} PUBLIC ACTIONET_BLAS_MKL_RT=1)
+    endif ()
+
+    get_target_property(_blas_defs ${libtarget} INTERFACE_COMPILE_DEFINITIONS)
+    set(_blas_mkl_headers FALSE)
+    set(_blas_accelerate FALSE)
+    if (_blas_defs)
+        if ("LIBACTIONET_BLAS_MKL" IN_LIST _blas_defs)
+            set(_blas_mkl_headers TRUE)
+        endif ()
+        if ("LIBACTIONET_BLAS_ACCELERATE" IN_LIST _blas_defs)
+            set(_blas_accelerate TRUE)
+        endif ()
+    endif ()
+
+    libactionet_blas_vendor_of(_blas_vendor ${BLAS_LIBRARIES} ${LAPACK_LIBRARIES})
+    set_target_properties(${libtarget} PROPERTIES
+            LIBACTIONET_INFO_BLA_VENDOR "${BLA_VENDOR}"
+            LIBACTIONET_INFO_BLAS_VENDOR "${_blas_vendor}"
+            LIBACTIONET_INFO_BLAS_LIBRARIES "${BLAS_LIBRARIES}"
+            LIBACTIONET_INFO_LAPACK_LIBRARIES "${LAPACK_LIBRARIES}"
+            LIBACTIONET_INFO_CBLAS_INCLUDE_DIR "${BLAS_HEADERS_USE}"
+            LIBACTIONET_INFO_BLAS_MKL ${_blas_mkl_headers}
+            LIBACTIONET_INFO_BLAS_ACCELERATE ${_blas_accelerate}
+            LIBACTIONET_INFO_BLAS_MKL_RT ${_blas_mkl_rt})
+    message(STATUS "BLAS vendor: ${_blas_vendor} (mkl_rt: ${_blas_mkl_rt}, MKL headers: ${_blas_mkl_headers})")
+endmacro()
+
+## Warn when the OpenMP runtime and the BLAS/LAPACK libraries bring more than
+## one OpenMP runtime into the process, or when an explicit MKL link line uses
+## a threading library that does not match the runtime. Call after
+## CONFIGURE_BLAS and CONFIGURE_OPENMP (non-R builds).
+function(CHECK_BLAS_OPENMP_RUNTIMES libtarget)
+    get_target_property(_omp_family ${libtarget} LIBACTIONET_INFO_OPENMP_RUNTIME)
+    get_target_property(_omp_library ${libtarget} LIBACTIONET_INFO_OPENMP_LIBRARY)
+    get_target_property(_blas_mkl_rt ${libtarget} LIBACTIONET_INFO_BLAS_MKL_RT)
+    if (NOT _omp_family)
+        return()
+    endif ()
+    if (NOT _omp_library)
+        set(_omp_library "compiler default")
+    endif ()
+
+    set(_link_items ${BLAS_LIBRARIES} ${LAPACK_LIBRARIES})
+    if (_link_items)
+        list(REMOVE_DUPLICATES _link_items)
+    endif ()
+
+    set(_families "${_omp_family}")
+    set(_sources "${_omp_family}: OpenMP runtime ${_omp_library}")
+    foreach (_item IN LISTS _link_items)
+        libactionet_openmp_family_of(_family "${_item}")
+        if (_family)
+            list(APPEND _families "${_family}")
+            list(APPEND _sources "${_family}: BLAS/LAPACK link item ${_item}")
+        endif ()
+        libactionet_shared_library_needed(_needed "${_item}")
+        foreach (_dep IN LISTS _needed)
+            libactionet_openmp_family_of(_family "${_dep}")
+            if (_family)
+                list(APPEND _families "${_family}")
+                list(APPEND _sources "${_family}: ${_dep} (needed by ${_item})")
+            endif ()
+        endforeach ()
+
+        libactionet_library_stem(_stem "${_item}")
+        if (_stem STREQUAL "mkl_gnu_thread" AND NOT _omp_family STREQUAL "GNU")
+            message(WARNING
+                "MKL link line uses mkl_gnu_thread (GNU OpenMP) but the OpenMP runtime is ${_omp_family} "
+                "(${_omp_library}). Link mkl_intel_thread (MKL_THREADING=INTEL) or select "
+                "LIBACTIONET_OPENMP_RUNTIME=GNU.")
+        elseif (_stem STREQUAL "mkl_intel_thread" AND _omp_family STREQUAL "GNU")
+            message(WARNING
+                "MKL link line uses mkl_intel_thread (Intel OpenMP) but the OpenMP runtime is GNU "
+                "(${_omp_library}). Link mkl_gnu_thread (MKL_THREADING=GNU), use mkl_rt "
+                "(BLA_VENDOR=Intel10_64_dyn) or select LIBACTIONET_OPENMP_RUNTIME=INTEL.")
+        endif ()
+    endforeach ()
+
+    list(REMOVE_DUPLICATES _families)
+    list(LENGTH _families _n_families)
+    if (_n_families GREATER 1)
+        string(REPLACE ";" "\n  " _sources_text "${_sources}")
+        string(REPLACE ";" ", " _families_text "${_families}")
+        message(WARNING
+            "More than one OpenMP runtime family (${_families_text}) is linked:\n  ${_sources_text}\n"
+            "Two OpenMP runtimes in one process oversubscribe threads and can crash. Use a BLAS built "
+            "against the selected runtime or change LIBACTIONET_OPENMP_RUNTIME.")
+    endif ()
+
+    if (_blas_mkl_rt)
+        if (_omp_family STREQUAL "GNU")
+            set(_mkl_layer "GNU")
+        else ()
+            set(_mkl_layer "INTEL")
+        endif ()
+        message(STATUS
+            "MKL (mkl_rt) with ${_omp_family} OpenMP runtime: the Python extension selects MKL's "
+            "${_mkl_layer} threading layer and LP64 interface at import; MKL_THREADING_LAYER / "
+            "MKL_INTERFACE_LAYER in the environment take precedence.")
+    endif ()
+endfunction()
 
 ## Set BLAS vendor default (allow overrides via -DBLA_VENDOR=...)
 macro(CONFIGURE_BLAS_VENDOR_DEFAULT)
@@ -319,6 +574,10 @@ endmacro()
 macro(CONFIGURE_BLAS libtarget)
     message(NOTICE "Configuring BLAS/LAPACK")
 
+    if (NOT LIBACTIONET_BUILD_R)
+        libactionet_check_blas_vendor_lp64()
+    endif ()
+
     # Store the BLA_VENDOR for potential retry
     set(_SAVED_BLA_VENDOR "${BLA_VENDOR}")
 
@@ -343,4 +602,8 @@ macro(CONFIGURE_BLAS libtarget)
     set(BLA_VENDOR "${_SAVED_BLA_VENDOR}")
 
     CONFIGURE_BLAS_DEPENDS(${libtarget})
+
+    if (NOT LIBACTIONET_BUILD_R)
+        CONFIGURE_BLAS_ABI(${libtarget})
+    endif ()
 endmacro()

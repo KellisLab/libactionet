@@ -179,6 +179,10 @@ if (NOT OpenMP_FOUND)
         "To explicitly select a runtime, set LIBACTIONET_OPENMP_RUNTIME (GNU|INTEL|LLVM).")
 endif ()
 
+if (NOT LIBACTIONET_BUILD_R)
+    CHECK_BLAS_OPENMP_RUNTIMES(actionet)
+endif ()
+
 # Upper bound on Armadillo's internal OpenMP threads. Armadillo uses
 # min(omp_get_max_threads(), ARMA_OPENMP_THREADS), so a large constant leaves
 # the runtime thread count in charge instead of the build host's core count.

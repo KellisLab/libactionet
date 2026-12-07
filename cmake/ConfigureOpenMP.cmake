@@ -21,17 +21,83 @@ The following variables control the behaviour of this module:
     Target CPU architecture (arm64, x86_64, aarch64, etc.). Used to determine
     correct Homebrew installation paths.
 
+Outside the R SHLIB branch, the resolved runtime family is published as a
+PUBLIC compile definition ``ACTIONET_OPENMP_RUNTIME_GNU``, ``_INTEL`` or
+``_LLVM``, and recorded with the runtime library in the ``actionet`` target
+properties ``LIBACTIONET_INFO_OPENMP_RUNTIME`` / ``LIBACTIONET_INFO_OPENMP_LIBRARY``.
+
 ]=============================================================================]
+
+include_guard(GLOBAL)
 
 set(LIBACTIONET_OPENMP_RUNTIME "AUTO" CACHE STRING "OpenMP runtime: AUTO, GNU, INTEL, LLVM")
 set_property(CACHE LIBACTIONET_OPENMP_RUNTIME PROPERTY STRINGS AUTO GNU INTEL LLVM)
 set(LIBACTIONET_OPENMP_CXXFLAGS "" CACHE STRING "OpenMP CXX flags (R builds)")
 set(LIBACTIONET_OPENMP_LDFLAGS "" CACHE STRING "OpenMP linker flags (R builds)")
 
+## Library name without directory, "-l"/"lib" prefix and shared/static suffix
+## (libgomp-a34b3233.so.1.0.0 -> gomp-a34b3233, -lomp -> omp).
+function(LIBACTIONET_LIBRARY_STEM out item)
+    get_filename_component(_stem "${item}" NAME)
+    string(REGEX REPLACE "^-l" "" _stem "${_stem}")
+    string(REGEX REPLACE "^lib" "" _stem "${_stem}")
+    string(REGEX REPLACE "\\.(so|dylib|a|tbd|dll|lib)(\\..*)?$" "" _stem "${_stem}")
+    string(REGEX REPLACE "(\\.[0-9]+)+$" "" _stem "${_stem}")
+    set(${out} "${_stem}" PARENT_SCOPE)
+endfunction()
+
+## OpenMP runtime family (GNU, INTEL, LLVM) of a library path or name, or "".
+function(LIBACTIONET_OPENMP_FAMILY_OF out item)
+    libactionet_library_stem(_stem "${item}")
+    set(_family "")
+    if (_stem MATCHES "^gomp([-.]|$)")
+        set(_family "GNU")
+    elseif (_stem MATCHES "^iomp5([-.]|$)")
+        set(_family "INTEL")
+    elseif (_stem MATCHES "^omp([-.]|$)")
+        set(_family "LLVM")
+    endif ()
+    set(${out} "${_family}" PARENT_SCOPE)
+endfunction()
+
+## Runtime family and library of a FindOpenMP result; falls back to the
+## compiler's default runtime when the result names no runtime library.
+function(LIBACTIONET_OPENMP_INFER_FROM_FINDOPENMP out_family out_library)
+    set(_family "")
+    set(_library "")
+    foreach (_item IN LISTS OpenMP_CXX_LIBRARIES OpenMP_CXX_LIB_NAMES)
+        libactionet_openmp_family_of(_item_family "${_item}")
+        if (_item_family)
+            set(_family "${_item_family}")
+            if (IS_ABSOLUTE "${_item}")
+                set(_library "${_item}")
+            elseif (DEFINED OpenMP_${_item}_LIBRARY)
+                set(_library "${OpenMP_${_item}_LIBRARY}")
+            endif ()
+            break()
+        endif ()
+    endforeach ()
+    if (NOT _family)
+        if (CMAKE_CXX_COMPILER_ID MATCHES "^Intel")
+            set(_family "INTEL")
+        elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            set(_family "GNU")
+        elseif (APPLE OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            set(_family "LLVM")
+        else ()
+            set(_family "GNU")
+        endif ()
+    endif ()
+    set(${out_family} "${_family}" PARENT_SCOPE)
+    set(${out_library} "${_library}" PARENT_SCOPE)
+endfunction()
+
 macro(CONFIGURE_OPENMP libtarget)
     message(NOTICE "Configuring OpenMP support")
 
     set(_openmp_handled FALSE)
+    set(_omp_family "")
+    set(_omp_library "")
 
     if (LIBACTIONET_BUILD_R)
         string(STRIP "${LIBACTIONET_OPENMP_CXXFLAGS}" _r_openmp_cxxflags)
@@ -86,6 +152,8 @@ macro(CONFIGURE_OPENMP libtarget)
                 target_compile_options(${libtarget} PUBLIC -Xclang -fopenmp)
                 target_link_options(${libtarget} PUBLIC -Xclang -fopenmp)
                 set(OpenMP_FOUND TRUE)
+                set(_omp_family "LLVM")
+                set(_omp_library "${_conda_libomp}")
             else()
                 message(STATUS "CONDA_PREFIX set but libomp not found there; falling through to Homebrew.")
             endif()
@@ -141,6 +209,8 @@ macro(CONFIGURE_OPENMP libtarget)
                     target_link_options(${libtarget} PUBLIC -Xclang -fopenmp)
 
                     set(OpenMP_FOUND TRUE)
+                    set(_omp_family "LLVM")
+                    set(_omp_library "${OpenMP_libomp_LIBRARY}")
                     break()
                 endif()
             endforeach()
@@ -177,8 +247,9 @@ macro(CONFIGURE_OPENMP libtarget)
 
         # Auto runtime selection:
         # - If MKL is present and libiomp5 is available, pick Intel OMP.
-        # - If MKL is present but libiomp5 is missing, fall back to GNU OMP and force
-        #   MKL_THREADING_LAYER=GNU to avoid mixed runtimes.
+        # - If MKL is present but libiomp5 is missing, fall back to GNU OMP. An
+        #   mkl_rt build then selects MKL's GNU threading layer when _core is
+        #   imported; an explicit link line needs mkl_gnu_thread.
         # - Otherwise prefer GNU (or Intel if using Intel compilers).
         if (_omp_runtime STREQUAL "AUTO")
             if (_mkl_detected)
@@ -190,8 +261,7 @@ macro(CONFIGURE_OPENMP libtarget)
                     message(STATUS "AUTO OpenMP: MKL detected with libiomp5 available; selecting INTEL runtime.")
                 else()
                     set(_omp_runtime "GNU")
-                    set(_force_mkl_threading_layer_gnu TRUE)
-                    message(STATUS "AUTO OpenMP: MKL detected without libiomp5; selecting GNU runtime and setting MKL_THREADING_LAYER=GNU.")
+                    message(STATUS "AUTO OpenMP: MKL detected without libiomp5; selecting GNU runtime.")
                 endif()
             elseif (_omp_compiler_id MATCHES "INTEL")
                 set(_omp_runtime "INTEL")
@@ -229,12 +299,8 @@ macro(CONFIGURE_OPENMP libtarget)
                 target_compile_options(${libtarget} PUBLIC -fopenmp)
                 target_link_options(${libtarget} PUBLIC -fopenmp)
                 target_link_libraries(${libtarget} PUBLIC "${OPENMP_GOMP_LIBRARY}")
-
-                if (_mkl_detected)
-                    # Force MKL to use GNU threading to avoid runtime mismatch.
-                    set(ENV{MKL_THREADING_LAYER} "GNU")
-                    message(STATUS "Configured MKL_THREADING_LAYER=GNU for MKL + GNU OpenMP build.")
-                endif()
+                set(_omp_family "GNU")
+                set(_omp_library "${OPENMP_GOMP_LIBRARY}")
             else()
                 message(WARNING "GNU OpenMP (libgomp) not found; falling back to default OpenMP detection.")
                 find_package(OpenMP QUIET)
@@ -248,7 +314,8 @@ macro(CONFIGURE_OPENMP libtarget)
                 else()
                     set(_omp_compile_flag "-fopenmp")
                     set(_omp_link_flag "")
-                    message(WARNING "Intel OpenMP runtime selected with non-Intel compiler; ensure toolchain compatibility.")
+                    message(STATUS "Intel OpenMP runtime (libiomp5) with ${CMAKE_CXX_COMPILER_ID}: "
+                                   "supported through libiomp5's GOMP compatibility layer.")
                 endif()
 
                 set(OpenMP_C_FLAGS "${_omp_compile_flag}")
@@ -263,6 +330,8 @@ macro(CONFIGURE_OPENMP libtarget)
                     target_link_options(${libtarget} PUBLIC ${_omp_link_flag})
                 endif()
                 target_link_libraries(${libtarget} PUBLIC "${OPENMP_IOMP5_LIBRARY}")
+                set(_omp_family "INTEL")
+                set(_omp_library "${OPENMP_IOMP5_LIBRARY}")
             else()
                 message(WARNING "Intel OpenMP runtime requested but libiomp5 not found; falling back to default OpenMP detection.")
                 find_package(OpenMP QUIET)
@@ -280,30 +349,39 @@ macro(CONFIGURE_OPENMP libtarget)
                 target_compile_options(${libtarget} PUBLIC -fopenmp)
                 target_link_options(${libtarget} PUBLIC -fopenmp)
                 target_link_libraries(${libtarget} PUBLIC "${OPENMP_OMP_LIBRARY}")
+                set(_omp_family "LLVM")
+                set(_omp_library "${OPENMP_OMP_LIBRARY}")
             else()
                 message(WARNING "LLVM OpenMP runtime requested but libomp not found; falling back to default OpenMP detection.")
                 find_package(OpenMP QUIET)
             endif()
         endif()
-
-        if (OpenMP_FOUND)
-            if (_mkl_detected AND NOT _omp_runtime STREQUAL "INTEL")
-                message(WARNING "MKL detected with ${_omp_runtime} OpenMP runtime. Set MKL_THREADING_LAYER=GNU or select LIBACTIONET_OPENMP_RUNTIME=INTEL to avoid mixed runtimes.")
-            endif()
-        endif()
+        # MKL threading-layer consistency is checked after BLAS and OpenMP are
+        # both resolved (CHECK_BLAS_OPENMP_RUNTIMES in ConfigureBLAS.cmake).
     endif()
 
     if (OpenMP_FOUND)
         # The conda/Homebrew and explicit-runtime branches link the runtime
         # directly and never create these targets; FindOpenMP results
         # (including on macOS) are linked here.
-        if (NOT OPENMP_GOMP_LIBRARY AND NOT OPENMP_IOMP5_LIBRARY AND NOT OPENMP_OMP_LIBRARY AND NOT _openmp_handled)
+        if (NOT _omp_family AND NOT _openmp_handled)
             if (TARGET OpenMP::OpenMP_C)
                 target_link_libraries(${libtarget} PUBLIC OpenMP::OpenMP_C)
             endif()
             if (TARGET OpenMP::OpenMP_CXX)
                 target_link_libraries(${libtarget} PUBLIC OpenMP::OpenMP_CXX)
             endif()
+        endif()
+
+        if (NOT _openmp_handled)
+            if (NOT _omp_family)
+                libactionet_openmp_infer_from_findopenmp(_omp_family _omp_library)
+            endif()
+            target_compile_definitions(${libtarget} PUBLIC ACTIONET_OPENMP_RUNTIME_${_omp_family}=1)
+            set_target_properties(${libtarget} PROPERTIES
+                    LIBACTIONET_INFO_OPENMP_RUNTIME "${_omp_family}"
+                    LIBACTIONET_INFO_OPENMP_LIBRARY "${_omp_library}")
+            message(STATUS "OpenMP runtime: ${_omp_family} (${_omp_library})")
         endif()
 
         message(STATUS "OpenMP successfully configured")
