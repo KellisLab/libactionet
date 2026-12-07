@@ -55,16 +55,17 @@ _EXCLUDE/            Deprecated/archived code (not compiled)
 Key CMake options (with defaults):
 - `BLA_VENDOR` (`All`): BLAS/LAPACK vendor. If unset and MKL is detected, it defaults to `Intel10_64lp` (non-R builds).
 - `MKL_THREADING` (unset): When set to `GNU|INTEL|SEQUENTIAL` and MKL libs are found, libactionet links explicitly to the chosen threading variant (`mkl_gnu_thread`, `mkl_intel_thread`, or `mkl_sequential`) along with `mkl_intel_lp64` and `mkl_core`. This prevents accidental linkage to `mkl_intel_thread` when GNU OMP is desired.
-- `LIBACTIONET_OPENMP_RUNTIME` (`AUTO`): `AUTO|GNU|INTEL|LLVM`. AUTO defaults to GNU unless using Intel compilers. R builds ignore this and use R's OpenMP flags.
+- `LIBACTIONET_OPENMP_RUNTIME` (`AUTO`): `AUTO|GNU|INTEL|LLVM`. AUTO selects INTEL when MKL and `libiomp5` are found or with Intel compilers, LLVM with Clang, and GNU otherwise. Clang with GNU is rejected at configure time. R builds ignore this and use R's OpenMP flags.
 - `LIBACTIONET_OPENMP_CXXFLAGS` / `LIBACTIONET_OPENMP_LDFLAGS` (empty): Used by the R build to pass `SHLIB_OPENMP_*` flags into the static library build.
 - `LIBACTIONET_BUILD_R` (`OFF`): Enable R integration mode (set by the R wrapper).
 - `TARGET_ARCHITECTURE` (macOS/R builds): Set by the R configure script to match R's target arch; used for Apple-specific paths.
-- `CMAKE_INTERPROCEDURAL_OPTIMIZATION` (`OFF`): Enable LTO/IPO if your toolchain supports it.
+- `CMAKE_INTERPROCEDURAL_OPTIMIZATION` (`OFF`): Enable LTO/IPO in standalone builds if your toolchain supports it. The Python build ignores it and uses `ACTIONET_ENABLE_LTO` (default ON, `_core` only) and `ACTIONET_ENABLE_LIBRARY_LTO` (default OFF).
 
 OpenMP behavior:
-- Non-R builds: `AUTO` ⇒ GNU (if found) → LLVM/Clang fallback via `find_package(OpenMP)`. `INTEL` searches `libiomp5`. The build fails if no OpenMP runtime is found.
+- Non-R builds: `AUTO` ⇒ INTEL (MKL with `libiomp5`, or Intel compilers), LLVM (Clang) or GNU. `GNU` searches `libgomp`, `INTEL` searches `libiomp5` and `LLVM` searches `libomp`; when the selected runtime is not found, `find_package(OpenMP)` is the fallback. The build fails if no OpenMP runtime is found.
+- Clang's OpenMP code calls `__kmpc_*` entry points that `libgomp` lacks, so Clang with `GNU` fails at configure time. The compiler's `-fopenmp` link flag, which adds its own runtime, is used only when that runtime is the selected one, so GCC with `LLVM` links `libomp` alone (`libomp` also provides GCC's `GOMP_*` entry points).
 - R builds: The R package passes `SHLIB_OPENMP_*` into these cache vars. If empty, standard OpenMP detection is attempted; the build fails if OpenMP cannot be found.
-- The resolved runtime is exported as `ACTIONET_OPENMP_RUNTIME_GNU|INTEL|LLVM`. GCC/Clang with `libiomp5` is supported through its GOMP compatibility layer.
+- The resolved runtime is exported as `ACTIONET_OPENMP_RUNTIME_GNU|INTEL|LLVM`. GCC with `libiomp5` is supported through its GOMP compatibility layer; Clang calls `libiomp5` directly.
 - MKL mixing: with `mkl_rt` (`BLA_VENDOR=Intel10_64_dyn`), the Python extension selects the matching MKL threading layer (GNU for libgomp, INTEL for libiomp5/libomp) and the LP64 interface at import, unless `MKL_THREADING_LAYER` / `MKL_INTERFACE_LAYER` are set. Explicit link lines must use the matching `mkl_gnu_thread` / `mkl_intel_thread` (`MKL_THREADING`); configure warns on a mismatch and when the BLAS/LAPACK libraries bring a second OpenMP runtime.
 
 BLAS behavior:
@@ -83,11 +84,16 @@ cmake --build . -j$(nproc)
 ## Regression Tests (optional)
 ```bash
 mkdir -p build_tests && cd build_tests
-cmake -DLIBACTIONET_BUILD_TESTS=ON ..
-cmake --build . --target test_xicor_enrichment -j$(nproc)
-./tests/test_xicor_enrichment
+cmake -DCMAKE_BUILD_TYPE=Release -DLIBACTIONET_BUILD_TESTS=ON ..
+cmake --build . -j$(nproc)
+ctest --output-on-failure    # or run a single binary, e.g. ./tests/test_xicor_enrichment
 ```
-Currently exercises `tools/xicor` and `tools/enrichment` (golden values against R's `XICOR::xicor` asymptotic path).
+Tests:
+- `xicor_enrichment`: `tools/xicor` and `tools/enrichment` (golden values against R's `XICOR::xicor` asymptotic path).
+- `index_overflow`: 64-bit index arithmetic in the ACTION solvers, the inline dense kernels and the IRLB workspace guard.
+- `action_decomp`: `decompACTION` k-range, block offsets, and results independent of loop order and thread count.
+- `graph_diagonal_fill`: diagonal handling in `normalizeGraph` and `runLPA` on graphs with isolated nodes.
+- `h5ad_matrix_io` (only with `LIBACTIONET_ENABLE_HDF5=ON`): h5ad matrix I/O and backed operators, including reads of a file that another handle already holds open.
 
 ## R Package Build Notes
 - The R wrapper's `configure` script passes R's `SHLIB_OPENMP_*` into `LIBACTIONET_OPENMP_*`. If R reports no OpenMP flags, standard OpenMP detection is attempted; the build will fail if no OpenMP runtime is found.
@@ -104,12 +110,12 @@ Currently exercises `tools/xicor` and `tools/enrichment` (golden values against 
   pip install . -C cmake.define.MKL_THREADING=GNU
   # or to switch OpenMP runtime:
   pip install . -C cmake.define.LIBACTIONET_OPENMP_RUNTIME=INTEL
-  # to mirror R's native-tuned builds (when portability is not required):
-  pip install . -C cmake.define.MKL_THREADING=INTEL \
-                   -C cmake.define.LIBACTIONET_OPENMP_RUNTIME=INTEL \
-                   -C cmake.define.CMAKE_CXX_FLAGS="-march=native -mtune=native -O3 -ffp-contract=fast -funroll-loops -fomit-frame-pointer -fno-strict-aliasing" \
-                   -C cmake.define.CMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+  # CPU-specific build (when portability is not required), from the actionet-python root:
+  ./install_optimized.sh --native
+  # also apply LTO to the static library (LTO of _core is on by default):
+  pip install . -C cmake.define.ACTIONET_ENABLE_LIBRARY_LTO=ON
   ```
+  See "Optimized Builds" in the actionet-python README for the flags `install_optimized.sh` sets.
 
 ## Conda Environments
 - If MKL is present, it will be preferred. To avoid `libiomp5` when using GNU OpenMP, link `mkl_rt` (the extension selects the GNU layer at import) or set `MKL_THREADING=GNU` so the link line uses `mkl_gnu_thread`.

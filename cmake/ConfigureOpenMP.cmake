@@ -247,10 +247,13 @@ macro(CONFIGURE_OPENMP libtarget)
 
         # Auto runtime selection:
         # - If MKL is present and libiomp5 is available, pick Intel OMP.
-        # - If MKL is present but libiomp5 is missing, fall back to GNU OMP. An
-        #   mkl_rt build then selects MKL's GNU threading layer when _core is
-        #   imported; an explicit link line needs mkl_gnu_thread.
-        # - Otherwise prefer GNU (or Intel if using Intel compilers).
+        # - If MKL is present but libiomp5 is missing, fall back to GNU OMP (LLVM
+        #   OMP with Clang). An mkl_rt build then selects MKL's matching
+        #   threading layer when _core is imported; an explicit GNU link line
+        #   needs mkl_gnu_thread.
+        # - Otherwise prefer GNU (Intel with Intel compilers, LLVM with Clang).
+        # Clang's OpenMP code calls the __kmpc_* entry points, which libomp and
+        # libiomp5 provide and libgomp does not.
         if (_omp_runtime STREQUAL "AUTO")
             if (_mkl_detected)
                 if (NOT OPENMP_IOMP5_LIBRARY)
@@ -259,6 +262,9 @@ macro(CONFIGURE_OPENMP libtarget)
                 if (OPENMP_IOMP5_LIBRARY)
                     set(_omp_runtime "INTEL")
                     message(STATUS "AUTO OpenMP: MKL detected with libiomp5 available; selecting INTEL runtime.")
+                elseif (_omp_compiler_id STREQUAL "CLANG")
+                    set(_omp_runtime "LLVM")
+                    message(STATUS "AUTO OpenMP: MKL detected without libiomp5, Clang compiler; selecting LLVM runtime.")
                 else()
                     set(_omp_runtime "GNU")
                     message(STATUS "AUTO OpenMP: MKL detected without libiomp5; selecting GNU runtime.")
@@ -266,10 +272,20 @@ macro(CONFIGURE_OPENMP libtarget)
             elseif (_omp_compiler_id MATCHES "INTEL")
                 set(_omp_runtime "INTEL")
                 message(STATUS "AUTO OpenMP: Intel compiler detected; selecting INTEL runtime.")
+            elseif (_omp_compiler_id STREQUAL "CLANG")
+                set(_omp_runtime "LLVM")
+                message(STATUS "AUTO OpenMP: Clang compiler detected; selecting LLVM runtime.")
             else()
                 set(_omp_runtime "GNU")
                 message(STATUS "AUTO OpenMP: no MKL detected; selecting GNU runtime.")
             endif()
+        endif()
+
+        if (_omp_runtime STREQUAL "GNU" AND _omp_compiler_id STREQUAL "CLANG")
+            message(FATAL_ERROR
+                    "LIBACTIONET_OPENMP_RUNTIME=GNU is not supported with Clang: Clang's OpenMP code calls "
+                    "__kmpc_* entry points that libgomp does not provide. Use LIBACTIONET_OPENMP_RUNTIME=LLVM "
+                    "(libomp) or INTEL (libiomp5).")
         endif()
 
         if (_omp_runtime STREQUAL "GNU")
@@ -296,8 +312,12 @@ macro(CONFIGURE_OPENMP libtarget)
                 set(OpenMP_gomp_LIBRARY "${OPENMP_GOMP_LIBRARY}")
                 set(OpenMP_FOUND TRUE)
 
+                # The driver's -fopenmp link flag adds the compiler's own runtime,
+                # so it is only passed when that runtime is the selected one.
                 target_compile_options(${libtarget} PUBLIC -fopenmp)
-                target_link_options(${libtarget} PUBLIC -fopenmp)
+                if (_omp_compiler_id STREQUAL "GNU")
+                    target_link_options(${libtarget} PUBLIC -fopenmp)
+                endif()
                 target_link_libraries(${libtarget} PUBLIC "${OPENMP_GOMP_LIBRARY}")
                 set(_omp_family "GNU")
                 set(_omp_library "${OPENMP_GOMP_LIBRARY}")
@@ -347,7 +367,9 @@ macro(CONFIGURE_OPENMP libtarget)
                 set(OpenMP_FOUND TRUE)
 
                 target_compile_options(${libtarget} PUBLIC -fopenmp)
-                target_link_options(${libtarget} PUBLIC -fopenmp)
+                if (_omp_compiler_id STREQUAL "CLANG")
+                    target_link_options(${libtarget} PUBLIC -fopenmp)
+                endif()
                 target_link_libraries(${libtarget} PUBLIC "${OPENMP_OMP_LIBRARY}")
                 set(_omp_family "LLVM")
                 set(_omp_library "${OPENMP_OMP_LIBRARY}")
