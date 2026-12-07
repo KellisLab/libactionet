@@ -11,56 +11,20 @@
 #include <omp.h>
 #endif
 
-#if defined(__linux__) && !defined(__ANDROID__)
-#include <sched.h>
-#endif
-
-// Returns the number of CPUs available to this process.
-// Detection priority:
-//   1. OMP_NUM_THREADS env var (explicit user/scheduler intent, capped at hw)
-//   2. sched_getaffinity (cgroup cpuset / taskset), only when it actively
-//      restricts below hardware count — some schedulers (SGE) leave the
-//      affinity mask at 1 core even when more slots are allocated
-//   3. std::thread::hardware_concurrency (full node)
-//
-// The result is cached in a function-local static at first call: env-var and
-// affinity are read once per process. This matches the OpenMP runtime's own
-// behavior (OMP_NUM_THREADS is read at library init) and removes the syscall
-// / getenv from every hot-path get_num_threads() invocation. When GPU work
-// lands, this free function will be replaced by an ExecutionPolicy struct.
-namespace detail {
-inline unsigned int compute_max_threads_() {
-    unsigned int hw = std::thread::hardware_concurrency();
-    if (hw == 0) hw = 1;
-
-    const char* omp_env = std::getenv("OMP_NUM_THREADS");
-    if (omp_env) {
-        int omp_val = std::atoi(omp_env);
-        if (omp_val > 0) {
-            return std::min(static_cast<unsigned int>(omp_val), hw);
-        }
-    }
-
-#if defined(__linux__) && !defined(__ANDROID__)
-    cpu_set_t cpuset;
-    if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
-        unsigned int count = static_cast<unsigned int>(CPU_COUNT(&cpuset));
-        if (count > 0 && count < hw) {
-            return count;
-        }
-    }
-#endif
-
-    return hw;
-}
-} // namespace detail
-
-inline unsigned int get_max_threads() {
-    static const unsigned int cached = detail::compute_max_threads_();
-    return cached;
-}
-
 namespace actionet {
+
+// Number of threads the next OpenMP parallel region would use (at least 1).
+// Queried on every call so OMP_NUM_THREADS, the affinity mask (both applied by
+// the OpenMP runtime), omp_set_num_threads() and threadpoolctl limits all apply.
+inline unsigned int get_max_threads() {
+#if defined(_OPENMP)
+    const int n = omp_get_max_threads();
+    return n > 0 ? static_cast<unsigned int>(n) : 1u;
+#else
+    const unsigned int hw = std::thread::hardware_concurrency();
+    return hw > 0 ? hw : 1u;
+#endif
+}
 
 namespace detail {
 inline unsigned int& outer_parallel_depth_() {
@@ -82,7 +46,7 @@ public:
 };
 
 inline unsigned get_num_threads(unsigned int max_threads = 0, const unsigned int thread_no = 0) {
-    const unsigned int hw = get_max_threads();
+    const unsigned int hw = actionet::get_max_threads();
     max_threads = (max_threads > 0) ? std::min(max_threads, hw) : hw;
 
     unsigned int threads_use;
@@ -165,5 +129,11 @@ public:
 };
 
 } // namespace actionet
+
+// Kept for actionet-r, which calls the global-namespace name.
+[[deprecated("use actionet::get_max_threads()")]]
+inline unsigned int get_max_threads() {
+    return actionet::get_max_threads();
+}
 
 #endif //ACTIONET_UTILS_PARALLEL_HPP

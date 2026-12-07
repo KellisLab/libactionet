@@ -63,7 +63,7 @@ void verboseStatus(const UwotArgs& method_args, std::size_t requested_threads) {
     stderr_printf("Optimizing for %d epochs with %d threads \n", method_args.n_epochs, (int)method_args.n_threads);
     if (method_args.debug_runtime_diagnostics) {
         stderr_printf("Runtime diagnostics: requested_threads=%zu, effective_threads=%zu, max_threads=%u\n",
-                      requested_threads, method_args.n_threads, get_max_threads());
+                      requested_threads, method_args.n_threads, actionet::get_max_threads());
         stderr_printf("Runtime diagnostics: batch=%s, grain_size=%zu, approx_pow=%s, rng_type='%s', optimizer='%s'\n",
                       method_args.batch ? "true" : "false", method_args.grain_size,
                       method_args.approx_pow ? "true" : "false", method_args.get_rng_type().c_str(),

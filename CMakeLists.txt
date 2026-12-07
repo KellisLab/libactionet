@@ -39,14 +39,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-## Detect usable logical CPUs
-cmake_host_system_information(RESULT NPROC QUERY NUMBER_OF_LOGICAL_CORES)
-message(STATUS "Detecting CPU cores: ${NPROC}")
-if (NPROC GREATER_EQUAL 6)
-    math(EXPR NPROC "${NPROC} - 2" OUTPUT_FORMAT DECIMAL)
-    message(STATUS "Using ${NPROC} cores")
-endif ()
-
 ############# INITIALIZE LIBRARY
 ## Add all C/C++ code to sources for compilation
 file(GLOB_RECURSE SOURCES_ACTION CONFIGURE_DEPENDS src/action/*.cpp)
@@ -77,6 +69,14 @@ add_library(actionet STATIC
         src/extern/colorspace.cpp
 )
 
+# Keep library and inline/template symbols out of the dynamic symbol table of
+# whatever shared object links this archive.
+set_target_properties(actionet PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        POSITION_INDEPENDENT_CODE ON
+)
+
 ############# FUNCTIONS AND MACROS
 ## Handle R build configuration FIRST (before CONFIGURE_APPLE) to extract architecture
 if (LIBACTIONET_BUILD_R)
@@ -100,7 +100,20 @@ elseif (UNIX) # Build for Unix-alike configurations (including macOS)
     # Use packaged Armadillo
     target_include_directories(
             actionet
-            PRIVATE "${actionet_SOURCE_DIR}/include/extern/armadillo"
+            PUBLIC "${actionet_SOURCE_DIR}/include/extern/armadillo"
+    )
+
+    # Same Armadillo configuration as libactionet_config.hpp, applied to every
+    # consumer TU regardless of include order. Empty values match the header
+    # defines (Armadillo's config.hpp defines ARMA_BLAS_UNDERSCORE unguarded).
+    target_compile_definitions(
+            actionet
+            PUBLIC
+            ARMA_DONT_USE_WRAPPER=
+            ARMA_BLAS_UNDERSCORE=
+            ARMA_USE_LAPACK=
+            ARMA_USE_BLAS=
+            ARMA_64BIT_WORD=
     )
 endif ()
 
@@ -149,8 +162,8 @@ endif()
 target_include_directories(
         actionet
         PRIVATE "${actionet_SOURCE_DIR}/include/extern/gcem"
-        PRIVATE "${actionet_SOURCE_DIR}/include/extern"
-        PRIVATE "${actionet_SOURCE_DIR}/include"
+        PUBLIC "${actionet_SOURCE_DIR}/include/extern"
+        PUBLIC "${actionet_SOURCE_DIR}/include"
 )
 
 
@@ -166,9 +179,12 @@ if (NOT OpenMP_FOUND)
         "To explicitly select a runtime, set LIBACTIONET_OPENMP_RUNTIME (GNU|INTEL|LLVM).")
 endif ()
 
-# Set OpenMP thread count in Armadillo configuration
-target_compile_definitions(actionet PUBLIC ARMA_OPENMP_THREADS=${NPROC})
-message(STATUS "OpenMP enabled with ${NPROC} threads")
+# Upper bound on Armadillo's internal OpenMP threads. Armadillo uses
+# min(omp_get_max_threads(), ARMA_OPENMP_THREADS), so a large constant leaves
+# the runtime thread count in charge instead of the build host's core count.
+set(LIBACTIONET_ARMA_OPENMP_THREADS 256)
+target_compile_definitions(actionet PUBLIC ARMA_OPENMP_THREADS=${LIBACTIONET_ARMA_OPENMP_THREADS})
+message(STATUS "Armadillo OpenMP thread cap (ARMA_OPENMP_THREADS): ${LIBACTIONET_ARMA_OPENMP_THREADS}")
 
 ## Additional (optional) compiler options
 target_compile_options(actionet PRIVATE -Wno-psabi -Wno-deprecated-declarations)# -ferror-limit=10)#-fmax-errors=10)

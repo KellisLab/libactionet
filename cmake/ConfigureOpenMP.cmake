@@ -81,10 +81,10 @@ macro(CONFIGURE_OPENMP libtarget)
             set(_conda_omp_h  "$ENV{CONDA_PREFIX}/include/omp.h")
             if (EXISTS "${_conda_libomp}" AND EXISTS "${_conda_omp_h}")
                 message(STATUS "Found conda libomp at: $ENV{CONDA_PREFIX}")
-                target_include_directories(${libtarget} PRIVATE "$ENV{CONDA_PREFIX}/include")
-                target_link_libraries(${libtarget} PRIVATE "${_conda_libomp}")
-                target_compile_options(${libtarget} PRIVATE -Xclang -fopenmp)
-                target_link_options(${libtarget} PRIVATE -Xclang -fopenmp)
+                target_include_directories(${libtarget} PUBLIC "$ENV{CONDA_PREFIX}/include")
+                target_link_libraries(${libtarget} PUBLIC "${_conda_libomp}")
+                target_compile_options(${libtarget} PUBLIC -Xclang -fopenmp)
+                target_link_options(${libtarget} PUBLIC -Xclang -fopenmp)
                 set(OpenMP_FOUND TRUE)
             else()
                 message(STATUS "CONDA_PREFIX set but libomp not found there; falling through to Homebrew.")
@@ -133,12 +133,12 @@ macro(CONFIGURE_OPENMP libtarget)
                     endif()
 
                     # Add include and library directories
-                    target_include_directories(${libtarget} PRIVATE "${HOMEBREW_PATH}/include")
-                    target_link_libraries(${libtarget} PRIVATE "${OpenMP_libomp_LIBRARY}")
+                    target_include_directories(${libtarget} PUBLIC "${HOMEBREW_PATH}/include")
+                    target_link_libraries(${libtarget} PUBLIC "${OpenMP_libomp_LIBRARY}")
 
                     # Add OpenMP compiler flags (separate -Xclang and -fopenmp)
-                    target_compile_options(${libtarget} PRIVATE -Xclang -fopenmp)
-                    target_link_options(${libtarget} PRIVATE -Xclang -fopenmp)
+                    target_compile_options(${libtarget} PUBLIC -Xclang -fopenmp)
+                    target_link_options(${libtarget} PUBLIC -Xclang -fopenmp)
 
                     set(OpenMP_FOUND TRUE)
                     break()
@@ -203,7 +203,21 @@ macro(CONFIGURE_OPENMP libtarget)
         endif()
 
         if (_omp_runtime STREQUAL "GNU")
-            find_library(OPENMP_GOMP_LIBRARY NAMES gomp HINTS ${_omp_search_paths})
+            # GCC keeps the unversioned libgomp.so in its private library
+            # directory (e.g. /usr/lib/gcc/x86_64-linux-gnu/13 on Ubuntu).
+            set(_gomp_hints ${_omp_search_paths})
+            execute_process(
+                    COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libgomp.so
+                    OUTPUT_VARIABLE _gomp_compiler_path
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET
+            )
+            if (IS_ABSOLUTE "${_gomp_compiler_path}")
+                get_filename_component(_gomp_compiler_dir "${_gomp_compiler_path}" DIRECTORY)
+                list(APPEND _gomp_hints "${_gomp_compiler_dir}")
+            endif()
+
+            find_library(OPENMP_GOMP_LIBRARY NAMES gomp HINTS ${_gomp_hints})
             if (OPENMP_GOMP_LIBRARY)
                 set(OpenMP_C_FLAGS "-fopenmp")
                 set(OpenMP_CXX_FLAGS "-fopenmp")
@@ -212,9 +226,9 @@ macro(CONFIGURE_OPENMP libtarget)
                 set(OpenMP_gomp_LIBRARY "${OPENMP_GOMP_LIBRARY}")
                 set(OpenMP_FOUND TRUE)
 
-                target_compile_options(${libtarget} PRIVATE -fopenmp)
-                target_link_options(${libtarget} PRIVATE -fopenmp)
-                target_link_libraries(${libtarget} PRIVATE "${OPENMP_GOMP_LIBRARY}")
+                target_compile_options(${libtarget} PUBLIC -fopenmp)
+                target_link_options(${libtarget} PUBLIC -fopenmp)
+                target_link_libraries(${libtarget} PUBLIC "${OPENMP_GOMP_LIBRARY}")
 
                 if (_mkl_detected)
                     # Force MKL to use GNU threading to avoid runtime mismatch.
@@ -244,11 +258,11 @@ macro(CONFIGURE_OPENMP libtarget)
                 set(OpenMP_iomp5_LIBRARY "${OPENMP_IOMP5_LIBRARY}")
                 set(OpenMP_FOUND TRUE)
 
-                target_compile_options(${libtarget} PRIVATE ${_omp_compile_flag})
+                target_compile_options(${libtarget} PUBLIC ${_omp_compile_flag})
                 if (_omp_link_flag)
-                    target_link_options(${libtarget} PRIVATE ${_omp_link_flag})
+                    target_link_options(${libtarget} PUBLIC ${_omp_link_flag})
                 endif()
-                target_link_libraries(${libtarget} PRIVATE "${OPENMP_IOMP5_LIBRARY}")
+                target_link_libraries(${libtarget} PUBLIC "${OPENMP_IOMP5_LIBRARY}")
             else()
                 message(WARNING "Intel OpenMP runtime requested but libiomp5 not found; falling back to default OpenMP detection.")
                 find_package(OpenMP QUIET)
@@ -263,9 +277,9 @@ macro(CONFIGURE_OPENMP libtarget)
                 set(OpenMP_omp_LIBRARY "${OPENMP_OMP_LIBRARY}")
                 set(OpenMP_FOUND TRUE)
 
-                target_compile_options(${libtarget} PRIVATE -fopenmp)
-                target_link_options(${libtarget} PRIVATE -fopenmp)
-                target_link_libraries(${libtarget} PRIVATE "${OPENMP_OMP_LIBRARY}")
+                target_compile_options(${libtarget} PUBLIC -fopenmp)
+                target_link_options(${libtarget} PUBLIC -fopenmp)
+                target_link_libraries(${libtarget} PUBLIC "${OPENMP_OMP_LIBRARY}")
             else()
                 message(WARNING "LLVM OpenMP runtime requested but libomp not found; falling back to default OpenMP detection.")
                 find_package(OpenMP QUIET)
@@ -280,13 +294,15 @@ macro(CONFIGURE_OPENMP libtarget)
     endif()
 
     if (OpenMP_FOUND)
-        # If we didn't already link (Homebrew case), do it here for standard CMake OpenMP targets
-        if ((NOT APPLE OR NOT TARGET OpenMP::OpenMP_CXX) AND NOT OPENMP_GOMP_LIBRARY AND NOT OPENMP_IOMP5_LIBRARY AND NOT OPENMP_OMP_LIBRARY AND NOT _openmp_handled)
+        # The conda/Homebrew and explicit-runtime branches link the runtime
+        # directly and never create these targets; FindOpenMP results
+        # (including on macOS) are linked here.
+        if (NOT OPENMP_GOMP_LIBRARY AND NOT OPENMP_IOMP5_LIBRARY AND NOT OPENMP_OMP_LIBRARY AND NOT _openmp_handled)
             if (TARGET OpenMP::OpenMP_C)
-                target_link_libraries(${libtarget} PRIVATE OpenMP::OpenMP_C)
+                target_link_libraries(${libtarget} PUBLIC OpenMP::OpenMP_C)
             endif()
             if (TARGET OpenMP::OpenMP_CXX)
-                target_link_libraries(${libtarget} PRIVATE OpenMP::OpenMP_CXX)
+                target_link_libraries(${libtarget} PUBLIC OpenMP::OpenMP_CXX)
             endif()
         endif()
 

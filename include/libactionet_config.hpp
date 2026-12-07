@@ -30,13 +30,12 @@
 
 
 ////////////////////////////////////////////////////////////////
-// idk why this is like this but it was for a reason
+// Forced on (not just Armadillo's 64-bit default) so RcppArmadillo builds
+// also use 64-bit indices. Non-R builds also get it as a CMake definition.
 ////////////////////////////////////////////////////////////////
-#undef ARMA_64BIT_WORD
-#define ARMA_64BIT_WORD
-// #ifndef ARMA_64BIT_WORD
-//     #define ARMA_64BIT_WORD // Automatic on 64-bit archs, but overrides RcppArmadillo 32-bit
-// #endif //ARMA_64BIT_WORD
+#ifndef ARMA_64BIT_WORD
+    #define ARMA_64BIT_WORD
+#endif //ARMA_64BIT_WORD
 
 //#define ARMA_BLAS_LONG_LONG
 
@@ -69,9 +68,10 @@
 
 #else
 
-    // TODO: stdio macros
+    #include <cstdio>
+
     #define stdout_printf printf
-    #define stderr_printf printf
+    #define stderr_printf(...) fprintf(stderr, __VA_ARGS__)
     #define FLUSH fflush(stdout)
 
     #include "armadillo"
