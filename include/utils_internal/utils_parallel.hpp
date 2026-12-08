@@ -1,80 +1,26 @@
 #ifndef ACTIONET_UTILS_PARALLEL_HPP
 #define ACTIONET_UTILS_PARALLEL_HPP
 
+#include "core/threads.hpp"
+
 #include <thread>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
-
 namespace actionet {
 
-// Number of threads the next OpenMP parallel region would use (at least 1).
-// Queried on every call so OMP_NUM_THREADS, the affinity mask (both applied by
-// the OpenMP runtime), omp_set_num_threads() and threadpoolctl limits all apply.
-inline unsigned int get_max_threads() {
-#if defined(_OPENMP)
-    const int n = omp_get_max_threads();
-    return n > 0 ? static_cast<unsigned int>(n) : 1u;
-#else
-    const unsigned int hw = std::thread::hardware_concurrency();
-    return hw > 0 ? hw : 1u;
-#endif
-}
-
-namespace detail {
-inline unsigned int& outer_parallel_depth_() {
-    static thread_local unsigned int depth = 0;
-    return depth;
-}
-} // namespace detail
-
-// Marks work owned by a coarse-grained ACTION parallel loop.  The explicit
-// marker is needed because some OpenMP runtimes report a one-thread team as
-// inactive, which would otherwise allow a nested helper to start a new team.
-class OuterParallelRegionScope {
-public:
-    OuterParallelRegionScope() { ++detail::outer_parallel_depth_(); }
-    ~OuterParallelRegionScope() { --detail::outer_parallel_depth_(); }
-
-    OuterParallelRegionScope(const OuterParallelRegionScope&) = delete;
-    OuterParallelRegionScope& operator=(const OuterParallelRegionScope&) = delete;
-};
-
+// Legacy thread_no resolution; new code uses ExecutionPolicy (core/execution_policy.hpp).
 inline unsigned get_num_threads(unsigned int max_threads = 0, const unsigned int thread_no = 0) {
-    const unsigned int hw = actionet::get_max_threads();
-    max_threads = (max_threads > 0) ? std::min(max_threads, hw) : hw;
-
-    unsigned int threads_use;
-
-    if (thread_no <= 0) {
-        threads_use = max_threads;
-    }
-    else if (thread_no > 1) {
-        threads_use = std::min(thread_no, max_threads);
-    }
-    else {
-        threads_use = 1;
-    }
-
-    return (threads_use);
+    return detail::capped_threads_(max_threads, thread_no);
 }
 
-// Nested-OMP guard: returns 1 at every nesting level below an OpenMP region,
-// including a serialized num_threads(1) region.  Intel OpenMP may report
-// omp_in_parallel() == false for that serialized case even though launching a
-// new inner team would violate the outer ACTION thread limit.
+// Nested-OMP guard: returns 1 below any OpenMP region or inside an
+// OuterParallelRegionScope.  Same as ExecutionPolicy::resolved_threads().
 inline unsigned get_num_threads_nested_safe(unsigned int max_threads = 0,
                                             const unsigned int thread_no = 0) {
-#if defined(_OPENMP)
-    if (omp_get_level() > 0 || detail::outer_parallel_depth_() > 0) return 1;
-#else
-    if (detail::outer_parallel_depth_() > 0) return 1;
-#endif
+    if (detail::nested_serial_()) return 1;
     return get_num_threads(max_threads, thread_no);
 }
 

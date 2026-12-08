@@ -1,6 +1,7 @@
 #include "action/action_decomp.hpp"
 #include "action/spa.hpp"
 #include "action/aa.hpp"
+#include "core/parallel.hpp"
 #include "utils_internal/utils_parallel.hpp"
 
 namespace actionet {
@@ -43,9 +44,9 @@ namespace actionet {
 
         // Levels are independent, so the order does not change results. Cost grows
         // with k: hand out the largest levels first so they do not finish last.
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(threads_use)
-        for (int kk = 0; kk < k_tot; kk++) {
-            const int k = k_max - kk;
+        const ExecutionPolicy policy = policy_from_thread_no(threads_use);
+        parallel_for_safe(0, k_tot, policy, Schedule::Dynamic(1), [&](std::ptrdiff_t kk) {
+            const int k = k_max - static_cast<int>(kk);
             OuterParallelRegionScope outer_parallel_scope;
             ResSPA SPA_res = runSPA(S_r, k);
             trace.selected_cols[k] = std::move(SPA_res.selected_cols);
@@ -59,7 +60,7 @@ namespace actionet {
             trace.H_stacked.rows(off, off + k - 1) = AA_res(1);
 
             progress.increment();
-        }
+        });
 
         progress.stop();
         stdout_printf("\r\tCompleted: %d/%d (100.0%%)  \n", k_tot, k_tot);

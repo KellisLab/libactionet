@@ -1,6 +1,7 @@
 #include "network/build_network.hpp"
 #include "network/build_network_core.hpp"
 #include "_hnsw_imp.hpp"
+#include "core/parallel.hpp"
 #include "utils_internal/utils_parallel.hpp"
 #include <algorithm>
 #include <atomic>
@@ -558,6 +559,7 @@ buildNetworkCore_KstarNN(const float*                        X,
 
     const bool   jsd    = (p.distance_metric == "jsd");
     const int    threads_use = checked_hnsw_threads(n, p.thread_no);
+    const auto   policy = actionet::policy_from_thread_no(p.thread_no);
     const auto   n_ll   = static_cast<long long>(n);
     const auto   hnsw_dim = compute_hnsw_storage_dim(dim, h.M);
 
@@ -575,16 +577,22 @@ buildNetworkCore_KstarNN(const float*                        X,
     idx_kstar.hnsw->setEf(h.ef);
 
     // Each thread uses its own row_buf scratch for load_row().
+    actionet::ParallelGuard build_guard(policy);
     #pragma omp parallel num_threads(threads_use)
     {
+        actionet::ParallelGuard::Worker w(build_guard);
         std::vector<float> row_buf;
         #pragma omp for nowait schedule(static)
         for (long long j = 0; j < n_ll; ++j) {
-            const auto idx = static_cast<std::size_t>(j);
-            const float* row = reader.load_row(idx, row_buf);
-            idx_kstar.hnsw->addPoint(row, idx);
+            w.run([&] {
+                const auto idx = static_cast<std::size_t>(j);
+                const float* row = reader.load_row(idx, row_buf);
+                idx_kstar.hnsw->addPoint(row, idx);
+            });
         }
+        w.finish();
     }
+    build_guard.rethrow();
 
     stdout_printf("done\n");
     FLUSH;
@@ -607,78 +615,84 @@ buildNetworkCore_KstarNN(const float*                        X,
     std::vector<AdaptiveScratch> per_thread(static_cast<std::size_t>(threads_use));
     std::atomic<int> tid_counter{0};
 
+    actionet::ParallelGuard query_guard(policy);
     #pragma omp parallel num_threads(threads_use)
     {
+        actionet::ParallelGuard::Worker w(query_guard);
         const int tid = tid_counter.fetch_add(1, std::memory_order_relaxed);
         AdaptiveScratch& sc = per_thread[static_cast<std::size_t>(tid)];
 
         #pragma omp for nowait schedule(static)
         for (long long v = 0; v < n_ll; ++v) {
-            const auto src = static_cast<std::size_t>(v);
-            const float* row = reader.load_row(src, sc.row_buf);
+            w.run([&] {
+                const auto src = static_cast<std::size_t>(v);
+                const float* row = reader.load_row(src, sc.row_buf);
 
-            // Drain the max-heap into sc.knn_result (farthest-first order),
-            // then iterate in reverse for ascending-distance order.
-            auto heap = idx_kstar.hnsw->searchKnn(row, kNN + 1);
-            sc.knn_result.clear();
-            sc.knn_result.reserve(heap.size());
-            while (!heap.empty()) {
-                sc.knn_result.push_back(heap.top());
-                heap.pop();
-            }
-            // sc.knn_result is now farthest-first; iterate reversed = closest-first.
-
-            // For JSD, clamp returned distances to [0,1] before the cutoff.
-            if (jsd) {
-                for (auto& pr : sc.knn_result) {
-                    pr.first = std::max(0.0f, std::min(1.0f, pr.first));
+                // Drain the max-heap into sc.knn_result (farthest-first order),
+                // then iterate in reverse for ascending-distance order.
+                auto heap = idx_kstar.hnsw->searchKnn(row, kNN + 1);
+                sc.knn_result.clear();
+                sc.knn_result.reserve(heap.size());
+                while (!heap.empty()) {
+                    sc.knn_result.push_back(heap.top());
+                    heap.pop();
                 }
-            }
+                // sc.knn_result is now farthest-first; iterate reversed = closest-first.
 
-            // Walk in ascending-distance order; skip self by label.
-            std::size_t neighbor_no = kNN;  // default: keep all non-self neighbors
-            double      beta_sum    = 0.0;
-            double      beta_sq_sum = 0.0;
-            std::size_t k           = 0;    // count of non-self neighbors seen
-
-            for (auto it = sc.knn_result.rbegin(); it != sc.knn_result.rend(); ++it) {
-                if (static_cast<std::size_t>(it->second) == src) continue;
-                ++k;
-                const double beta = LC * static_cast<double>(it->first);
-                beta_sum    += beta;
-                beta_sq_sum += beta * beta;
-                const double inner  = static_cast<double>(k)
-                    + beta_sum * beta_sum
-                    - static_cast<double>(k) * beta_sq_sum;
-                const double lambda = (1.0 / static_cast<double>(k))
-                    * (beta_sum + std::sqrt(std::max(0.0, inner)));
-                if (lambda < beta) {
-                    // First failing neighbor: set cutoff to k (exclusive).
-                    // Do not emit this neighbor.
-                    neighbor_no = k;
-                    break;
+                // For JSD, clamp returned distances to [0,1] before the cutoff.
+                if (jsd) {
+                    for (auto& pr : sc.knn_result) {
+                        pr.first = std::max(0.0f, std::min(1.0f, pr.first));
+                    }
                 }
-                if (k >= kNN) break;
-            }
 
-            // Emit accepted neighbors (positions 1..neighbor_no-1 in
-            // 1-indexed non-self order) into local edge accumulators.
-            std::size_t emitted = 0;
-            for (auto it = sc.knn_result.rbegin();
-                 it != sc.knn_result.rend() && emitted < neighbor_no - 1;
-                 ++it) {
-                if (static_cast<std::size_t>(it->second) == src) continue;
-                sc.local_edges.push_back({
-                    checked_neighbor_label(static_cast<std::size_t>(it->second),
-                                           n,
-                                           "k*nn neighbor label"),
-                    static_cast<VertexIndex>(src),
-                    it->first
-                });
-                ++emitted;
-            }
+                // Walk in ascending-distance order; skip self by label.
+                std::size_t neighbor_no = kNN;  // default: keep all non-self neighbors
+                double      beta_sum    = 0.0;
+                double      beta_sq_sum = 0.0;
+                std::size_t k           = 0;    // count of non-self neighbors seen
+
+                for (auto it = sc.knn_result.rbegin(); it != sc.knn_result.rend(); ++it) {
+                    if (static_cast<std::size_t>(it->second) == src) continue;
+                    ++k;
+                    const double beta = LC * static_cast<double>(it->first);
+                    beta_sum    += beta;
+                    beta_sq_sum += beta * beta;
+                    const double inner  = static_cast<double>(k)
+                        + beta_sum * beta_sum
+                        - static_cast<double>(k) * beta_sq_sum;
+                    const double lambda = (1.0 / static_cast<double>(k))
+                        * (beta_sum + std::sqrt(std::max(0.0, inner)));
+                    if (lambda < beta) {
+                        // First failing neighbor: set cutoff to k (exclusive).
+                        // Do not emit this neighbor.
+                        neighbor_no = k;
+                        break;
+                    }
+                    if (k >= kNN) break;
+                }
+
+                // Emit accepted neighbors (positions 1..neighbor_no-1 in
+                // 1-indexed non-self order) into local edge accumulators.
+                std::size_t emitted = 0;
+                for (auto it = sc.knn_result.rbegin();
+                     it != sc.knn_result.rend() && emitted < neighbor_no - 1;
+                     ++it) {
+                    if (static_cast<std::size_t>(it->second) == src) continue;
+                    sc.local_edges.push_back({
+                        checked_neighbor_label(static_cast<std::size_t>(it->second),
+                                               n,
+                                               "k*nn neighbor label"),
+                        static_cast<VertexIndex>(src),
+                        it->first
+                    });
+                    ++emitted;
+                }
+            });
         }
+        w.finish();
     }
+    query_guard.rethrow();
     // idx_kstar goes out of scope here — HierarchicalNSW and SpaceInterface deleted.
 
     stdout_printf("done\n");
@@ -753,6 +767,7 @@ buildNetworkCore_KNN(const float*                        X,
 
     const bool jsd         = (p.distance_metric == "jsd");
     const int  threads_use = checked_hnsw_threads(n, p.thread_no);
+    const auto policy      = actionet::policy_from_thread_no(p.thread_no);
     const auto n_ll        = static_cast<long long>(n);
     const auto hnsw_dim    = compute_hnsw_storage_dim(dim, h.M);
 
@@ -767,15 +782,21 @@ buildNetworkCore_KNN(const float*                        X,
 
     {
     PhaseTimer _t("knn:index_build");
+    actionet::ParallelGuard build_guard(policy);
     #pragma omp parallel num_threads(threads_use)
     {
+        actionet::ParallelGuard::Worker w(build_guard);
         std::vector<float> row_buf;
         #pragma omp for nowait schedule(static)
         for (long long j = 0; j < n_ll; ++j) {
-            const auto idx = static_cast<std::size_t>(j);
-            idx_knn.hnsw->addPoint(reader.load_row(idx, row_buf), idx);
+            w.run([&] {
+                const auto idx = static_cast<std::size_t>(j);
+                idx_knn.hnsw->addPoint(reader.load_row(idx, row_buf), idx);
+            });
         }
+        w.finish();
     }
+    build_guard.rethrow();
     }
 
     stdout_printf("done\n");
@@ -792,40 +813,46 @@ buildNetworkCore_KNN(const float*                        X,
 
     {
     PhaseTimer _t("knn:query");
+    actionet::ParallelGuard query_guard(policy);
     #pragma omp parallel num_threads(threads_use)
     {
+        actionet::ParallelGuard::Worker w(query_guard);
         const int tid = tid_counter.fetch_add(1, std::memory_order_relaxed);
         AdaptiveScratch& sc = per_thread[static_cast<std::size_t>(tid)];
 
         #pragma omp for nowait schedule(static)
         for (long long i = 0; i < n_ll; ++i) {
-            const auto src     = static_cast<std::size_t>(i);
-            const auto query_k = std::min(n, static_cast<std::size_t>(p.k) + 1);
-            const float* row   = reader.load_row(src, sc.row_buf);
+            w.run([&] {
+                const auto src     = static_cast<std::size_t>(i);
+                const auto query_k = std::min(n, static_cast<std::size_t>(p.k) + 1);
+                const float* row   = reader.load_row(src, sc.row_buf);
 
-            auto heap = idx_knn.hnsw->searchKnn(row, query_k);
-            sc.knn_result.clear();
-            sc.knn_result.reserve(heap.size());
-            while (!heap.empty()) {
-                sc.knn_result.push_back(heap.top());
-                heap.pop();
-            }
-            // sc.knn_result is farthest-first; iterate reversed for closest-first.
-            // Self-exclusion by label (not position).
-            int added = 0;
-            for (auto it = sc.knn_result.rbegin(); it != sc.knn_result.rend() && added < p.k; ++it) {
-                if (static_cast<std::size_t>(it->second) == src) continue;
-                sc.local_edges.push_back({
-                    static_cast<VertexIndex>(src),
-                    checked_neighbor_label(static_cast<std::size_t>(it->second),
-                                           n,
-                                           "knn neighbor label"),
-                    it->first
-                });
-                ++added;
-            }
+                auto heap = idx_knn.hnsw->searchKnn(row, query_k);
+                sc.knn_result.clear();
+                sc.knn_result.reserve(heap.size());
+                while (!heap.empty()) {
+                    sc.knn_result.push_back(heap.top());
+                    heap.pop();
+                }
+                // sc.knn_result is farthest-first; iterate reversed for closest-first.
+                // Self-exclusion by label (not position).
+                int added = 0;
+                for (auto it = sc.knn_result.rbegin(); it != sc.knn_result.rend() && added < p.k; ++it) {
+                    if (static_cast<std::size_t>(it->second) == src) continue;
+                    sc.local_edges.push_back({
+                        static_cast<VertexIndex>(src),
+                        checked_neighbor_label(static_cast<std::size_t>(it->second),
+                                               n,
+                                               "knn neighbor label"),
+                        it->first
+                    });
+                    ++added;
+                }
+            });
         }
+        w.finish();
     }
+    query_guard.rethrow();
     }  // end knn:query PhaseTimer
     // idx_knn goes out of scope below — HierarchicalNSW and SpaceInterface
     // deleted after the accumulators are merged.

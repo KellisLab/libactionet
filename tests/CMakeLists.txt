@@ -28,6 +28,10 @@ add_executable(test_graph_diagonal_fill test_graph_diagonal_fill.cpp)
 target_link_libraries(test_graph_diagonal_fill PRIVATE actionet)
 add_test(NAME graph_diagonal_fill COMMAND test_graph_diagonal_fill)
 
+add_executable(test_parallel_safe test_parallel_safe.cpp)
+target_link_libraries(test_parallel_safe PRIVATE actionet)
+add_test(NAME parallel_safe COMMAND test_parallel_safe)
+
 if (LIBACTIONET_ENABLE_HDF5)
     add_executable(test_h5ad_matrix_io test_h5ad_matrix_io.cpp)
     target_link_libraries(test_h5ad_matrix_io PRIVATE actionet)

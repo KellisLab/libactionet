@@ -1,6 +1,7 @@
 // Solves the standard Archetypal Analysis (AA) problem
 #include "action/aa.hpp"
 #include "action/simplex_regression.hpp"
+#include "core/parallel.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
@@ -26,6 +27,7 @@ namespace actionet {
         const bool inline_kernel = small_dense::use_inline_kernel(A.n_rows, A.n_cols);
 
         for (int it = 0; it < max_it; it++) {
+            actionet::cancellation_point();
             H = actionet::runSimplexRegression(W, A, true);
 
             arma::mat R = small_dense::residual_product(A, W, H);

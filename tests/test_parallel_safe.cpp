@@ -1,0 +1,459 @@
+// parallel_for_safe, ParallelGuard and cooperative cancellation: exceptions in a
+// region are rethrown after it, thread counts match the legacy helper, and
+// cancellation stops a region promptly without leaving thread-local state on
+// pooled OpenMP threads.  A failure that escapes a region aborts this binary.
+//
+// Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_parallel_safe
+
+#include "core/checks.hpp"
+#include "core/parallel.hpp"
+#include "utils_internal/utils_parallel.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using actionet::CancellationScope;
+using actionet::CancellationToken;
+using actionet::Cancelled;
+using actionet::ExecutionPolicy;
+using actionet::ParallelGuard;
+using actionet::Schedule;
+using actionet::cancellation_point;
+using actionet::current_cancellation_token;
+using actionet::parallel_for_safe;
+using actionet::policy_from_thread_no;
+
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+int g_tests_run = 0;
+int g_tests_failed = 0;
+
+void report(bool ok, const std::string& name, const std::string& details = "") {
+    ++g_tests_run;
+    if (ok) {
+        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
+    } else {
+        ++g_tests_failed;
+        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
+        if (!details.empty()) {
+            std::fprintf(stderr, "        %s\n", details.c_str());
+        }
+    }
+}
+
+void spin_for(std::chrono::microseconds d) {
+    const auto until = Clock::now() + d;
+    while (Clock::now() < until) {
+    }
+}
+
+long long ms_between(Clock::time_point from, Clock::time_point to) {
+    return std::chrono::duration_cast<milliseconds>(to - from).count();
+}
+
+ExecutionPolicy policy_with_token(int n_threads, const CancellationToken* token) {
+    ExecutionPolicy pol = policy_from_thread_no(n_threads);
+    pol.cancel = token;
+    return pol;
+}
+
+void test_every_iteration_runs_once() {
+    const std::ptrdiff_t n = 10007;
+    for (const Schedule sched : {Schedule::Static(), Schedule::Dynamic(1), Schedule::Dynamic(64)}) {
+        std::vector<int> hits(n, 0);
+        parallel_for_safe(0, n, policy_from_thread_no(8), sched, [&](std::ptrdiff_t i) { ++hits[i]; });
+        bool ok = true;
+        for (int h : hits) ok = ok && h == 1;
+        report(ok, std::string("every iteration runs exactly once (") +
+                       (sched.kind == Schedule::Kind::Static ? "static" : "dynamic") + ", chunk " +
+                       std::to_string(sched.chunk) + ")");
+    }
+}
+
+void test_parallel_for_rethrows() {
+    for (const Schedule sched : {Schedule::Static(), Schedule::Dynamic(1)}) {
+        std::string what;
+        try {
+            parallel_for_safe(0, 10000, policy_from_thread_no(8), sched, [](std::ptrdiff_t i) {
+                if (i == 37) throw std::runtime_error("boom at 37");
+            });
+        } catch (const std::runtime_error& e) {
+            what = e.what();
+        }
+        report(what == "boom at 37",
+               std::string("parallel_for_safe rethrows a body exception at i=37 of 10000 (") +
+                   (sched.kind == Schedule::Kind::Static ? "static" : "dynamic") + ")",
+               "caught: '" + what + "'");
+    }
+
+    bool out_of_range = false;
+    try {
+        parallel_for_safe(0, 1000, policy_from_thread_no(4), Schedule::Static(),
+                          [](std::ptrdiff_t i) { if (i % 7 == 3) throw std::out_of_range("every 7th"); });
+    } catch (const std::out_of_range&) {
+        out_of_range = true;
+    }
+    report(out_of_range, "exceptions from many threads: one is rethrown with its dynamic type");
+}
+
+void test_guard_rethrows() {
+    ParallelGuard guard(ExecutionPolicy{});
+    std::atomic<int> setups{0};
+    int team = 0;
+    #pragma omp parallel num_threads(8)
+    {
+        ParallelGuard::Worker w(guard);
+        std::vector<double> scratch(16, 0.0);
+        setups.fetch_add(1);
+        #pragma omp single nowait
+        team = omp_get_num_threads();
+        #pragma omp for nowait schedule(static)
+        for (long long i = 0; i < 10000; ++i) {
+            w.run([&] {
+                scratch[static_cast<std::size_t>(i % 16)] += 1.0;
+                if (i == 37) throw std::runtime_error("guard boom");
+            });
+        }
+        w.finish();
+    }
+    std::string what;
+    try {
+        guard.rethrow();
+    } catch (const std::runtime_error& e) {
+        what = e.what();
+    }
+    report(what == "guard boom" && guard.stopped() && setups.load() == team,
+           "ParallelGuard/Worker rethrows a body exception after the region", "caught: '" + what + "'");
+}
+
+std::string compare_policy_with_legacy() {
+    const int hw = static_cast<int>(actionet::get_max_threads());
+    for (int n : {0, 1, 2, hw + 5, -1}) {
+        const ExecutionPolicy pol = policy_from_thread_no(n);
+        for (int cap : {0, 1, 3, hw + 5}) {
+            const int got = pol.resolved_threads(cap);
+            const int want = static_cast<int>(actionet::get_num_threads_nested_safe(
+                static_cast<unsigned int>(cap), static_cast<unsigned int>(n)));
+            if (got != want) {
+                return "n_threads=" + std::to_string(n) + " cap=" + std::to_string(cap) + ": " +
+                       std::to_string(got) + " vs " + std::to_string(want);
+            }
+        }
+        if (pol.resolved_threads() != static_cast<int>(actionet::get_num_threads_nested_safe(
+                                          0, static_cast<unsigned int>(n)))) {
+            return "default cap differs for n_threads=" + std::to_string(n);
+        }
+    }
+    return "";
+}
+
+void test_resolved_threads() {
+    const int hw = static_cast<int>(actionet::get_max_threads());
+    std::string failure = compare_policy_with_legacy();
+    report(failure.empty(), "resolved_threads matches get_num_threads_nested_safe outside a region", failure);
+    report(policy_from_thread_no(0).resolved_threads() == hw &&
+               policy_from_thread_no(hw + 5).resolved_threads() == hw &&
+               policy_from_thread_no(1).resolved_threads() == 1 &&
+               policy_from_thread_no(0).resolved_threads(3) == std::min(3, hw),
+           "outside a region: 0 and hw+5 resolve to get_max_threads(), caps apply");
+
+    for (int team : {1, 2}) {
+        std::string inside;
+        bool all_serial = true;
+        #pragma omp parallel num_threads(team)
+        {
+            const std::string f = compare_policy_with_legacy();
+            const bool serial = policy_from_thread_no(0).resolved_threads() == 1;
+            #pragma omp critical(test_parallel_safe_resolved)
+            {
+                if (!f.empty() && inside.empty()) inside = f;
+                all_serial = all_serial && serial;
+            }
+        }
+        report(inside.empty() && all_serial,
+               "inside a num_threads(" + std::to_string(team) + ") region: matches and resolves to 1", inside);
+    }
+
+    actionet::OuterParallelRegionScope outer;
+    failure = compare_policy_with_legacy();
+    report(failure.empty() && policy_from_thread_no(0).resolved_threads() == 1,
+           "under OuterParallelRegionScope: matches and resolves to 1", failure);
+}
+
+void test_cancel_latency() {
+    const auto every = milliseconds(50);
+    const auto trigger_after = milliseconds(150);
+
+    {
+        const auto t0 = Clock::now();
+        CancellationToken token([&] { return Clock::now() - t0 >= trigger_after; }, every);
+        bool cancelled = false;
+        try {
+            parallel_for_safe(0, 8000, policy_with_token(4, &token), Schedule::Dynamic(1),
+                              [](std::ptrdiff_t) { spin_for(milliseconds(1)); });
+        } catch (const Cancelled&) {
+            cancelled = true;
+        }
+        const long long latency = ms_between(t0 + trigger_after, Clock::now());
+        report(cancelled && latency < 2 * every.count(),
+               "poll true after 150 ms raises Cancelled within 2x the 50 ms poll interval",
+               "cancelled=" + std::to_string(cancelled) + " latency=" + std::to_string(latency) + " ms");
+    }
+
+    // The owner gets the cheap first static block and must keep polling while
+    // the other threads work; they never poll themselves.
+    const ExecutionPolicy probe = policy_from_thread_no(4);
+    const int nt = probe.resolved_threads();
+    if (nt < 2) {
+        report(true, "owner keeps polling after its share (skipped: one thread available)");
+        return;
+    }
+    const std::ptrdiff_t per_thread = 500;
+    const std::ptrdiff_t n = per_thread * nt;
+    const auto t0 = Clock::now();
+    CancellationToken token([&] { return Clock::now() - t0 >= trigger_after; }, every);
+    bool cancelled = false;
+    try {
+        parallel_for_safe(0, n, policy_with_token(4, &token), Schedule::Static(), [&](std::ptrdiff_t i) {
+            if (i >= per_thread) spin_for(milliseconds(1));
+        });
+    } catch (const Cancelled&) {
+        cancelled = true;
+    }
+    const long long latency = ms_between(t0 + trigger_after, Clock::now());
+    report(cancelled && latency < 2 * every.count(),
+           "owner keeps polling after its own share until the team is done",
+           "cancelled=" + std::to_string(cancelled) + " latency=" + std::to_string(latency) + " ms");
+}
+
+void test_poll_owner_and_rate() {
+    const auto owner = std::this_thread::get_id();
+    std::atomic<int> polls{0};
+    std::atomic<int> foreign{0};
+    CancellationToken token([&] {
+        polls.fetch_add(1);
+        if (std::this_thread::get_id() != owner) foreign.fetch_add(1);
+        return false;
+    }, milliseconds(20));
+    CancellationScope scope(&token);
+    const auto t0 = Clock::now();
+    parallel_for_safe(0, 400, policy_from_thread_no(4), Schedule::Dynamic(1), [](std::ptrdiff_t) {
+        spin_for(milliseconds(1));
+        cancellation_point();
+    });
+    const long long elapsed = ms_between(t0, Clock::now());
+    report(foreign.load() == 0 && polls.load() >= 1 && polls.load() <= elapsed / 20 + 2,
+           "poll runs only on the owner thread, at most once per interval",
+           "polls=" + std::to_string(polls.load()) + " foreign=" + std::to_string(foreign.load()) +
+               " elapsed=" + std::to_string(elapsed) + " ms");
+
+    bool poll_error = false;
+    CancellationToken failing([]() -> bool { throw std::runtime_error("poll failed"); });
+    try {
+        parallel_for_safe(0, 100, policy_with_token(4, &failing), Schedule::Static(), [](std::ptrdiff_t) {});
+    } catch (const std::runtime_error& e) {
+        poll_error = std::string(e.what()) == "poll failed";
+    }
+    report(poll_error, "an exception from poll() is rethrown after the region");
+}
+
+void test_cancellation_point() {
+    bool threw = false;
+    try {
+        cancellation_point();
+    } catch (...) {
+        threw = true;
+    }
+    report(!threw && current_cancellation_token() == nullptr, "cancellation_point without a token is a no-op");
+
+    CancellationToken token;
+    token.request();
+    {
+        CancellationScope scope(&token);
+        threw = false;
+        try {
+            cancellation_point();
+        } catch (const Cancelled&) {
+            threw = true;
+        }
+        report(threw, "cancellation_point outside any region throws once requested");
+
+        std::atomic<int> reached{0};
+        int team = 0;
+        #pragma omp parallel num_threads(2)
+        {
+            cancellation_point();
+            #pragma omp parallel num_threads(2)
+            {
+                cancellation_point();
+            }
+            #pragma omp single nowait
+            team = omp_get_num_threads();
+            reached.fetch_add(1);
+        }
+        report(reached.load() == team, "cancellation_point in raw and nested raw regions does not throw");
+
+        // A guard created inside a raw region cannot unwind, so it ignores the
+        // requested token instead of throwing Cancelled into the raw block.
+        std::atomic<int> ran{0};
+        #pragma omp parallel num_threads(2)
+        {
+            parallel_for_safe(0, 8, policy_from_thread_no(1), Schedule::Static(),
+                              [&](std::ptrdiff_t) { ran.fetch_add(1); });
+        }
+        report(ran.load() == 8 * team, "a guard inside a raw region ignores cancellation");
+    }
+
+    CancellationToken late;
+    std::atomic<int> nested_reached{0};
+    bool cancelled = false;
+    try {
+        parallel_for_safe(0, 64, policy_with_token(2, &late), Schedule::Static(), [&](std::ptrdiff_t) {
+            late.request();
+            #pragma omp parallel num_threads(2)
+            {
+                cancellation_point();
+                nested_reached.fetch_add(1);
+            }
+            cancellation_point();
+        });
+    } catch (const Cancelled&) {
+        cancelled = true;
+    }
+    report(cancelled && nested_reached.load() >= 1,
+           "in a guarded body: throws at the guard's level, not in a nested raw region");
+}
+
+void test_scope_nesting() {
+    CancellationToken a;
+    CancellationToken b;
+    bool ok = current_cancellation_token() == nullptr;
+    {
+        CancellationScope sa(&a);
+        ok = ok && current_cancellation_token() == &a;
+        {
+            CancellationScope sb(&b);
+            ok = ok && current_cancellation_token() == &b;
+            {
+                CancellationScope none(nullptr);
+                ok = ok && current_cancellation_token() == nullptr;
+            }
+            ok = ok && current_cancellation_token() == &b;
+        }
+        ok = ok && current_cancellation_token() == &a;
+    }
+    ok = ok && current_cancellation_token() == nullptr;
+    report(ok, "CancellationScope nests and restores the previous token");
+}
+
+int count_threads_with_state(int team) {
+    std::atomic<int> stale{0};
+    #pragma omp parallel num_threads(team)
+    {
+        if (current_cancellation_token() != nullptr || actionet::detail::guarded_level_() != -1) {
+            stale.fetch_add(1);
+        }
+    }
+    return stale.load();
+}
+
+void test_no_stale_state() {
+    CancellationToken token;
+    std::atomic<int> saw{0};
+    parallel_for_safe(0, 64, policy_with_token(4, &token), Schedule::Static(), [&](std::ptrdiff_t) {
+        if (current_cancellation_token() == &token && actionet::detail::guarded_level_() == 1) saw.fetch_add(1);
+    });
+    report(saw.load() == 64, "guarded bodies see the token and the guarded level");
+    report(count_threads_with_state(4) == 0, "after a guarded region, a raw region sees no token on any thread");
+
+    try {
+        parallel_for_safe(0, 64, policy_with_token(4, &token), Schedule::Dynamic(1), [](std::ptrdiff_t i) {
+            if (i == 5) throw std::runtime_error("x");
+        });
+    } catch (const std::runtime_error&) {
+    }
+    report(count_threads_with_state(4) == 0, "after a region that threw, no thread keeps the token");
+}
+
+void test_explicit_token_wins() {
+    CancellationToken bridge;
+    CancellationToken explicit_token;
+    CancellationScope scope(&bridge);
+
+    ExecutionPolicy pol = policy_from_thread_no(4);
+    const bool bridge_used = actionet::effective_token(pol) == &bridge;
+    pol.cancel = &explicit_token;
+    const bool explicit_used = actionet::effective_token(pol) == &explicit_token;
+
+    std::atomic<int> wrong{0};
+    parallel_for_safe(0, 64, pol, Schedule::Static(), [&](std::ptrdiff_t) {
+        if (current_cancellation_token() != &explicit_token) wrong.fetch_add(1);
+    });
+    report(bridge_used && explicit_used && wrong.load() == 0,
+           "an explicit policy token wins over the bridge, in the body too");
+
+    bridge.request();
+    bool cancelled = false;
+    try {
+        parallel_for_safe(0, 64, pol, Schedule::Static(), [](std::ptrdiff_t) {});
+    } catch (const Cancelled&) {
+        cancelled = true;
+    }
+    report(!cancelled, "a requested bridge token is ignored when the policy has its own");
+
+    explicit_token.request();
+    std::atomic<int> ran{0};
+    try {
+        parallel_for_safe(0, 64, pol, Schedule::Static(), [&](std::ptrdiff_t) { ran.fetch_add(1); });
+    } catch (const Cancelled&) {
+        cancelled = true;
+    }
+    report(cancelled && ran.load() == 0, "a token requested before the region skips every iteration");
+}
+
+void test_throw_if() {
+    std::string what;
+    try {
+        actionet::throw_if(true, "k_max (", 10, ") exceeds the rank ", 5);
+    } catch (const std::invalid_argument& e) {
+        what = e.what();
+    }
+    bool threw = false;
+    try {
+        actionet::throw_if(false, "unused");
+    } catch (...) {
+        threw = true;
+    }
+    report(what == "k_max (10) exceeds the rank 5" && !threw,
+           "throw_if throws std::invalid_argument with the joined message", "message: '" + what + "'");
+}
+
+} // anonymous namespace
+
+int main() {
+    std::fprintf(stderr, "Running parallel safety tests (%u threads available)\n", actionet::get_max_threads());
+
+    test_every_iteration_runs_once();
+    test_parallel_for_rethrows();
+    test_guard_rethrows();
+    test_resolved_threads();
+    test_cancel_latency();
+    test_poll_owner_and_rate();
+    test_cancellation_point();
+    test_scope_nesting();
+    test_no_stale_state();
+    test_explicit_token_wins();
+    test_throw_if();
+
+    std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
+    return g_tests_failed == 0 ? 0 : 1;
+}
