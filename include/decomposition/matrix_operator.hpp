@@ -7,15 +7,18 @@
 // matmat/rmatmat repeatedly during iterative solves.
 //
 // Design notes:
-//   - Implementations MUST be safe to call from a single thread only. Multi-
-//     threaded matvec would require careful coordination with the GIL (Python)
-//     or R runtime.
+//   - Calls on one operator object are not synchronized: make them from one
+//     thread at a time. Implementations may parallelize inside a call with
+//     OpenMP. SparseMatrixOperator runs the kernels of kernels/sparse_kernels.hpp,
+//     which the bindings call with the GIL released, on views whose owners they
+//     hold for the duration of the call (core/views.hpp).
 //   - pybind11 consumers (actionet-python) pass concrete backed subclasses
 //     (BackedSparseMatrixOperator, BackedDenseMatrixOperator) as
 //     std::shared_ptr<MatrixOperator> and downcast via dispatch_backed_op()
 //     in wp_utils.h; no Python-side subclass of this interface exists.
-//   - Dense and sparse adapters are provided for convenience when the matrix *is*
-//     in memory but a uniform operator interface is desired (e.g. testing).
+//   - Dense and sparse adapters are provided for when the matrix *is* in
+//     memory but a uniform operator interface is desired (orthogonalization,
+//     testing).
 //   - matmat / rmatmat are pure-virtual: every subclass must provide an
 //     efficient blocked implementation. The base class does not fall back to
 //     looping matvec because that fallback silently penalised subclasses that
@@ -27,6 +30,10 @@
 #define ACTIONET_MATRIX_OPERATOR_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
+#include "core/views.hpp"
+#include "core/views_arma.hpp"
+#include "kernels/sparse_kernels.hpp"
 
 namespace actionet {
 
@@ -70,6 +77,15 @@ namespace actionet {
         /// Same contract as matmat: implementations MUST provide an efficient
         /// blocked kernel.
         virtual void rmatmat(const arma::mat& X, arma::mat& Y) const = 0;
+
+        /// @brief Compute Y = A * P and Z = A' * Y.
+        ///
+        /// The default calls matmat then rmatmat. Backed operators can override
+        /// it with one fused pass over the data.
+        virtual void normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const {
+            matmat(P, Y);
+            rmatmat(Y, Z);
+        }
     };
 
     /// @brief MatrixOperator adapter for dense Armadillo matrices.
@@ -78,36 +94,84 @@ namespace actionet {
     class DenseMatrixOperator final : public MatrixOperator {
     public:
         explicit DenseMatrixOperator(const arma::mat& matrix) : matrix_(&matrix) {}
+        explicit DenseMatrixOperator(const arma::mat&&) = delete;
 
-        arma::uword rows() const override { return matrix_->n_rows; }
-        arma::uword cols() const override { return matrix_->n_cols; }
+        /// Represents oriented.m, or oriented.m' when oriented.transposed is set
+        /// (a C-order buffer), through BLAS transpose flags: no copy. oriented
+        /// and the buffer it aliases must outlive this object.
+        explicit DenseMatrixOperator(const OrientedDense& oriented)
+            : matrix_(&oriented.m), transposed_(oriented.transposed) {}
+        explicit DenseMatrixOperator(const OrientedDense&&) = delete;
 
-        void matvec(const arma::vec& x, arma::vec& y) const override { y = (*matrix_) * x; }
-        void rmatvec(const arma::vec& x, arma::vec& y) const override { y = matrix_->t() * x; }
-        void matmat(const arma::mat& X, arma::mat& Y) const override { Y = (*matrix_) * X; }
-        void rmatmat(const arma::mat& X, arma::mat& Y) const override { Y = matrix_->t() * X; }
+        arma::uword rows() const override { return transposed_ ? matrix_->n_cols : matrix_->n_rows; }
+        arma::uword cols() const override { return transposed_ ? matrix_->n_rows : matrix_->n_cols; }
+
+        void matvec(const arma::vec& x, arma::vec& y) const override {
+            if (transposed_) {
+                y = matrix_->t() * x;
+            } else {
+                y = (*matrix_) * x;
+            }
+        }
+        void rmatvec(const arma::vec& x, arma::vec& y) const override {
+            if (transposed_) {
+                y = (*matrix_) * x;
+            } else {
+                y = matrix_->t() * x;
+            }
+        }
+        void matmat(const arma::mat& X, arma::mat& Y) const override {
+            if (transposed_) {
+                Y = matrix_->t() * X;
+            } else {
+                Y = (*matrix_) * X;
+            }
+        }
+        void rmatmat(const arma::mat& X, arma::mat& Y) const override {
+            if (transposed_) {
+                Y = (*matrix_) * X;
+            } else {
+                Y = matrix_->t() * X;
+            }
+        }
 
     private:
         const arma::mat* matrix_;
+        bool transposed_ = false;
     };
 
-    /// @brief MatrixOperator adapter for sparse Armadillo matrices.
+    /// @brief MatrixOperator for in-memory sparse matrices, on the parallel
+    /// kernels of kernels/sparse_kernels.hpp.
     ///
-    /// Holds a non-owning pointer; the underlying matrix must outlive this object.
+    /// Non-owning: the matrix (or the buffers of the view) must outlive this
+    /// object and stay unmodified.
     class SparseMatrixOperator final : public MatrixOperator {
     public:
-        explicit SparseMatrixOperator(const arma::sp_mat& matrix) : matrix_(&matrix) {}
+        /// Aliases the CSC arrays of matrix (synced here).
+        explicit SparseMatrixOperator(const arma::sp_mat& matrix, const ExecutionPolicy& policy = {})
+            : view_(view_of(matrix)), policy_(policy) {}
+        explicit SparseMatrixOperator(const arma::sp_mat&&, const ExecutionPolicy& = {}) = delete;
 
-        arma::uword rows() const override { return matrix_->n_rows; }
-        arma::uword cols() const override { return matrix_->n_cols; }
+        /// CSR or CSC, used as given (no conversion).
+        explicit SparseMatrixOperator(const SparseView& view, const ExecutionPolicy& policy = {})
+            : view_(view), policy_(policy) {
+            kernels::check_sparse_input(view_, "SparseMatrixOperator");
+        }
 
-        void matvec(const arma::vec& x, arma::vec& y) const override { y = (*matrix_) * x; }
-        void rmatvec(const arma::vec& x, arma::vec& y) const override { y = matrix_->t() * x; }
-        void matmat(const arma::mat& X, arma::mat& Y) const override { Y = (*matrix_) * X; }
-        void rmatmat(const arma::mat& X, arma::mat& Y) const override { Y = matrix_->t() * X; }
+        arma::uword rows() const override { return static_cast<arma::uword>(view_.rows); }
+        arma::uword cols() const override { return static_cast<arma::uword>(view_.cols); }
+
+        void matvec(const arma::vec& x, arma::vec& y) const override { kernels::spmv(view_, x, y, policy_); }
+        void rmatvec(const arma::vec& x, arma::vec& y) const override { kernels::spmv_t(view_, x, y, policy_); }
+        void matmat(const arma::mat& X, arma::mat& Y) const override { kernels::spmm(view_, X, Y, policy_); }
+        void rmatmat(const arma::mat& X, arma::mat& Y) const override { kernels::spmm_t(view_, X, Y, policy_); }
+
+        const SparseView& view() const noexcept { return view_; }
+        const ExecutionPolicy& policy() const noexcept { return policy_; }
 
     private:
-        const arma::sp_mat* matrix_;
+        SparseView view_;
+        ExecutionPolicy policy_;
     };
 
 } // namespace actionet

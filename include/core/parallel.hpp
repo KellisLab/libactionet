@@ -245,7 +245,7 @@ public:
             if (std::chrono::steady_clock::now() < spin_until) {
                 std::this_thread::yield();
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         }
     }

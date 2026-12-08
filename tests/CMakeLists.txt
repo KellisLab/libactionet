@@ -32,6 +32,18 @@ add_executable(test_parallel_safe test_parallel_safe.cpp)
 target_link_libraries(test_parallel_safe PRIVATE actionet)
 add_test(NAME parallel_safe COMMAND test_parallel_safe)
 
+add_executable(test_views test_views.cpp)
+target_link_libraries(test_views PRIVATE actionet)
+add_test(NAME views COMMAND test_views)
+
+add_executable(test_sparse_kernels test_sparse_kernels.cpp)
+target_link_libraries(test_sparse_kernels PRIVATE actionet)
+add_test(NAME sparse_kernels COMMAND test_sparse_kernels)
+
+# Benchmark, not a test: ./bench_sparse_kernels --help
+add_executable(bench_sparse_kernels bench_sparse_kernels.cpp)
+target_link_libraries(bench_sparse_kernels PRIVATE actionet)
+
 if (LIBACTIONET_ENABLE_HDF5)
     add_executable(test_h5ad_matrix_io test_h5ad_matrix_io.cpp)
     target_link_libraries(test_h5ad_matrix_io PRIVATE actionet)
