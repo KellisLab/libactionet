@@ -1,7 +1,9 @@
 // Zero-copy views: aliases share memory with the viewed buffer, strict aliases
 // refuse to resize, C-order float64 aliases as its transpose, materialize()
 // converts any dtype and strides exactly, and view_of(sp_mat) sees element
-// writes made before it (it syncs the CSC arrays).
+// writes made before it (it syncs the CSC arrays).  to_sp_mat() builds the same
+// storage as Armadillo's batch constructor for every index, value and format
+// combination and thread count.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_views
 
@@ -266,6 +268,223 @@ void test_validate() {
            "validate(DenseView) rejects null data and negative shapes");
 }
 
+// to_sp_mat ===========================================================================================================
+
+// Row-sorted CSR arrays of a pseudo-random pattern, with explicit zeros and
+// values exact in float32.
+struct Csr {
+    int64_t rows = 0, cols = 0;
+    std::vector<int64_t> indptr, indices;
+    std::vector<double> values;
+};
+
+Csr random_csr(int64_t rows, int64_t cols, uint64_t density_per_mille, uint64_t seed) {
+    Csr a;
+    a.rows = rows;
+    a.cols = cols;
+    a.indptr.push_back(0);
+    uint64_t state = seed;
+    for (int64_t i = 0; i < rows; ++i) {
+        for (int64_t j = 0; j < cols; ++j) {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            if ((state >> 33) % 1000 >= density_per_mille) continue;
+            a.indices.push_back(j);
+            const auto k = static_cast<int64_t>((state >> 20) % 41);
+            a.values.push_back(k % 7 == 0 ? 0.0 : static_cast<double>(k - 20) * 0.25);
+        }
+        a.indptr.push_back(static_cast<int64_t>(a.indices.size()));
+    }
+    return a;
+}
+
+// Serial counting transpose: the CSC arrays of a (or a's arrays read as CSC of
+// the transpose).
+Csr transpose_reference(const Csr& a) {
+    Csr t;
+    t.rows = a.cols;
+    t.cols = a.rows;
+    t.indptr.assign(static_cast<size_t>(a.cols) + 1, 0);
+    for (int64_t c : a.indices) ++t.indptr[static_cast<size_t>(c) + 1];
+    for (int64_t j = 0; j < a.cols; ++j) t.indptr[static_cast<size_t>(j) + 1] += t.indptr[static_cast<size_t>(j)];
+    std::vector<int64_t> next(t.indptr.begin(), t.indptr.end() - 1);
+    t.indices.resize(a.indices.size());
+    t.values.resize(a.values.size());
+    for (int64_t i = 0; i < a.rows; ++i) {
+        for (int64_t p = a.indptr[static_cast<size_t>(i)]; p < a.indptr[static_cast<size_t>(i) + 1]; ++p) {
+            const auto dst = static_cast<size_t>(next[static_cast<size_t>(a.indices[static_cast<size_t>(p)])]++);
+            t.indices[dst] = i;
+            t.values[dst] = a.values[static_cast<size_t>(p)];
+        }
+    }
+    return t;
+}
+
+// Armadillo's batch CSC constructor, keeping explicit zeros.
+arma::sp_mat batch_reference(const Csr& csc_arrays, int64_t rows, int64_t cols) {
+    arma::uvec rowind(csc_arrays.indices.size());
+    arma::uvec colptr(csc_arrays.indptr.size());
+    arma::vec vals(csc_arrays.values.size());
+    for (size_t p = 0; p < rowind.n_elem; ++p) {
+        rowind[p] = static_cast<arma::uword>(csc_arrays.indices[p]);
+        vals[p] = csc_arrays.values[p];
+    }
+    for (size_t j = 0; j < colptr.n_elem; ++j) colptr[j] = static_cast<arma::uword>(csc_arrays.indptr[j]);
+    return arma::sp_mat(rowind, colptr, vals, static_cast<arma::uword>(rows), static_cast<arma::uword>(cols),
+                        /*check_for_zeros=*/false);
+}
+
+// Same storage, including the col_ptrs sentinel and the zeroed trailing entries.
+bool same_storage(const arma::sp_mat& a, const arma::sp_mat& b) {
+    if (a.n_rows != b.n_rows || a.n_cols != b.n_cols || a.n_nonzero != b.n_nonzero) return false;
+    for (arma::uword j = 0; j <= a.n_cols + 1; ++j) {
+        if (a.col_ptrs[j] != b.col_ptrs[j]) return false;
+    }
+    for (arma::uword p = 0; p <= a.n_nonzero; ++p) {
+        if (a.row_indices[p] != b.row_indices[p] || a.values[p] != b.values[p]) return false;
+    }
+    return true;
+}
+
+// Typed copies of a's arrays, viewed as fmt.
+template <class Index, class Value>
+struct TypedSparse {
+    std::vector<Index> indptr, indices;
+    std::vector<Value> values;
+    SparseView view;
+
+    TypedSparse(const Csr& a, SparseFormat fmt, bool implicit_ones = false)
+        : indptr(a.indptr.begin(), a.indptr.end()), indices(a.indices.begin(), a.indices.end()),
+          values(a.values.begin(), a.values.end()) {
+        const int64_t rows = fmt == SparseFormat::CSR ? a.rows : a.cols;
+        const int64_t cols = fmt == SparseFormat::CSR ? a.cols : a.rows;
+        view = actionet::sparse_view<Index, Value>(fmt, rows, cols, static_cast<int64_t>(indices.size()), indptr.data(),
+                                                   indices.data(), implicit_ones ? nullptr : values.data(), true);
+    }
+};
+
+template <class Index, class Value>
+void check_to_sp_mat_types(const std::string& types) {
+    const Csr a = random_csr(37, 23, 200, 7);
+    const Csr t = transpose_reference(a);
+    ExecutionPolicy pol;
+    pol.n_threads = 4;
+
+    // a's arrays as CSR: an a.rows x a.cols matrix whose CSC arrays are t's.
+    const TypedSparse<Index, Value> csr(a, SparseFormat::CSR);
+    const arma::sp_mat from_csr = actionet::to_sp_mat(csr.view, pol);
+    // t's arrays as CSC: the same matrix.
+    const TypedSparse<Index, Value> csc(t, SparseFormat::CSC);
+    const arma::sp_mat from_csc = actionet::to_sp_mat(csc.view, pol);
+    const arma::sp_mat expected = batch_reference(t, a.rows, a.cols);
+    report(same_storage(from_csr, expected) && same_storage(from_csc, expected),
+           "to_sp_mat: CSR and CSC (" + types + ") match the batch constructor, explicit zeros kept");
+
+    const TypedSparse<Index, Value> ones(a, SparseFormat::CSR, /*implicit_ones=*/true);
+    Csr t_ones = t;
+    std::fill(t_ones.values.begin(), t_ones.values.end(), 1.0);
+    report(same_storage(actionet::to_sp_mat(ones.view, pol), batch_reference(t_ones, a.rows, a.cols)),
+           "to_sp_mat: implicit-ones CSR (" + types + ") stores ones");
+}
+
+void test_to_sp_mat_types() {
+    check_to_sp_mat_types<int32_t, double>("int32, float64");
+    check_to_sp_mat_types<int64_t, double>("int64, float64");
+    check_to_sp_mat_types<arma::uword, double>("uint64, float64");
+    check_to_sp_mat_types<int32_t, float>("int32, float32");
+    check_to_sp_mat_types<int64_t, float>("int64, float32");
+    check_to_sp_mat_types<arma::uword, float>("uint64, float32");
+}
+
+void test_to_sp_mat_threads() {
+    // Several CSC copy tasks and up to 16 histogram tasks.
+    const Csr a = random_csr(1500, 300, 400, 11);
+    const Csr t = transpose_reference(a);
+    const arma::sp_mat expected = batch_reference(t, a.rows, a.cols);
+    const TypedSparse<int32_t, double> csr(a, SparseFormat::CSR);
+    const TypedSparse<int64_t, double> csc(t, SparseFormat::CSC);
+    bool ok = true;
+    for (int n : {1, 2, 7, 16}) {
+        ExecutionPolicy pol;
+        pol.n_threads = n;
+        ok = ok && same_storage(actionet::to_sp_mat(csr.view, pol), expected) &&
+             same_storage(actionet::to_sp_mat(csc.view, pol), expected);
+    }
+    report(ok, "to_sp_mat: identical storage for n_threads 1, 2, 7, 16 (nnz " + std::to_string(t.indices.size()) + ")");
+
+    arma::sp_mat m = actionet::to_sp_mat(csr.view);
+    const arma::mat X = expected_matrix(300, 3);
+    const arma::mat dense_before(m);
+    m(5, 7) = 2.5;
+    m(1499, 0) = -1.0;
+    arma::mat dense_after = dense_before;
+    dense_after(5, 7) = 2.5;
+    dense_after(1499, 0) = -1.0;
+    report(same_bits(arma::mat(expected * X), arma::mat(actionet::to_sp_mat(csc.view) * X)) &&
+               same_bits(arma::mat(m), dense_after) && actionet::view_of(m).nnz == static_cast<int64_t>(m.n_nonzero),
+           "to_sp_mat: the result multiplies like the batch matrix and accepts element writes");
+}
+
+void test_to_sp_mat_shapes() {
+    bool ok = true;
+    for (const auto& shape : std::vector<std::pair<int64_t, int64_t>>{{0, 0}, {0, 5}, {5, 0}, {4, 6}}) {
+        Csr empty;
+        empty.rows = shape.first;
+        empty.cols = shape.second;
+        empty.indptr.assign(static_cast<size_t>(shape.first) + 1, 0);
+        const Csr t = transpose_reference(empty);
+        const arma::sp_mat expected = batch_reference(t, empty.rows, empty.cols);
+        const TypedSparse<int32_t, double> csr(empty, SparseFormat::CSR);
+        const TypedSparse<arma::uword, float> csc(t, SparseFormat::CSC);
+        ok = ok && same_storage(actionet::to_sp_mat(csr.view), expected) &&
+             same_storage(actionet::to_sp_mat(csc.view), expected);
+    }
+    report(ok, "to_sp_mat: empty shapes and nnz = 0 (CSR and CSC)");
+
+    // A non-canonical CSC view (unsorted rows, a duplicate) is copied as stored;
+    // the same arrays read as CSR come out with sorted rows within each column.
+    Csr unsorted;
+    unsorted.rows = 2;
+    unsorted.cols = 3;
+    unsorted.indptr = {0, 3, 5};
+    unsorted.indices = {2, 0, 2, 1, 0};
+    unsorted.values = {1.0, 2.0, 3.0, 4.0, 0.0};
+    TypedSparse<int64_t, double> as_csc(unsorted, SparseFormat::CSC);
+    as_csc.view.canonical = false;
+    const arma::sp_mat copied = actionet::to_sp_mat(as_csc.view);
+    TypedSparse<int64_t, double> as_csr(unsorted, SparseFormat::CSR);
+    as_csr.view.canonical = false;
+    const arma::sp_mat transposed = actionet::to_sp_mat(as_csr.view);
+    const std::vector<arma::uword> t_rows = {0, 1, 1, 0, 0};
+    const std::vector<double> t_vals = {2.0, 0.0, 4.0, 1.0, 3.0};
+    bool t_ok = transposed.n_nonzero == 5 && transposed.col_ptrs[1] == 2 && transposed.col_ptrs[2] == 3;
+    for (size_t p = 0; t_ok && p < 5; ++p) t_ok = transposed.row_indices[p] == t_rows[p] && transposed.values[p] == t_vals[p];
+    report(same_storage(copied, batch_reference(unsorted, 3, 2)) && t_ok,
+           "to_sp_mat: non-canonical CSC is copied as stored, CSR is transposed with sorted rows");
+}
+
+void test_to_sp_mat_errors() {
+    const Csr a = random_csr(9, 6, 300, 3);
+    TypedSparse<int32_t, double> bad_index(a, SparseFormat::CSR);
+    bad_index.indices[2] = 6;
+    TypedSparse<int32_t, double> negative(a, SparseFormat::CSC);
+    negative.indices[1] = -1;
+    TypedSparse<int64_t, double> bad_end(a, SparseFormat::CSR);
+    bad_end.indptr.back() += 1;
+    TypedSparse<int64_t, double> decreasing(a, SparseFormat::CSC);
+    decreasing.indptr[3] = decreasing.indptr[4] + 1;
+    TypedSparse<int64_t, double> mixed(a, SparseFormat::CSR);
+    mixed.view.indptr_t = DType::I32;
+    TypedSparse<int64_t, double> csr_decreasing(a, SparseFormat::CSR);
+    csr_decreasing.indptr[3] = csr_decreasing.indptr[4] + 1;
+    report(throws_invalid_argument([&] { actionet::to_sp_mat(bad_index.view); }) &&
+               throws_invalid_argument([&] { actionet::to_sp_mat(negative.view); }) &&
+               throws_invalid_argument([&] { actionet::to_sp_mat(bad_end.view); }) &&
+               throws_invalid_argument([&] { actionet::to_sp_mat(decreasing.view); }) &&
+               throws_invalid_argument([&] { actionet::to_sp_mat(csr_decreasing.view); }) &&
+               throws_invalid_argument([&] { actionet::to_sp_mat(mixed.view); }),
+           "to_sp_mat: rejects out-of-range indices, bad indptr and mixed index dtypes");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -278,6 +497,10 @@ int main() {
     test_view_of_dense();
     test_view_of_sparse();
     test_validate();
+    test_to_sp_mat_types();
+    test_to_sp_mat_threads();
+    test_to_sp_mat_shapes();
+    test_to_sp_mat_errors();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
