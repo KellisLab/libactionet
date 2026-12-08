@@ -9,7 +9,9 @@ macOS Homebrew installations, which are keg-only and not auto-discoverable.
 The following variables control the behaviour of this module:
 
 ``LIBACTIONET_OPENMP_RUNTIME``
-    Select OpenMP runtime: AUTO, GNU, INTEL, LLVM.
+    Select OpenMP runtime: AUTO, GNU, INTEL, LLVM. An explicit runtime whose
+    library is not found is a configure error once the FindOpenMP fallback
+    resolves to another runtime.
 
 ``LIBACTIONET_OPENMP_CXXFLAGS``
     OpenMP CXX flags (used for R builds when provided).
@@ -98,6 +100,7 @@ macro(CONFIGURE_OPENMP libtarget)
     set(_openmp_handled FALSE)
     set(_omp_family "")
     set(_omp_library "")
+    set(_omp_requested "")
 
     if (LIBACTIONET_BUILD_R)
         string(STRIP "${LIBACTIONET_OPENMP_CXXFLAGS}" _r_openmp_cxxflags)
@@ -221,6 +224,7 @@ macro(CONFIGURE_OPENMP libtarget)
     if (NOT _openmp_handled AND NOT APPLE)
         string(TOUPPER "${LIBACTIONET_OPENMP_RUNTIME}" _omp_runtime)
         string(TOUPPER "${CMAKE_CXX_COMPILER_ID}" _omp_compiler_id)
+        set(_omp_requested "${_omp_runtime}")
 
         set(_omp_search_paths "")
         if (DEFINED ENV{CONDA_PREFIX})
@@ -357,7 +361,27 @@ macro(CONFIGURE_OPENMP libtarget)
                 find_package(OpenMP QUIET)
             endif()
         elseif (_omp_runtime STREQUAL "LLVM")
-            find_library(OPENMP_OMP_LIBRARY NAMES omp HINTS ${_omp_search_paths})
+            # Clang's libomp sits two levels above its resource directory
+            # (<prefix>/lib/clang/<version>); Debian/Ubuntu keep the
+            # unversioned libomp.so only in /usr/lib/llvm-<version>/lib.
+            set(_omp_llvm_hints ${_omp_search_paths})
+            if (_omp_compiler_id STREQUAL "CLANG")
+                execute_process(
+                        COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir
+                        OUTPUT_VARIABLE _omp_clang_resource_dir
+                        OUTPUT_STRIP_TRAILING_WHITESPACE
+                        ERROR_QUIET
+                )
+                if (IS_DIRECTORY "${_omp_clang_resource_dir}")
+                    get_filename_component(_omp_clang_lib_dir "${_omp_clang_resource_dir}/../.." ABSOLUTE)
+                    list(APPEND _omp_llvm_hints "${_omp_clang_lib_dir}")
+                endif()
+            endif()
+            file(GLOB _omp_llvm_lib_dirs LIST_DIRECTORIES true "/usr/lib/llvm-*/lib")
+            list(SORT _omp_llvm_lib_dirs COMPARE NATURAL ORDER DESCENDING)
+            list(APPEND _omp_llvm_hints ${_omp_llvm_lib_dirs})
+
+            find_library(OPENMP_OMP_LIBRARY NAMES omp HINTS ${_omp_llvm_hints})
             if (OPENMP_OMP_LIBRARY)
                 set(OpenMP_C_FLAGS "-fopenmp")
                 set(OpenMP_CXX_FLAGS "-fopenmp")
@@ -398,6 +422,15 @@ macro(CONFIGURE_OPENMP libtarget)
         if (NOT _openmp_handled)
             if (NOT _omp_family)
                 libactionet_openmp_infer_from_findopenmp(_omp_family _omp_library)
+            endif()
+            # The fallback detection returns the compiler's default runtime,
+            # which an explicit selection must not silently replace.
+            if (_omp_requested MATCHES "^(GNU|INTEL|LLVM)$" AND NOT _omp_family STREQUAL _omp_requested)
+                message(FATAL_ERROR
+                        "LIBACTIONET_OPENMP_RUNTIME=${_omp_requested}, but its runtime library was not found and "
+                        "the fallback detection found the ${_omp_family} runtime (${_omp_library}). Point "
+                        "OPENMP_GOMP_LIBRARY, OPENMP_IOMP5_LIBRARY or OPENMP_OMP_LIBRARY at the library, or "
+                        "set LIBACTIONET_OPENMP_RUNTIME=AUTO.")
             endif()
             target_compile_definitions(${libtarget} PUBLIC ACTIONET_OPENMP_RUNTIME_${_omp_family}=1)
             set_target_properties(${libtarget} PROPERTIES
