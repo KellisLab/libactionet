@@ -145,7 +145,7 @@ namespace {
     }
 
     arma::field<arma::mat> orthogonalize_field_(const actionet::MatrixOperator& S,
-                                                arma::field<arma::mat>& reduction_results,
+                                                const arma::field<arma::mat>& reduction_results,
                                                 const arma::mat& Z_raw,
                                                 const char* label) {
         if (reduction_results.n_elem != 5) {
@@ -168,7 +168,8 @@ namespace {
 namespace actionet {
 
     template <typename T>
-    arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& reduction_results, arma::mat& design) {
+    arma::field<arma::mat> orthogonalizeBatchEffect(const T& S, const arma::field<arma::mat>& reduction_results,
+                                                    const arma::mat& design) {
         check_design_rows_(design.n_rows, S.n_rows);
         // Z = S.t() * design: (cells x genes)' * (cells x q) = genes x q
         arma::mat Z_raw = arma::mat(S.t() * design);
@@ -176,29 +177,32 @@ namespace actionet {
     }
 
     template arma::field<arma::mat>
-        orthogonalizeBatchEffect<arma::mat>(arma::mat& S, arma::field<arma::mat>& SVD_results, arma::mat& design);
+        orthogonalizeBatchEffect<arma::mat>(const arma::mat& S, const arma::field<arma::mat>& SVD_results,
+                                            const arma::mat& design);
 
     template arma::field<arma::mat>
-        orthogonalizeBatchEffect<arma::sp_mat>(arma::sp_mat& S, arma::field<arma::mat>& SVD_results,
-                                               arma::mat& design);
+        orthogonalizeBatchEffect<arma::sp_mat>(const arma::sp_mat& S, const arma::field<arma::mat>& SVD_results,
+                                               const arma::mat& design);
 
     template <typename T>
-    arma::field<arma::mat> orthogonalizeBasal(T& S, arma::field<arma::mat>& reduction_results,
-                                              arma::mat& basal_state) {
+    arma::field<arma::mat> orthogonalizeBasal(const T& S, const arma::field<arma::mat>& reduction_results,
+                                              const arma::mat& basal_state) {
         return orthogonalize_field_(as_operator_(S), reduction_results, basal_state, "basal");
     }
 
     template arma::field<arma::mat>
-        orthogonalizeBasal<arma::mat>(arma::mat& S, arma::field<arma::mat>& SVD_results, arma::mat& basal_state);
+        orthogonalizeBasal<arma::mat>(const arma::mat& S, const arma::field<arma::mat>& SVD_results,
+                                      const arma::mat& basal_state);
 
     template arma::field<arma::mat>
-        orthogonalizeBasal<arma::sp_mat>(arma::sp_mat& S, arma::field<arma::mat>& SVD_results, arma::mat& basal_state);
+        orthogonalizeBasal<arma::sp_mat>(const arma::sp_mat& S, const arma::field<arma::mat>& SVD_results,
+                                         const arma::mat& basal_state);
 
     // ---- Sparse one-hot fast path for batch correction ------------------------------------
 
     arma::field<arma::mat> orthogonalizeBatchEffect_sparse_labels(
         const arma::sp_mat& S,
-        arma::field<arma::mat>& reduction_results,
+        const arma::field<arma::mat>& reduction_results,
         const arma::Col<arma::sword>& batch_labels,
         arma::uword n_batches) {
 

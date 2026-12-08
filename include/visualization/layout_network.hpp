@@ -36,7 +36,7 @@ namespace actionet {
     /// @param eps Adam epsilon.
     ///
     /// @return Embedding coordinates (cells x n_components).
-    arma::mat layoutNetwork(arma::sp_mat& G, arma::mat& initial_coordinates, std::string method = "umap",
+    arma::mat layoutNetwork(const arma::sp_mat& G, const arma::mat& initial_coordinates, std::string method = "umap",
                             unsigned int n_components = 2, float spread = 1, float min_dist = 1,
                             unsigned int n_epochs = 0, float learning_rate = LR_OPT_ALPHA, float repulsion_strength = 1,
                             float negative_sample_rate = 5, bool approx_pow = false, bool pcg_rand = true,
@@ -51,7 +51,7 @@ namespace actionet {
     /// @param initial_coordinates Initial coordinates (cells x dims).
     /// @param uwot_args UMAP/t-UMAP configuration.
     /// @return Embedding coordinates (cells x n_components).
-    arma::mat layoutNetwork(arma::sp_mat& G, arma::mat& initial_coordinates, UwotArgs uwot_args);
+    arma::mat layoutNetwork(const arma::sp_mat& G, const arma::mat& initial_coordinates, UwotArgs uwot_args);
 } // actionet
 
 #endif //ACTIONET_LAYOUT_NETWORK_HPP

@@ -31,8 +31,8 @@ namespace actionet {
     ///
     /// @return Corrected reduction field in the same public layout.
     template <typename T>
-    arma::field<arma::mat> orthogonalizeBatchEffect(T& S, arma::field<arma::mat>& reduction_results,
-                                                    arma::mat& design);
+    arma::field<arma::mat> orthogonalizeBatchEffect(const T& S, const arma::field<arma::mat>& reduction_results,
+                                                    const arma::mat& design);
 
     /// @brief Orthogonalize a reduced representation against a basal expression profile.
     ///
@@ -44,8 +44,8 @@ namespace actionet {
     ///
     /// @return Corrected reduction field in the same public layout.
     template <typename T>
-    arma::field<arma::mat> orthogonalizeBasal(T& S, arma::field<arma::mat>& reduction_results,
-                                              arma::mat& basal_state);
+    arma::field<arma::mat> orthogonalizeBasal(const T& S, const arma::field<arma::mat>& reduction_results,
+                                              const arma::mat& basal_state);
 
     /// @brief Sparse-matrix fast path for batch correction with one-hot batch labels.
     ///
@@ -64,7 +64,7 @@ namespace actionet {
     /// @return Corrected reduction field in the same public layout.
     arma::field<arma::mat> orthogonalizeBatchEffect_sparse_labels(
         const arma::sp_mat& S,
-        arma::field<arma::mat>& reduction_results,
+        const arma::field<arma::mat>& reduction_results,
         const arma::Col<arma::sword>& batch_labels,
         arma::uword n_batches);
 

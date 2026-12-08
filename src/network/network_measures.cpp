@@ -1,6 +1,6 @@
 #include "network/network_measures.hpp"
 
-static arma::uvec compute_induced_core_number(arma::sp_mat& G, arma::uvec mask) {
+static arma::uvec compute_induced_core_number(const arma::sp_mat& G, arma::uvec mask) {
     unsigned int i, j;
     unsigned int no_of_nodes = G.n_rows;
 
@@ -80,12 +80,12 @@ static arma::uvec compute_induced_core_number(arma::sp_mat& G, arma::uvec mask) 
 
 
 namespace actionet {
-    arma::uvec computeCoreness(arma::sp_mat& G) {
+    arma::uvec computeCoreness(const arma::sp_mat& G) {
         arma::uvec mask = arma::ones<arma::uvec>(G.n_rows);
         return compute_induced_core_number(G, mask);
     }
 
-    arma::vec computeArchetypeCentrality(arma::sp_mat& G, const arma::uvec& sample_assignments) {
+    arma::vec computeArchetypeCentrality(const arma::sp_mat& G, const arma::uvec& sample_assignments) {
         if (sample_assignments.n_elem != G.n_rows) {
             throw std::invalid_argument(
                 "computeArchetypeCentrality: sample_assignments has " +

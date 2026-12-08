@@ -10,7 +10,7 @@ namespace actionet {
     ///
     /// @param G Dense weight matrix.
     /// @return Matching matrix (indices/weights encoded by implementation).
-    arma::mat MWM_hungarian(arma::mat& G);
+    arma::mat MWM_hungarian(const arma::mat& G);
 
     /// @brief Low-rank spectral network alignment (rank-1).
     ///

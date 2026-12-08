@@ -227,7 +227,7 @@ namespace actionet {
     // ---- Legacy in-memory entry point ----------------------------------------------------
 
     template <typename T>
-    arma::field<arma::mat> reduceKernel(T& S, int k, int svd_alg, int max_it, int seed, bool verbose) {
+    arma::field<arma::mat> reduceKernel(const T& S, int k, int svd_alg, int max_it, int seed, bool verbose) {
         if (verbose) {
             stdout_printf("Computing reduced ACTION kernel:\n");
             FLUSH;
@@ -248,9 +248,9 @@ namespace actionet {
         return kernelFieldFromResult(reduction);
     }
 
-    template arma::field<arma::mat> reduceKernel<arma::mat>(arma::mat& S, int k, int svd_alg,
+    template arma::field<arma::mat> reduceKernel<arma::mat>(const arma::mat& S, int k, int svd_alg,
                                                             int iter, int seed, bool verbose);
 
-    template arma::field<arma::mat> reduceKernel<arma::sp_mat>(arma::sp_mat& S, int k, int svd_alg,
+    template arma::field<arma::mat> reduceKernel<arma::sp_mat>(const arma::sp_mat& S, int k, int svd_alg,
                                                                int iter, int seed, bool verbose);
 } // namespace actionet

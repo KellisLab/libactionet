@@ -143,7 +143,7 @@ static double MWM_driver(MWMWorkspace& ws, int n, int m, int nedges,
 
 namespace actionet {
 
-    arma::mat MWM_hungarian(arma::mat &G) {
+    arma::mat MWM_hungarian(const arma::mat &G) {
         int n = G.n_rows;
         int m = G.n_cols;
 

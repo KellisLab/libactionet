@@ -17,7 +17,7 @@ namespace actionet {
 /// @param initial_coordinates Initial coordinates (cells x dims).
 /// @param uwot_args UMAP/t-UMAP configuration.
 /// @return Embedding coordinates (cells x n_components).
-arma::mat optimize_layout_uwot(arma::sp_mat& G, arma::mat& initial_coordinates, UwotArgs uwot_args);
+arma::mat optimize_layout_uwot(const arma::sp_mat& G, const arma::mat& initial_coordinates, UwotArgs uwot_args);
 
 } // namespace actionet
 

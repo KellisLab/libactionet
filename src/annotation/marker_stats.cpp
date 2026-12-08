@@ -11,7 +11,7 @@ static constexpr double tol_approx = 1e-8;
 namespace {
     // Shared standardization + diffusion logic for the VISION method.
     arma::mat vision_standardize_and_smooth_(
-        arma::mat& stats,
+        const arma::mat& stats,
         const arma::vec& mu,
         const arma::vec& sigma_sq,
         const arma::sp_mat& X,
@@ -37,8 +37,9 @@ namespace {
 } // namespace
 
 namespace actionet {
-    arma::mat computeFeatureStats(const arma::sp_mat& G, arma::sp_mat& S, arma::sp_mat& X, int norm_method,
-                                  double alpha, int max_it, bool approx, int thread_no, bool ignore_baseline) {
+    arma::mat computeFeatureStats(const arma::sp_mat& G, const arma::sp_mat& S, const arma::sp_mat& X,
+                                  int norm_method, double alpha, int max_it, bool approx, int thread_no,
+                                  bool ignore_baseline) {
         // S is cells x genes (obs x var, Plan 02 contract).
         // X is features(genes) x labels.
         // Result is cells x labels.
@@ -55,7 +56,7 @@ namespace actionet {
             arma::vec w = arma::zeros(marker_count);
             arma::vec baseline = arma::zeros(marker_count);
             arma::sp_mat raw_expression(S.n_rows, marker_count);
-            for (arma::sp_mat::col_iterator it = X.begin_col(i);
+            for (arma::sp_mat::const_col_iterator it = X.begin_col(i);
                  it != X.end_col(i); ++it) {
                 // S is cells x genes: gene it.row() is S.col(it.row())
                 raw_expression.col(idx) = S.col(it.row());
@@ -86,7 +87,7 @@ namespace actionet {
         return (stats);
     }
 
-    arma::mat computeFeatureStatsVision(const arma::sp_mat& G, arma::sp_mat& S, arma::sp_mat& X,
+    arma::mat computeFeatureStatsVision(const arma::sp_mat& G, const arma::sp_mat& S, const arma::sp_mat& X,
                                         int norm_method, double alpha, int max_it,
                                         bool approx, int thread_no) {
         if (S.n_cols != X.n_rows) {
@@ -132,7 +133,7 @@ namespace actionet {
         template <typename OperatorT>
         arma::mat computeFeatureStatsVision_backed_(OperatorT& op,
                                                     const arma::sp_mat& G,
-                                                    arma::sp_mat& X,
+                                                    const arma::sp_mat& X,
                                                     int norm_method,
                                                     double alpha, int max_it,
                                                     bool approx, int thread_no,
@@ -171,7 +172,7 @@ namespace actionet {
     } // namespace
 
     arma::mat computeFeatureStatsVision(BackedSparseMatrixOperator& op,
-                                        const arma::sp_mat& G, arma::sp_mat& X,
+                                        const arma::sp_mat& G, const arma::sp_mat& X,
                                         int norm_method, double alpha,
                                         int max_it, bool approx,
                                         int thread_no) {
@@ -180,7 +181,7 @@ namespace actionet {
     }
 
     arma::mat computeFeatureStatsVision(BackedDenseMatrixOperator& op,
-                                        const arma::sp_mat& G, arma::sp_mat& X,
+                                        const arma::sp_mat& G, const arma::sp_mat& X,
                                         int norm_method, double alpha,
                                         int max_it, bool approx,
                                         int thread_no) {
@@ -195,10 +196,10 @@ namespace actionet {
 
     arma::mat computeFeatureStatsVisionFromStats(
         const arma::sp_mat& G,
-        arma::mat& stats,
-        arma::vec& mu,
-        arma::vec& sigma_sq,
-        arma::sp_mat& X,
+        const arma::mat& stats,
+        const arma::vec& mu,
+        const arma::vec& sigma_sq,
+        const arma::sp_mat& X,
         int norm_method, double alpha, int max_it,
         bool approx, int thread_no) {
 

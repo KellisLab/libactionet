@@ -118,7 +118,7 @@ void create_umapai2(UmapFactory& UF, UwotArgs& method_args) {
     UF.create(gradient, method_args.get_engine());
 }
 
-uwot::Coords getCoords(arma::mat& initial_position, int n_components) {
+uwot::Coords getCoords(const arma::mat& initial_position, int n_components) {
     arma::mat init_coors = arma::trans(initial_position.cols(0, n_components - 1));
 
     // Initial coordinates of vertices (0-simplices)
@@ -130,7 +130,7 @@ uwot::Coords getCoords(arma::mat& initial_position, int n_components) {
     return coords;
 }
 
-EdgeVectors buildEdgeVectors(arma::sp_mat& G, const UwotArgs& uwot_args) {
+EdgeVectors buildEdgeVectors(const arma::sp_mat& G, const UwotArgs& uwot_args) {
     arma::sp_mat H = G;
     double w_max = arma::max(arma::max(H));
     H.clean(w_max / uwot_args.n_epochs);
@@ -194,7 +194,7 @@ void validateMethodArgs(const UwotArgs& uwot_args, std::size_t n_vertices) {
 
 namespace actionet {
 
-arma::mat optimize_layout_uwot(arma::sp_mat& G, arma::mat& initial_coordinates, UwotArgs uwot_args) {
+arma::mat optimize_layout_uwot(const arma::sp_mat& G, const arma::mat& initial_coordinates, UwotArgs uwot_args) {
     if (G.n_cols != G.n_rows) {
         throw std::invalid_argument("'G' must be a square matrix");
     }
