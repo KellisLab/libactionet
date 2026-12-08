@@ -122,6 +122,32 @@ boundary:
 The precise chunk representation, buffering strategy, and transform placement
 are implementation details to be decided by spikes and benchmarks.
 
+## Seams Available After P3
+
+The core-cleanup phase P3 (2026-12-07,
+`../../../plans/core_cleanup/P3_shared_cpp_seams.md`) added CPU-side seams
+that a CUDA backend can build on:
+
+- `ExecutionPolicy::backend` (`include/core/execution_policy.hpp`) reserves
+  the backend selection. Only `Backend::Cpu` exists; the CUDA value is added
+  with the backend. Device selection and fallback policy (Runtime Contract
+  above) are not in the policy yet.
+- `include/core/execution_policy.hpp` and `include/core/views.hpp` have no
+  Armadillo dependency, so CUDA translation units can include them.
+  `DenseView` and `SparseView` describe host buffers (dtype, shape, strides,
+  CSR/CSC index and value arrays) without owning them.
+- `MatrixOperator::normal_matmat(P, Y, Z)` computes `Y = A P` and
+  `Z = A^T Y`. It is the seam for fused passes: the unified Halko driver uses
+  it (P4), and backed operators override it with one pass over the data (P8).
+- The kernels in `include/kernels/sparse_kernels.hpp` (`spmm`, `spmm_t`,
+  `spmv`, `spmv_t`, `group_sum`, row and column sums) take a `SparseView` and
+  an `ExecutionPolicy`. They are the CPU product backend, and a parity
+  reference for device kernels: their results are identical for every thread
+  count.
+- `MatrixOperator` stays the CPU host interface. Per the principle above, the
+  CUDA backend is a sibling interface with device-resident buffers, not a
+  wrapper around these CPU products.
+
 ## Dependency Policy
 
 Dependencies should be added only when they materially reduce complexity or

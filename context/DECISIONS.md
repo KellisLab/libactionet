@@ -224,6 +224,189 @@ This document records **deliberate architectural and operational decisions** for
 
 ---
 
+## Parallel execution and data views
+
+### Execution policy and parallel safety
+
+**Decision:**
+
+- `include/core/execution_policy.hpp` defines `ExecutionPolicy`
+  (`n_threads`, `backend`, `deterministic`, `seed`, `memory_budget_bytes`,
+  `cancel`). It has no Armadillo dependency, so CUDA translation units can
+  include it. `Backend` has `Cpu` only; `Cuda` is reserved.
+  `resolved_threads(cap)` equals `get_num_threads_nested_safe(cap, n_threads)`.
+- New and migrated APIs take `const ExecutionPolicy&`. `int thread_no` entry
+  points stay as shims (`policy_from_thread_no`).
+- `include/core/threads.hpp` holds `actionet::get_max_threads()` and
+  `OuterParallelRegionScope`. `utils_parallel.hpp` forwards to it and keeps
+  the deprecated global `get_max_threads()` for `actionet-r` (`TODO.md`).
+- No exception may escape an OpenMP structured block
+  (`include/core/parallel.hpp`):
+  - A region with per-thread setup keeps its pragmas and uses one
+    `ParallelGuard`, with one `ParallelGuard::Worker` per thread. Plain loops
+    use `parallel_for_safe` with `Schedule::Static()` or
+    `Schedule::Dynamic(chunk)`; there is no `schedule(runtime)`.
+  - The first exception is captured, a shared stop flag skips the remaining
+    bodies, and `rethrow()` rethrows it after the region.
+  - `Worker` installs the guard's token on each thread and restores the
+    previous one (RAII), so pooled OpenMP threads never keep it.
+- Cancellation is hybrid:
+  - The explicit `ExecutionPolicy::cancel` token is the primary path.
+  - A thread-local `CancellationScope`, installed by a front end, bridges
+    entry points without a policy. An explicit token wins
+    (`effective_token`).
+  - Each module phase removes the bridge for the entry points it gives policy
+    overloads. The bridge is deleted once no front end needs it.
+  - The token's owner is the `std::thread::id` that constructed it. Only the
+    owner runs the poll, at most every 200 ms; after its share of a loop it
+    keeps polling until the rest of the team is done.
+  - `cancellation_point()` throws `Cancelled` only outside any OpenMP region
+    or directly in a guarded body. Elsewhere it never throws; the guard sees
+    the request at its next check.
+  - A guard created inside a raw OpenMP region ignores cancellation and
+    rethrows only real exceptions.
+  - The core has no front-end dependency; the front end supplies the poll.
+    Python's poll calls `PyErr_CheckSignals`, which works only from Python's
+    main thread.
+- `include/kernels/sparse_kernels.hpp` is the CPU product backend: `spmm`,
+  `spmm_t`, `spmv`, `spmv_t`, `group_sum`, `row_sums`, `col_sums`,
+  `row_sum_sq` and `col_sum_sq` over `SparseView`. Index dtypes are int32,
+  int64 or uint64; values float32, float64 or implicit ones; CSR or CSC;
+  accumulation is float64.
+  - Every output is owned by one thread and accumulated in increasing inner
+    index, so results are identical for every thread count.
+  - float64 products are bitwise equal to Armadillo 15.2.3's sparse-dense
+    products, except where Armadillo calls BLAS `gemv` (`k >= 2` and `k`
+    equal to the inner dimension / 100, outside a parallel region; T2 at
+    `rtol=1e-12`).
+  - `row_sums` and `row_sum_sq` are bitwise equal to Armadillo's. `col_sums`
+    and `col_sum_sq` equal `spmv_t` with ones, and are T2 against
+    `sum(S, 0)`.
+  - Cross-format products (CSC `A X`, CSR `A^T X`) require canonical input.
+- `MatrixOperator` gains a virtual `normal_matmat(P, Y, Z)` (default:
+  `matmat`, then `rmatmat`), the seam for fused passes. `SparseMatrixOperator`
+  runs on the kernels, from an `sp_mat` (aliased through `view_of`) or a
+  `SparseView`, and carries an `ExecutionPolicy` (default: all available
+  threads, nested-safe). `DenseMatrixOperator` accepts an `OrientedDense` and
+  uses BLAS transpose flags instead of a copy.
+- The scatter fallback (per-thread accumulators; T2 and thread-count
+  dependent unless `deterministic`) was not built. P4 chooses between it and
+  a cached transposed copy for cross-format `k = 1` products.
+- Decided 2026-12-07.
+
+**Rationale:**
+
+- An exception escaping an OpenMP region calls `std::terminate`. For example,
+  `decompACTION` with `k_max` above the reduction rank aborted the host
+  process; it now throws.
+- `int thread_no` could not carry determinism, seeds, memory budgets,
+  cancellation or a backend.
+- `omp_get_thread_num() == 0` cannot identify the polling thread: it is true
+  in every serialized nested team.
+- Gathers need no per-thread accumulators or memory budget, keep results
+  independent of the thread count, and keep today's Armadillo results. On a
+  200k x 30k matrix with 1e8 nonzeros at 14 threads, they are 33-193x faster
+  than Armadillo's serial products for `k >= 30`. At `k = 1`, same-format
+  products reach 87-88% of the STREAM triad bandwidth and cross-format
+  products 24-27%.
+
+**Correctness contract:**
+
+- Kernel results are bitwise identical across thread counts (tested at 1, 2,
+  7 and 16), and T0 against Armadillo except in the cases above.
+
+**Related:**
+
+- `tests/test_parallel_safe.cpp`, `tests/test_sparse_kernels.cpp`,
+  `tests/bench_sparse_kernels.cpp`
+- `../../../plans/core_cleanup/P3_shared_cpp_seams.md` (P3.1, P3.2, P3.4,
+  Results)
+- Python-front-end decision record: `../../../context/DECISIONS.md`.
+
+### Views alias only into const consumers
+
+**Decision:**
+
+- `include/core/views.hpp` (no Armadillo) defines non-owning views:
+  `DenseView` (dtype, shape, element strides) and `SparseView` (CSR or CSC,
+  native index and value dtypes, `values == nullptr` for implicit ones, and a
+  `canonical` flag). A view never owns or copies its buffers.
+- `include/core/views_arma.hpp`: `alias_const` (strict alias of F-order
+  float64), `alias_oriented` (C-order float64 as the transposed matrix),
+  `materialize` (one parallel conversion otherwise), `view_of(mat)`,
+  `view_of(sp_mat)` (calls `sync()`, then aliases the CSC arrays), and
+  `to_sp_mat` (one pass into Armadillo's storage through its reserve
+  constructor; CSR by a parallel counting transpose).
+- An alias of external memory may be passed only to functions that take it
+  by const reference.
+- A view of an Armadillo object is valid while the object is alive and
+  unmodified. A front end holds the owners of the buffers it views for the
+  whole call.
+- `arma::sp_mat` cannot alias external memory, so a consumer that needs one
+  pays exactly one conversion. New consumers should take `SparseView` or a
+  `MatrixOperator`.
+
+**Rationale:**
+
+- Views remove the binding copies (canonical CSR into `sp_mat`: one pass
+  instead of 4-5 copies), and const signatures keep the caller's memory
+  unmodified.
+
+**Related:**
+
+- `tests/test_views.cpp`
+- `../../../src/actionet/bindings/wp_utils.h` (GIL and lifetime rule)
+
+### Non-canonical sparse input
+
+**Decision:**
+
+- `SparseView::canonical` means indices sorted within each outer slice and no
+  duplicates. `view_of(sp_mat)` is canonical.
+- Front ends canonicalize other input. The Python binding converts it to
+  scipy's form (sorted, duplicates summed in stored order, explicit zeros
+  kept), so results for such input are T2 against earlier releases.
+- The cross-format kernels throw `std::invalid_argument` on a view with
+  `canonical == false`.
+
+**Rationale:**
+
+- Such input previously reached Armadillo with unsorted or duplicate entries,
+  and the cross-format cursors need sorted indices.
+
+### Const input contracts (P3.7)
+
+**Decision:**
+
+- These take their inputs by const reference, with no writes and no internal
+  copies: `layoutNetwork` (both overloads), `optimize_layout_uwot`
+  (`getCoords`, `buildEdgeVectors`), `computeCoreness`,
+  `computeArchetypeCentrality`, `computeFeatureStats`,
+  `computeFeatureStatsVision` (including the backed overloads' `X`),
+  `computeFeatureStatsVisionFromStats`, `orthogonalizeBatchEffect` and
+  `orthogonalizeBasal` (4 instantiations, including the `_sparse_labels`
+  path), `reduceKernel` (2 instantiations) and `MWM_hungarian`.
+- `normalizeGraph` mutates `G` in place by design, as its header documents.
+- The changes are const-only; non-const R arguments still bind, and no
+  overload was removed.
+- Candidates left for the module phases: `collectArchetypes` (read-only
+  inputs, P5), `mergeArchetypes` (normalizes `H_stacked` in place,
+  undocumented, P5), `computeNetworkDiffusion` (`X0` read-only, P6),
+  `normalizeMatrix`, `scaleMatrix`, `zscore`, `robust_zscore` and `tzscoret`
+  (in place, undocumented).
+
+**Rationale:**
+
+- Front ends may alias their arrays only into const consumers; the compiler
+  now enforces it for these functions.
+
+**Related:**
+
+- `../../../plans/core_cleanup/P3_shared_cpp_seams.md` (P3.7, Results)
+- `../../../tests/test_const_inputs.py`
+
+---
+
 ## Change management
 
 ### Backward compatibility
