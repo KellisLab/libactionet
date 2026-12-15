@@ -161,6 +161,7 @@ namespace actionet {
         out.U   = perturbed.V;      // genes × k  (right singular vectors = gene loadings)
         out.A   = perturbed.B;      // genes × p  (accumulated col-space perturbation, stored as A for compat)
         out.B   = perturbed.A;      // cells × p  (accumulated row-space perturbation, stored as B for compat)
+        out.svd_diagnostics = svd.diagnostics;
         return out;
     }
 
@@ -224,17 +225,17 @@ namespace actionet {
     template KernelReductionResult reduceKernelFromSVD_InMemory<arma::sp_mat>(
         const arma::sp_mat& S, const SVDResult& svd, bool verbose);
 
-    // ---- Legacy in-memory entry point ----------------------------------------------------
+    // ---- In-memory entry points -----------------------------------------------------------
 
     template <typename T>
-    arma::field<arma::mat> reduceKernel(const T& S, int k, int svd_alg, int max_it, int seed, bool verbose) {
+    KernelReductionResult reduceKernel_InMemory(const T& S, int k, int svd_alg, int max_it, int seed,
+                                                bool verbose) {
         if (verbose) {
             stdout_printf("Computing reduced ACTION kernel:\n");
             FLUSH;
         }
 
-        arma::field<arma::mat> svd_out = runSVD(S, k, max_it, seed, svd_alg, verbose);
-        SVDResult svd = svdResultFromField(svd_out);
+        SVDResult svd = runSVD_InMemory(S, k, max_it, seed, svd_alg, verbose);
 
         arma::mat A, B;
         computeKernelPerturbationTermsInMemory(S, A, B);
@@ -245,7 +246,17 @@ namespace actionet {
             stdout_printf("Kernel computed successfully.\n");
             FLUSH;
         }
-        return kernelFieldFromResult(reduction);
+        return reduction;
+    }
+
+    template KernelReductionResult reduceKernel_InMemory<arma::mat>(const arma::mat& S, int k, int svd_alg,
+                                                                    int max_it, int seed, bool verbose);
+    template KernelReductionResult reduceKernel_InMemory<arma::sp_mat>(const arma::sp_mat& S, int k, int svd_alg,
+                                                                       int max_it, int seed, bool verbose);
+
+    template <typename T>
+    arma::field<arma::mat> reduceKernel(const T& S, int k, int svd_alg, int max_it, int seed, bool verbose) {
+        return kernelFieldFromResult(reduceKernel_InMemory(S, k, svd_alg, max_it, seed, verbose));
     }
 
     template arma::field<arma::mat> reduceKernel<arma::mat>(const arma::mat& S, int k, int svd_alg,

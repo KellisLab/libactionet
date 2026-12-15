@@ -7,6 +7,7 @@
 
 #include "libactionet_config.hpp"
 #include "decomposition/matrix_operator.hpp"
+#include "decomposition/svd_main.hpp"
 
 namespace actionet {
 
@@ -20,28 +21,28 @@ namespace actionet {
 /// @param A       Input matrix (m × n).
 /// @param dim     Number of singular vectors/values to compute.
 /// @param iters   Number of power iterations (default 5; higher = more accurate, slower).
-/// @param seed    Random seed for the sketch (0 = non-deterministic).
+/// @param seed    Seed of the Gaussian sketch (`randNorm`); the result is deterministic.
 /// @param verbose Print progress messages if true.
 ///
-/// @return Field containing {U (m×dim), sigma (dim), V (n×dim)}.
+/// @return {U (m×dim), sigma (dim), V (n×dim)}; `diagnostics.n_matvec` counts the sketch columns
+///         multiplied by A or A'.
 template <typename T>
-arma::field<arma::mat> svdHalko(const T& A, int dim, int iters = 5, int seed = 0, bool verbose = true);
+SVDResult svdHalko(const T& A, int dim, int iters = 5, int seed = 0, bool verbose = true);
 
 /// @brief Randomized SVD using the Halko method via a matrix operator backend.
 ///
-/// Identical algorithm to the matrix overload but delegates all matrix-vector
-/// products to @p A.matvec / @p A.rmatvec.  Use when the full matrix is not
+/// Identical algorithm to the matrix overload but delegates all block products
+/// to @p A.matmat / @p A.rmatmat.  Use when the full matrix is not
 /// materialised in memory (out-of-core or Python-backed arrays).
 ///
 /// @param A       Matrix operator representing an m × n matrix.
 /// @param dim     Number of singular vectors/values to compute.
 /// @param iters   Number of power iterations (default 5).
-/// @param seed    Random seed (0 = non-deterministic).
+/// @param seed    Seed of the Gaussian sketch (`randNorm`); the result is deterministic.
 /// @param verbose Print progress messages if true.
 ///
-/// @return Field containing {U (m×dim), sigma (dim), V (n×dim)}.
-arma::field<arma::mat> svdHalko(const MatrixOperator& A, int dim, int iters = 5,
-                                int seed = 0, bool verbose = true);
+/// @return {U (m×dim), sigma (dim), V (n×dim)} with diagnostics, as above.
+SVDResult svdHalko(const MatrixOperator& A, int dim, int iters = 5, int seed = 0, bool verbose = true);
 
 } // namespace actionet
 

@@ -10,6 +10,8 @@
 #include "libactionet_config.hpp"
 #include "decomposition/matrix_operator.hpp"
 
+#include <cstdint>
+
 // SVD algorithm options.
 namespace actionet {
     constexpr int ALG_IRLB   = 0;
@@ -19,11 +21,19 @@ namespace actionet {
 // Exported
 namespace actionet {
 
+    /// @brief Solver diagnostics of a truncated SVD.
+    struct SVDDiagnostics {
+        bool converged = true;      ///< False when IRLB stopped at its iteration limit.
+        int n_restarts = 0;         ///< IRLB restarts (0 for Halko).
+        std::int64_t n_matvec = 0;  ///< Products with A or A', counted per vector.
+    };
+
     /// @brief Structured result of a truncated SVD: A ≈ U * diag(sigma) * V'.
     struct SVDResult {
         arma::mat U;      ///< Left singular vectors  (m × k)
         arma::vec sigma;  ///< Singular values         (k)
         arma::mat V;      ///< Right singular vectors  (n × k)
+        SVDDiagnostics diagnostics;  ///< Not carried by the {U, sigma, V} field shims.
     };
 
     /// @brief Result of perturbedSVD: corrected SVD plus accumulated perturbation terms.
@@ -48,7 +58,16 @@ namespace actionet {
         return out;
     }
 
-    /// @brief Compute truncated SVD using the selected algorithm.
+    /// @brief Pack an SVDResult into the legacy 3-element field {U, sigma, V} (moves the matrices).
+    inline arma::field<arma::mat> svdFieldFromResult(SVDResult&& svd) {
+        arma::field<arma::mat> out(3);
+        out(0) = std::move(svd.U);
+        out(1) = std::move(svd.sigma);
+        out(2) = std::move(svd.V);
+        return out;
+    }
+
+    /// @brief Compute truncated SVD of an in-memory matrix using the selected algorithm.
     ///
     /// @tparam T Dense or sparse matrix type.
     /// @param A Input matrix.
@@ -57,6 +76,13 @@ namespace actionet {
     /// @param seed Random seed.
     /// @param algorithm SVD algorithm code. Must be ALG_IRLB or ALG_HALKO.
     /// @param verbose Print progress messages.
+    ///
+    /// @return Structured SVD result {U (m×k), sigma (k), V (n×k)} with solver diagnostics.
+    template <typename T>
+    SVDResult runSVD_InMemory(const T& A, int k, int max_it = 0, int seed = 0, int algorithm = ALG_IRLB,
+                              bool verbose = true);
+
+    /// @brief Field-returning form of runSVD_InMemory, kept for the R wrappers.
     ///
     /// @return Field containing {U, sigma, V}.
     template <typename T>

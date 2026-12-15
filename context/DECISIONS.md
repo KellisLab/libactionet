@@ -120,6 +120,30 @@ This document records **deliberate architectural and operational decisions** for
 - Python-front-end decision record and evidence: `../../../context/DECISIONS.md`; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md`.
 - `tests/test_decomp_utils.cpp`.
 
+### IRLB iteration limit, basis width and SVD diagnostics (2026-12-15)
+
+**Decision:**
+
+- `svdIRLB` and `svdHalko` return `SVDResult` (`decomposition/svd_main.hpp`): `U`, `sigma`, `V` and `SVDDiagnostics` (`converged`, `n_restarts`, `n_matvec`, the last counted per vector). `runSVD_InMemory` and `reduceKernel_InMemory` return the structs, and `KernelReductionResult` carries `svd_diagnostics`. `runSVD` and `reduceKernel` stay as `arma::field` shims for R and drop the diagnostics.
+- When IRLB reaches its iteration limit, it stops before restarting, so `U` and `V` come from the live Lanczos basis. The result is then a valid partial SVD: `U` and `V` are orthonormal and `U' A V = diag(sigma)`. The non-convergence message prints only under `verbose`.
+- The Lanczos basis width is `min(dim + 7, min(m, n))`. IRLB also counts as converged when the residual norm is at most `1e-12 * sigma_max`, which is what an exhausted basis gives.
+- A failed small SVD of the bidiagonal matrix throws `std::runtime_error`.
+- The restart keeps at most `dim` Ritz vectors (`if (k > dim) k = dim`).
+
+**Rationale:**
+
+- At the iteration limit, IRLB used to restart and then multiply the compressed basis by the previous small SVD. With `max_it` 1 to 3, `U` and `V` were 0.5-0.7 away from orthonormal.
+- With `dim + 7 > min(m, n)` (for example 10 x 8 with `dim = 5`), the Lanczos process ran past the rank and returned singular values around 1e11.
+- Callers couldn't tell a non-converged result from a converged one.
+- The restart clamp isn't needed for memory safety (`irlb_convtests` caps `k` at the basis width minus 3), but keeping it is the better trade-off. Without it, IRLB was 6-15% faster on 25k- and 50k-cell sparse data, with singular values up to 70x less accurate, and about 20% slower on a flat spectrum.
+
+**Effect:** converged results are bitwise unchanged (the synthetic goldens are T0). Non-converged results and inputs with `dim + 7 > min(m, n)` change (T3; both were invalid before). R follow-ups are in `TODO.md`.
+
+**Related:**
+
+- Python-front-end decision record and benchmark: `../../../context/DECISIONS.md`; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md` (P4.2).
+- `tests/test_index_overflow.cpp`; `../../../tests/test_svd_robustness.py`.
+
 ---
 
 ## BLAS policy for ACTION

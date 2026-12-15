@@ -1,16 +1,34 @@
 #include "decomposition/svd_halko.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
+#include <algorithm>
+
 namespace actionet {
 
-template <typename T>
-arma::field<arma::mat> svdHalko(const T& A, int dim, int iters, int seed, bool verbose) {
-    arma::field<arma::mat> out(3); // out: U, sigma, V
+namespace {
 
+// Truncate the l = dim + 2 sketch columns to dim, orient, and record the products: the range
+// sketch, two per power iteration and the projection, each l columns wide.
+SVDResult finish_halko(arma::mat& U, arma::vec& sigma, arma::mat& V, int dim, int iters, int l) {
+    SVDResult out;
+    U.shed_cols(dim, dim + 1);
+    V.shed_cols(dim, dim + 1);
+    out.U = std::move(U);
+    out.sigma = sigma.head(dim);
+    out.V = std::move(V);
+    out.diagnostics.n_matvec = static_cast<std::int64_t>(2 * std::max(iters, 0) + 2) * l;
+    actionet::orient_svd(out.U, out.V);
+    return out;
+}
+
+} // namespace
+
+template <typename T>
+SVDResult svdHalko(const T& A, int dim, int iters, int seed, bool verbose) {
     arma::uword m = A.n_rows;
     arma::uword n = A.n_cols;
     if (m < 2 || n < 2) {
-        return out;
+        return {};
     }
     check_svd_axis_dimensions(m, n, "svdHalko");
 
@@ -89,26 +107,14 @@ arma::field<arma::mat> svdHalko(const T& A, int dim, int iters, int seed, bool v
         FLUSH;
     }
 
-    U.shed_cols(dim, dim + 1);
-    sigma = sigma(arma::span(0, dim - 1));
-    V.shed_cols(dim, dim + 1);
-
-    out(0) = U;
-    out(1) = sigma;
-    out(2) = V;
-
-    actionet::orient_SVD(out);
-    return out;
+    return finish_halko(U, sigma, V, dim, iters, l);
 }
 
-arma::field<arma::mat> svdHalko(const MatrixOperator& A, int dim, int iters,
-                                int seed, bool verbose) {
-    arma::field<arma::mat> out(3); // out: U, sigma, V
-
+SVDResult svdHalko(const MatrixOperator& A, int dim, int iters, int seed, bool verbose) {
     const arma::uword rows_uw = A.rows();
     const arma::uword cols_uw = A.cols();
     if (rows_uw < 2 || cols_uw < 2) {
-        return out;
+        return {};
     }
     check_svd_axis_dimensions(rows_uw, cols_uw, "svdHalko (operator)");
     clamp_halko_dim(rows_uw, cols_uw, dim);
@@ -191,19 +197,11 @@ arma::field<arma::mat> svdHalko(const MatrixOperator& A, int dim, int iters,
         FLUSH;
     }
 
-    U.shed_cols(dim, dim + 1);
-    sigma = sigma(arma::span(0, dim - 1));
-    V.shed_cols(dim, dim + 1);
-
-    out(0) = U;
-    out(1) = sigma;
-    out(2) = V;
-    actionet::orient_SVD(out);
-    return out;
+    return finish_halko(U, sigma, V, dim, iters, l);
 }
 
-template arma::field<arma::mat> svdHalko<arma::mat>(const arma::mat& A, int dim, int iters, int seed, bool verbose);
+template SVDResult svdHalko<arma::mat>(const arma::mat& A, int dim, int iters, int seed, bool verbose);
 
-template arma::field<arma::mat> svdHalko<arma::sp_mat>(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose);
+template SVDResult svdHalko<arma::sp_mat>(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose);
 
 } // namespace actionet

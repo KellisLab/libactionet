@@ -108,9 +108,9 @@ void test_irlb_workspace_guard() {
     std::string failure = irlb_failure(op, 1 << 30);
     report(failure.empty(), "svdIRLB rejects an unaddressable Lanczos workspace", failure);
 
-    // dim is clamped to INT_MAX - 1, so dim + 7 no longer fits the BLAS int.
+    // dim is clamped to INT_MAX - 1 and the basis width to INT_MAX columns.
     failure = irlb_failure(op, INT_MAX);
-    report(failure.empty(), "svdIRLB rejects dim + 7 above INT_MAX", failure);
+    report(failure.empty(), "svdIRLB rejects an INT_MAX-wide Lanczos workspace", failure);
 }
 
 } // anonymous namespace

@@ -32,6 +32,12 @@
   * Halko no longer loses rank on small-scale input (entries around 1e-3 and below).
   * `gram_schmidt` is removed from `utils_internal/utils_decomp.hpp`, and `randNorm` now takes `(arma::uword, arma::uword, std::uint64_t)`. Nothing in `actionet-r` calls either (checked at `bfaf1e8`).
   * Not yet verified in R: rebuild against this submodule and rerun testthat.
+* `actionet-r` after bumping this submodule past P4 slice B (2026-12-15; see `context/DECISIONS.md` "IRLB iteration limit, basis width and SVD diagnostics"):
+  * Results change only where IRLB was invalid before (T3): when it stops at `max_it` without converging, and when `dim + 7 > min(nrow, ncol)`. Converged results are bitwise unchanged.
+  * IRLB's non-convergence message now prints only when `verbose` is set; R could raise a warning instead. The field returns of `runSVD` / `reduceKernel` carry no diagnostics; to report convergence, call `runSVD_InMemory` / `reduceKernel_InMemory` and read `SVDResult::diagnostics` or `KernelReductionResult::svd_diagnostics`.
+  * `svdIRLB` and `svdHalko` now return `SVDResult` instead of `arma::field<arma::mat>`. The R wrappers call only `runSVD` and `reduceKernel`, whose signatures are unchanged (checked at `bfaf1e8`).
+  * IRLB now throws `std::runtime_error` (an R error) if the small SVD of the bidiagonal matrix fails, where it used to continue with its output undefined.
+  * Not yet verified in R: rebuild against this submodule and rerun testthat.
 
 ## Secondary
 * Compile to Windows x86

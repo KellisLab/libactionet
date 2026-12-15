@@ -35,9 +35,7 @@ namespace actionet {
     } // anonymous namespace
 
     template <typename T>
-    arma::field<arma::mat> runSVD(const T& A, int k, int max_it, int seed, const int algorithm, bool verbose) {
-        arma::field<arma::mat> out(3);
-
+    SVDResult runSVD_InMemory(const T& A, int k, int max_it, int seed, const int algorithm, bool verbose) {
         if (max_it < 1) {
             max_it = default_max_it(algorithm);
         }
@@ -48,16 +46,22 @@ namespace actionet {
 
         switch (algorithm) {
             case ALG_HALKO:
-                out = svdHalko(A, k, max_it, seed, verbose);
-                break;
+                return svdHalko(A, k, max_it, seed, verbose);
             case ALG_IRLB:
-                out = svdIRLB(A, k, max_it, seed, verbose);
-                break;
+                return svdIRLB(A, k, max_it, seed, verbose);
             default:
                 throw_unknown_svd_algorithm(algorithm, "runSVD");
         }
+    }
 
-        return out;
+    template SVDResult runSVD_InMemory<arma::mat>(const arma::mat& A, int k, int max_it, int seed, int algorithm,
+                                                  bool verbose);
+    template SVDResult runSVD_InMemory<arma::sp_mat>(const arma::sp_mat& A, int k, int max_it, int seed,
+                                                     int algorithm, bool verbose);
+
+    template <typename T>
+    arma::field<arma::mat> runSVD(const T& A, int k, int max_it, int seed, const int algorithm, bool verbose) {
+        return svdFieldFromResult(runSVD_InMemory(A, k, max_it, seed, algorithm, verbose));
     }
 
     template arma::field<arma::mat> runSVD<arma::mat>(const arma::mat& A, int k, int max_it, int seed, int algorithm,
@@ -72,11 +76,9 @@ namespace actionet {
 
         switch (algorithm) {
             case ALG_HALKO:
-                return svdResultFromField(svdHalko(op, k, max_it, seed, verbose));
-            case ALG_IRLB: {
-                arma::field<arma::mat> result = svdIRLB(op, k, max_it, seed, verbose);
-                return svdResultFromField(result);
-            }
+                return svdHalko(op, k, max_it, seed, verbose);
+            case ALG_IRLB:
+                return svdIRLB(op, k, max_it, seed, verbose);
             default:
                 throw_unknown_svd_algorithm(algorithm, "runSVD_Operator");
         }

@@ -5,8 +5,14 @@
 
 #include "libactionet_config.hpp"
 #include "decomposition/matrix_operator.hpp"
+#include "decomposition/svd_main.hpp"
 
 namespace actionet {
+
+// All overloads return the oriented truncated SVD with diagnostics. When the iteration
+// limit is reached first, the result is the Ritz approximation from the last Lanczos basis
+// and `diagnostics.converged` is false. A Lanczos basis that exhausts the smaller dimension
+// (no residual left) counts as converged.
 
 /// @brief Truncated SVD using IRLBA (sparse).
 ///
@@ -15,9 +21,7 @@ namespace actionet {
 /// @param iters Maximum iterations.
 /// @param seed Random seed.
 /// @param verbose Print progress messages.
-///
-/// @return Field containing {U, S, V}.
-arma::field<arma::mat> svdIRLB(const arma::sp_mat& A, int dim, int iters = 1000, int seed = 0, bool verbose = true);
+SVDResult svdIRLB(const arma::sp_mat& A, int dim, int iters = 1000, int seed = 0, bool verbose = true);
 
 /// @brief Truncated SVD using IRLBA (dense).
 ///
@@ -26,9 +30,7 @@ arma::field<arma::mat> svdIRLB(const arma::sp_mat& A, int dim, int iters = 1000,
 /// @param iters Maximum iterations.
 /// @param seed Random seed.
 /// @param verbose Print progress messages.
-///
-/// @return Field containing {U, S, V}.
-arma::field<arma::mat> svdIRLB(const arma::mat& A, int dim, int iters = 1000, int seed = 0, bool verbose = true);
+SVDResult svdIRLB(const arma::mat& A, int dim, int iters = 1000, int seed = 0, bool verbose = true);
 
 /// @brief Truncated SVD using IRLBA via abstract matrix operator.
 ///
@@ -41,10 +43,7 @@ arma::field<arma::mat> svdIRLB(const arma::mat& A, int dim, int iters = 1000, in
 /// @param iters Maximum iterations.
 /// @param seed Random seed.
 /// @param verbose Print progress messages.
-///
-/// @return Field containing {U, S, V}.
-arma::field<arma::mat> svdIRLB(const MatrixOperator& A, int dim,
-                                int iters = 1000, int seed = 0, bool verbose = true);
+SVDResult svdIRLB(const MatrixOperator& A, int dim, int iters = 1000, int seed = 0, bool verbose = true);
 
 } // namespace actionet
 

@@ -45,6 +45,8 @@ namespace actionet {
                             ///< S is cells × genes; kept named `A` for legacy field-layout compat.
         arma::mat B;        ///< Cell-space (row-space) perturbation (cells × p).
                             ///< Note: populated from the internal perturbedSVD's A term (see A above).
+        SVDDiagnostics svd_diagnostics;  ///< Of the input SVD; defaults for a precomputed one.
+                                         ///< Not carried by the field shims.
     };
 
     // ---- Legacy field ↔ struct conversion helpers ----------------------------------------
@@ -115,17 +117,24 @@ namespace actionet {
     template <typename T>
     KernelReductionResult reduceKernelFromSVD_InMemory(const T& S, const SVDResult& svd, bool verbose = true);
 
-    // ---- Legacy in-memory entry point -----------------------------------------------------
+    // ---- In-memory entry points ------------------------------------------------------------
 
     /// @brief Compute a reduced kernel matrix using truncated SVD.
     ///
     /// @tparam T Dense or sparse Armadillo matrix type.
     /// @param S Input matrix (<em>cells</em> × <em>genes</em>, i.e. obs × var).
     /// @param k Number of singular vectors to estimate.
-    /// @param svd_alg SVD algorithm (see @c runSVD()).
+    /// @param svd_alg SVD algorithm (see @c runSVD_InMemory()).
     /// @param max_it Maximum number of SVD iterations.
     /// @param seed Random seed.
     /// @param verbose Print status messages.
+    ///
+    /// @return Reduction {S_r (cells × k), sigma, U (genes × k), A, B} with the SVD diagnostics.
+    template <typename T>
+    KernelReductionResult reduceKernel_InMemory(const T& S, int k, int svd_alg = ALG_IRLB, int max_it = 0,
+                                                int seed = 0, bool verbose = true);
+
+    /// @brief Field-returning form of reduceKernel_InMemory, kept for the R wrappers.
     ///
     /// @return Field with 5 elements: {S_r (cells × k), sigma, U (genes × k), A, B}.
     template <typename T>

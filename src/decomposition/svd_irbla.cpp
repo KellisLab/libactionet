@@ -102,19 +102,21 @@ void operator_matvec(char transpose, const MatrixOperator& A,
 // Delegates to the shared `check_svd_axis_dimensions` helper so IRLB and Halko
 // throw the same exception type with the same message shape.
 
-// The Lanczos bases are (axis length) x (dim + 7) buffers. `dim + 7` is passed
-// to BLAS as an int, and the element counts must be addressable.
-void check_irlb_workspace(int m, int n, int dim) {
+// The Lanczos bases are (axis length) x work buffers; their element counts must be
+// addressable.
+void check_irlb_workspace(int m, int n, int work) {
     constexpr size_t max_elements = static_cast<size_t>(PTRDIFF_MAX) / sizeof(double);
-    const long long work = static_cast<long long>(dim) + 7;
     const size_t rows = static_cast<size_t>(std::max(m, n));
-    if (work > std::numeric_limits<int>::max() ||
-        (work > 0 && rows > max_elements / static_cast<size_t>(work))) {
+    if (work > 0 && rows > max_elements / static_cast<size_t>(work)) {
         throw std::length_error(
             "svdIRLB: a " + std::to_string(rows) + " x " + std::to_string(work) +
             " workspace is not addressable");
     }
 }
+
+// A restart residual at most this fraction of the largest Ritz value means the Lanczos basis
+// spans an invariant subspace, so the Ritz values are exact.
+constexpr double kInvariantResidualRelTol = 1e-12;
 
 // Unified IRLB core: Lanczos bidiagonalization with implicit restarts.
 // The matvec callback abstracts over sparse, dense, and operator-backed matrices.
@@ -131,11 +133,12 @@ void check_irlb_workspace(int m, int n, int dim) {
 //     only per-axis sizes and leading dimensions, so they stay inside the
 //     32-bit BLAS API. Sketch buffer sizes (`m * work`, `n * work`) and column
 //     offsets are computed in 64-bit.
-arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
-                                    int seed, bool verbose,
-                                    const char* label,
-                                    const MatvecFn& matvec) {
+SVDResult svdIRLB_core(int m, int n, int dim, int iters,
+                       int seed, bool verbose,
+                       const char* label,
+                       const MatvecFn& matvec) {
     dim = std::min(dim, std::min(m, n) - 1);
+    iters = std::max(iters, 1);
 
     if (verbose) {
         stdout_printf("IRLB (%s) -- A: %d x %d\n", label, m, n);
@@ -145,8 +148,16 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
     double eps = 3e-13;
     double tol = 1e-05, svtol = 1e-5;
 
-    check_irlb_workspace(m, n, dim);
-    int work = dim + 7;
+    // The basis cannot be wider than the smaller dimension.
+    const int work = static_cast<int>(
+        std::min<long long>(static_cast<long long>(dim) + 7, std::min(m, n)));
+    check_irlb_workspace(m, n, work);
+
+    std::int64_t n_matvec = 0;
+    const auto apply = [&](char transpose, const double* x, double* out) {
+        ++n_matvec;
+        matvec(transpose, x, out);
+    };
 
     // Column strides of the m x work, n x work and work x work buffers.
     const std::ptrdiff_t m_stride = m;
@@ -155,10 +166,9 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
     const size_t m_work = static_cast<size_t>(m) * work;
     const size_t n_work = static_cast<size_t>(n) * work;
     const size_t work_sq = static_cast<size_t>(work) * work;
-    const size_t lwork = 7 * work_sq + 7 * static_cast<size_t>(work);
+    // irlb_orthog's scratch: one entry per basis column.
+    const size_t lwork = static_cast<size_t>(work);
 
-    std::vector<double> s_buf(dim);
-    std::vector<double> U_buf(m_work);
     std::vector<double> V_buf(n_work);
     std::vector<double> V1_buf(n_work);
     std::vector<double> U1_buf(m_work);
@@ -172,8 +182,6 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
     std::vector<double> T_buf(lwork);
     std::vector<double> svratio_buf(work);
 
-    double* s = s_buf.data();
-    double* U = U_buf.data();
     double* V = V_buf.data();
     double* V1 = V1_buf.data();
     double* U1 = U1_buf.data();
@@ -195,7 +203,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
     double d, S, R, R_F, SS;
     double* x;
     int jj, kk;
-    int converged;
+    int converged = 0;
     int j, k = 0;
     int iter = 0;
     double Smax = 0;
@@ -222,7 +230,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
             j = k;
 
         x = V + j * n_stride;
-        matvec('n', x, W + j * m_stride);
+        apply('n', x, W + j * m_stride);
 
         if (iter > 0)
             irlb_orthog(W, W + j * m_stride, T, m, j, 1);
@@ -233,7 +241,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
 
         /* The Lanczos process */
         while (j < work) {
-            matvec('t', W + j * m_stride, F);
+            apply('t', W + j * m_stride, F);
 
             SS = -S;
             cblas_daxpy(n, SS, V + j * n_stride, inc, F, inc);
@@ -258,7 +266,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
                 B[(j + 1) * work_stride + j] = R_F;
 
                 x = V + (j + 1) * n_stride;
-                matvec('n', x, W + (j + 1) * m_stride);
+                apply('n', x, W + (j + 1) * m_stride);
 
                 R = -R_F;
                 cblas_daxpy(m, R, W + j * m_stride, inc, W + (j + 1) * m_stride, inc);
@@ -286,10 +294,13 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
             j++;
         }
 
-        arma::svd(BUmat, BSvec, BVmat, tmp, "dc");
+        if (!arma::svd(BUmat, BSvec, BVmat, tmp, "dc")) {
+            throw std::runtime_error("IRLB: small SVD failed at restart " + std::to_string(iter));
+        }
         BVmat = arma::trans(BVmat);
 
         R_F = cblas_dnrm2(n, F, inc);
+        const double residual_norm = R_F;
         R = 1.0 / R_F;
         cblas_dscal(n, R, F, inc);
 
@@ -308,9 +319,15 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
         irlb_convtests(j, dim, tol, svtol, Smax, svratio, res, &k, &converged, S);
         if (k >= work)
             k = work - 1;
+        // Not needed for memory safety (convtests caps k at j - 3): restarting with more than
+        // dim Ritz vectors costs accuracy on real data and time on flat spectra.
         if (k > dim)
             k = dim;
-        if (converged == 1) {
+        if (residual_norm <= kInvariantResidualRelTol * Smax)
+            converged = 1;
+        // The results are assembled from the live basis, so the last permitted iteration
+        // must not restart.
+        if (converged == 1 || iter + 1 >= iters) {
             break;
         }
 
@@ -337,24 +354,25 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
     }
 
     /* Results */
-    std::memmove(s, BS, dim * sizeof(double));
+    SVDResult out;
+    out.sigma = arma::vec(BS, dim);
+    out.U.set_size(m, dim);
+    out.V.set_size(n, dim);
     cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, dim, work, alpha, W,
-                m, BU, work, beta, U, m);
+                m, BU, work, beta, out.U.memptr(), m);
     cblas_dgemm(CblasColMajor, CblasNoTrans, CblasTrans, n, dim, work, alpha, V,
-                n, BV, work, beta, V1, n);
-    std::memmove(V, V1, static_cast<size_t>(n) * dim * sizeof(double));
+                n, BV, work, beta, out.V.memptr(), n);
 
-    arma::field<arma::mat> out(3);
-    out(0) = arma::mat(U, m, dim);
-    out(1) = arma::vec(s, dim);
-    out(2) = arma::mat(V, n, dim);
+    out.diagnostics.converged = (converged == 1);
+    out.diagnostics.n_restarts = iter;
+    out.diagnostics.n_matvec = n_matvec;
 
-    if (converged != 1) {
-        stderr_printf("IRLB did NOT converge! Try increasing the number of iterations\n");
+    if (converged != 1 && verbose) {
+        stderr_printf("IRLB did NOT converge in %d iterations; increase max_it\n", iters);
         FLUSH;
     }
 
-    actionet::orient_SVD(out);
+    actionet::orient_svd(out.U, out.V);
     return out;
 }
 
@@ -362,7 +380,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
 
 // --- Public overloads: thin wrappers that construct the appropriate matvec ---
 
-arma::field<arma::mat> svdIRLB(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose) {
+SVDResult svdIRLB(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose) {
     check_svd_axis_dimensions(A.n_rows, A.n_cols, "svdIRLB (sparse)");
     MatvecFn mv = [&A](char t, const double* x, double* out) {
         sparse_matvec(t, A, x, out);
@@ -371,7 +389,7 @@ arma::field<arma::mat> svdIRLB(const arma::sp_mat& A, int dim, int iters, int se
                         dim, iters, seed, verbose, "sparse", mv);
 }
 
-arma::field<arma::mat> svdIRLB(const arma::mat& A, int dim, int iters, int seed, bool verbose) {
+SVDResult svdIRLB(const arma::mat& A, int dim, int iters, int seed, bool verbose) {
     check_svd_axis_dimensions(A.n_rows, A.n_cols, "svdIRLB (dense)");
     MatvecFn mv = [&A](char t, const double* x, double* out) {
         dense_matvec(t, A, x, out);
@@ -380,8 +398,7 @@ arma::field<arma::mat> svdIRLB(const arma::mat& A, int dim, int iters, int seed,
                         dim, iters, seed, verbose, "dense", mv);
 }
 
-arma::field<arma::mat> svdIRLB(const MatrixOperator& A, int dim,
-                                int iters, int seed, bool verbose) {
+SVDResult svdIRLB(const MatrixOperator& A, int dim, int iters, int seed, bool verbose) {
     check_svd_axis_dimensions(A.rows(), A.cols(), "svdIRLB (operator)");
     MatvecFn mv = [&A](char t, const double* x, double* out) {
         operator_matvec(t, A, x, out);
