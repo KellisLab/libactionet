@@ -36,6 +36,10 @@ add_executable(test_views test_views.cpp)
 target_link_libraries(test_views PRIVATE actionet)
 add_test(NAME views COMMAND test_views)
 
+add_executable(test_decomp_utils test_decomp_utils.cpp)
+target_link_libraries(test_decomp_utils PRIVATE actionet)
+add_test(NAME decomp_utils COMMAND test_decomp_utils)
+
 add_executable(test_sparse_kernels test_sparse_kernels.cpp)
 target_link_libraries(test_sparse_kernels PRIVATE actionet)
 add_test(NAME sparse_kernels COMMAND test_sparse_kernels)

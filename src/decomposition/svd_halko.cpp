@@ -29,18 +29,19 @@ arma::field<arma::mat> svdHalko(const T& A, int dim, int iters, int seed, bool v
         FLUSH;
     }
 
+    const auto sketch_seed = static_cast<std::uint64_t>(seed);
     if (m < n) {
-        R = actionet::randNorm(l, static_cast<int>(m), seed);
-        Q = A.t() * R.t();
+        R = actionet::randNorm(m, l, sketch_seed);
+        Q = A.t() * R;
     }
     else {
-        R = actionet::randNorm(static_cast<int>(n), l, seed);
+        R = actionet::randNorm(n, l, sketch_seed);
         Q = A * R;
     }
 
     // Form a matrix Q whose columns constitute a well-conditioned basis for the
     // columns of the earlier Q.
-    actionet::gram_schmidt(Q);
+    actionet::orthonormalize(Q);
 
     if (m < n) {
         // Conduct normalized power iterations.
@@ -51,10 +52,10 @@ arma::field<arma::mat> svdHalko(const T& A, int dim, int iters, int seed, bool v
             }
 
             Q = A * Q;
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
 
             Q = A.t() * Q;
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
         }
 
         X = arma::mat(A * Q);
@@ -70,10 +71,10 @@ arma::field<arma::mat> svdHalko(const T& A, int dim, int iters, int seed, bool v
             }
 
             Q = A.t() * Q;
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
 
             Q = A * Q; // Apply A to a random matrix, obtaining Q.
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
         }
 
         // SVD Q' applied to the centered A to obtain approximations to the
@@ -126,16 +127,17 @@ arma::field<arma::mat> svdHalko(const MatrixOperator& A, int dim, int iters,
         FLUSH;
     }
 
+    const auto sketch_seed = static_cast<std::uint64_t>(seed);
     if (m < n) {
-        R = actionet::randNorm(l, m, seed);       // l x m
-        A.rmatmat(R.t(), Q);            // n x l
+        R = actionet::randNorm(rows_uw, l, sketch_seed);  // m x l
+        A.rmatmat(R, Q);                                  // n x l
     }
     else {
-        R = actionet::randNorm(n, l, seed);       // n x l
-        A.matmat(R, Q);                 // m x l
+        R = actionet::randNorm(cols_uw, l, sketch_seed);  // n x l
+        A.matmat(R, Q);                                   // m x l
     }
 
-    actionet::gram_schmidt(Q);
+    actionet::orthonormalize(Q);
 
     if (m < n) {
         for (int it = 1; it <= iters; it++) {
@@ -147,12 +149,12 @@ arma::field<arma::mat> svdHalko(const MatrixOperator& A, int dim, int iters,
             arma::mat tmp_m;
             A.matmat(Q, tmp_m);         // m x l
             Q = std::move(tmp_m);
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
 
             arma::mat tmp_n;
             A.rmatmat(Q, tmp_n);        // n x l
             Q = std::move(tmp_n);
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
         }
 
         A.matmat(Q, X);                 // m x l
@@ -169,12 +171,12 @@ arma::field<arma::mat> svdHalko(const MatrixOperator& A, int dim, int iters,
             arma::mat tmp_n;
             A.rmatmat(Q, tmp_n);        // n x l
             Q = std::move(tmp_n);
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
 
             arma::mat tmp_m;
             A.matmat(Q, tmp_m);         // m x l
             Q = std::move(tmp_m);
-            actionet::gram_schmidt(Q);
+            actionet::orthonormalize(Q);
         }
 
         arma::mat Xt;

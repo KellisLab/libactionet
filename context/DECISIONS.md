@@ -98,6 +98,28 @@ This document records **deliberate architectural and operational decisions** for
 - GPU-backed SVD launchpad: `../../../plans/GPU_BACKED_SVD_AGENT_LAUNCHPAD.md`.
 - C++/build GPU roadmap: `../plans/GPU_BACKEND_PLAN.md`.
 
+### Portable Halko sketch, block orthonormalization and oriented perturbed SVD (2026-12-15)
+
+**Decision:**
+
+- `randNorm(l, m, seed)` (`utils_internal/utils_decomp.hpp`) draws from `std::mt19937_64(seed)` with aarand Box-Muller pairs (`fill_standard_normal`, shared with IRLB), filled in column-major order. The sketch is the same on every platform up to libm rounding, and seeds 0 and 1 now differ.
+- The sketch is generated on the host. Accelerator backends upload it and never draw their own, so their sketches match the CPU's.
+- Halko orthonormalizes with `orthonormalize` (CholeskyQR2, with a sign-fixed `qr_econ` fallback when `chol` fails or `rcond(R) < 1e-7`). It has no absolute threshold. `gram_schmidt` is removed.
+- `perturbedSVD` orients its output with `orient_svd` (the `orient_SVD` rule on `arma::mat` pairs), so `reduceKernel`, the orthogonalization entry points and R's `C_perturbedSVD` return sign-stable columns.
+
+**Rationale:**
+
+- `std::default_random_engine` and `std::normal_distribution` are implementation-defined, so Halko differed between libstdc++ and libc++.
+- `gram_schmidt` zeroed the remaining columns once a residual fell below an absolute 1e-4, which silently collapsed the sketch for small-scale input.
+- Perturbed-SVD signs depended on LAPACK, BLAS threading and the RNG.
+
+**Effect:** IRLB output is unchanged. Halko output changes (T3, same accuracy), and perturbed-SVD outputs can flip column signs. R follow-ups are in `TODO.md`.
+
+**Related:**
+
+- Python-front-end decision record and evidence: `../../../context/DECISIONS.md`; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md`.
+- `tests/test_decomp_utils.cpp`.
+
 ---
 
 ## BLAS policy for ACTION

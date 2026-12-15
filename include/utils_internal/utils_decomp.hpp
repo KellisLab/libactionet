@@ -3,15 +3,22 @@
 
 #include "libactionet_config.hpp"
 
+#include <cstdint>
+#include <random>
+
 namespace actionet {
 
-/// @brief Gram-Schmidt orthogonalization.
+/// @brief Orthonormalize the columns of @p Y in place: `Y <- Q` with `Y = Q R`, `diag(R) > 0`.
 ///
-/// Stops at the first column whose residual norm is below the absolute
-/// threshold `1e-4` and zeroes it together with every later column. Callers
-/// that need rank detection should use `orthonormal_basis` or
-/// `orthonormal_factor` instead.
-void gram_schmidt(arma::mat &A);
+/// CholeskyQR2: two passes of `R = chol(Y' Y)`, `Y = Y R^-1`. Falls back to Householder
+/// `qr_econ` (signs fixed so that `diag(R) >= 0`) when the Cholesky factorization fails or
+/// the first factor's reciprocal condition number is below `1e-7`. Rank-deficient input
+/// then still gives an orthonormal Q, completed with arbitrary directions. There is no
+/// absolute threshold, so the result does not depend on the scale of @p Y.
+///
+/// @param Y Matrix with at least as many rows as columns.
+/// @return True when the Householder fallback was used.
+bool orthonormalize(arma::mat& Y);
 
 /// Default relative tolerance below which a direction is treated as numerically dependent.
 constexpr double kRankRelTol = 1e-10;
@@ -30,7 +37,7 @@ arma::mat orthonormal_basis(const arma::mat& X, double ref_norm = 0.0, double re
 /// Well-conditioned inputs reproduce the existing kernels bit for bit: classical
 /// Gram-Schmidt with `R = Q' * X` when @p prefer_gram_schmidt is true, Householder
 /// `qr_econ` otherwise. If a column's residual falls below `rel_tol * ref_norm` (or below
-/// the absolute `gram_schmidt` threshold on that path), the factorization falls back to an
+/// the absolute threshold 1e-4 on the Gram-Schmidt path), the factorization falls back to an
 /// SVD that keeps only independent directions; `Q` then carries zero columns and `R` zero
 /// rows for the dropped directions, so both stay `n_rows × c` and `c × c`.
 ///
@@ -44,10 +51,27 @@ void orthonormal_factor(const arma::mat& X, double ref_norm, bool prefer_gram_sc
 /// @brief Largest Euclidean column norm of @p X (0 for empty input).
 double max_column_norm(const arma::mat& X);
 
-/// @brief Generate standard normal random matrix.
-arma::mat randNorm(int l, int m, int seed);
+/// @brief Fill `v[0, n)` with standard normal draws: aarand Box-Muller pairs from @p engine.
+///
+/// For even @p n the loop fills every slot and one more pair then replaces `v[n - 1]`.
+/// IRLB's outputs depend on this exact stream, so it must not change.
+void fill_standard_normal(double* v, arma::uword n, std::mt19937_64& engine);
 
-/// @brief Orient SVD components for sign consistency (modifies in-place).
+/// @brief @p l x @p m matrix of standard normal draws, filled in column-major order.
+///
+/// `std::mt19937_64(seed)` with `fill_standard_normal`, the generator IRLB uses. Neither
+/// depends on the C++ standard library implementation, so the matrix is the same on every
+/// platform up to libm rounding in Box-Muller. Accelerator backends upload this host
+/// matrix rather than generating their own, so that their sketches match the CPU's.
+arma::mat randNorm(arma::uword l, arma::uword m, std::uint64_t seed);
+
+/// @brief Flip column pairs of @p U and @p V so that each pair's positive mass is the larger part.
+///
+/// Column i is negated in both when `||U_i^+|| ||V_i^+|| < ||U_i^-|| ||V_i^-||`, where
+/// `X^+` / `X^-` are the positive / negative entries. `U diag(s) V'` is unchanged.
+void orient_svd(arma::mat& U, arma::mat& V);
+
+/// @brief `orient_svd` on a {U, sigma, V} field (modifies in place).
 void orient_SVD(arma::field<arma::mat>& SVD_res);
 
 /// @brief Guard that both per-axis dimensions fit in `INT_MAX`.

@@ -94,6 +94,9 @@ namespace actionet {
     /// If @p prior contains previously accumulated perturbation terms (non-empty A/B),
     /// the new terms are horizontally concatenated onto them.
     ///
+    /// The output columns are oriented with `orient_svd` (utils_decomp.hpp), so their signs
+    /// do not depend on the LAPACK implementation or BLAS threading.
+    ///
     /// @param svd        Input truncated SVD.
     /// @param Apert      Left perturbation matrix  (m × p).
     /// @param Bpert      Right perturbation matrix (n × p).

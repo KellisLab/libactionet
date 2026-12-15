@@ -184,6 +184,7 @@ namespace actionet {
                 out.U = U * U_p_k.head_rows(k) + P * U_p_k.tail_rows(c);
                 out.V = V * V_p_k.head_rows(k) + Q * V_p_k.tail_rows(c);
             }
+            orient_svd(out.U, out.V);
         }
 
         // Accumulate perturbation history via insert_cols (avoids constructing a fresh

@@ -2,7 +2,6 @@
 // IRLB implementation.
 #include "decomposition/svd_irbla.hpp"
 #include "utils_internal/utils_decomp.hpp"
-#include "aarand/aarand.hpp"
 #include "blas_deps.hpp"
 #include <algorithm>
 #include <cstddef>
@@ -51,17 +50,6 @@ void irlb_convtests(int Bsz, int n, double tol, double svtol, double Smax,
         *k = 1;
 
     *converged = 0;
-}
-
-// Fill a buffer with standard normal values.
-inline void irlb_StdNorm(double *v, int n, std::mt19937_64& engine) {
-    for (int ii = 0; ii < n - 1; ii += 2) {
-        auto paired = aarand::standard_normal(engine);
-        v[ii] = paired.first;
-        v[ii + 1] = paired.second;
-    }
-    auto paired = aarand::standard_normal(engine);
-    v[n - 1] = paired.first;
 }
 
 using MatvecFn = std::function<void(char transpose, const double* x, double* out)>;
@@ -219,7 +207,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
     int inc = 1;
 
     std::mt19937_64 engine(seed);
-    irlb_StdNorm(V, n, engine);
+    fill_standard_normal(V, n, engine);
 
     /* Main iteration */
     while (iter < iters) {
@@ -256,7 +244,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
                 R = 1.0 / R_F;
 
                 if (R_F < eps) {
-                    irlb_StdNorm(F, n, engine);
+                    fill_standard_normal(F, n, engine);
 
                     irlb_orthog(V, F, T, n, j + 1, 1);
                     R_F = cblas_dnrm2(n, F, inc);
@@ -280,7 +268,7 @@ arma::field<arma::mat> svdIRLB_core(int m, int n, int dim, int iters,
                 SS = 1.0 / S;
 
                 if (S < eps) {
-                    irlb_StdNorm(W + (j + 1) * m_stride, m, engine);
+                    fill_standard_normal(W + (j + 1) * m_stride, m, engine);
 
                     irlb_orthog(W, W + (j + 1) * m_stride, T, m, j + 1, 1);
                     S = cblas_dnrm2(m, W + (j + 1) * m_stride, inc);
