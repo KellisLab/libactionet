@@ -1,8 +1,13 @@
 // Decomposition utilities: the portable sketch RNG, CholeskyQR2 orthonormalization and
-// SVD sign orientation (utils_decomp.hpp), and the orientation of perturbedSVD outputs.
+// SVD sign orientation (utils_decomp.hpp), the orientation of perturbedSVD outputs, the
+// Halko driver (halko_driver.hpp) and RightFilteredOperator.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_decomp_utils
 
+#include "decomposition/halko_driver.hpp"
+#include "decomposition/right_filtered_operator.hpp"
+#include "decomposition/svd_halko.hpp"
+#include "decomposition/svd_irbla.hpp"
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
@@ -224,6 +229,173 @@ void test_perturbed_svd_orientation() {
     report(diff < 1e-10, "perturbedSVD output signs do not depend on the input signs", num(diff));
 }
 
+double max_sigma_error(const arma::vec& sigma, const arma::vec& exact) {
+    return arma::max(arma::abs(sigma - exact.head(sigma.n_elem)) / exact.head(sigma.n_elem));
+}
+
+double reconstruction_diff(const actionet::SVDResult& a, const actionet::SVDResult& b) {
+    const arma::mat A = a.U * arma::diagmat(a.sigma) * a.V.t();
+    const arma::mat B = b.U * arma::diagmat(b.sigma) * b.V.t();
+    return arma::norm(A - B, "fro") / arma::norm(B, "fro");
+}
+
+// Counts products so that the pass model of both Halko variants can be checked.
+class CountingOperator final : public actionet::MatrixOperator {
+public:
+    explicit CountingOperator(const arma::mat& A) : op_(A) {}
+    arma::uword rows() const override { return op_.rows(); }
+    arma::uword cols() const override { return op_.cols(); }
+    void matvec(const arma::vec& x, arma::vec& y) const override { op_.matvec(x, y); }
+    void rmatvec(const arma::vec& x, arma::vec& y) const override { op_.rmatvec(x, y); }
+    void matmat(const arma::mat& X, arma::mat& Y) const override { ++single; op_.matmat(X, Y); }
+    void rmatmat(const arma::mat& X, arma::mat& Y) const override { ++single; op_.rmatmat(X, Y); }
+    void normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const override {
+        ++fused;
+        op_.matmat(P, Y);
+        op_.rmatmat(Y, Z);
+    }
+    mutable int single = 0;
+    mutable int fused = 0;
+
+private:
+    actionet::DenseMatrixOperator op_;
+};
+
+void test_halko_driver() {
+    const arma::vec spectrum = arma::logspace<arma::vec>(2, -1, 40);
+    const arma::mat tall = with_singular_values(200, spectrum, 51);
+    const arma::mat wide = tall.t();
+
+    for (const bool is_wide : {false, true}) {
+        const std::string shape = is_wide ? " (wide)" : " (tall)";
+        const arma::mat& X = is_wide ? wide : tall;
+        CountingOperator op(X);
+        actionet::CpuOperatorBackend be(op);
+        actionet::HalkoOptions opt;
+        opt.k = 10;
+
+        const actionet::SVDResult plain = actionet::halko(be, opt);
+        report(op.single == 12 && op.fused == 0, "halko makes 2 * (iters + 1) passes" + shape);
+        report(plain.U.n_rows == X.n_rows && plain.V.n_rows == X.n_cols && plain.U.n_cols == 10 &&
+                   plain.V.n_cols == 10 && orthonormality_error(plain.U) < 1e-12 &&
+                   orthonormality_error(plain.V) < 1e-12 && is_oriented(plain.U, plain.V),
+               "halko returns oriented orthonormal factors" + shape);
+        report(max_sigma_error(plain.sigma, spectrum) < 1e-3, "halko sigma" + shape,
+               num(max_sigma_error(plain.sigma, spectrum)));
+
+        op.single = op.fused = 0;
+        opt.fused_power = true;
+        const actionet::SVDResult fused = actionet::halko(be, opt);
+        report(op.single == 0 && op.fused == 6, "fused halko makes iters + 1 passes" + shape);
+        report(max_sigma_error(fused.sigma, spectrum) < 1e-3, "fused halko sigma" + shape,
+               num(max_sigma_error(fused.sigma, spectrum)));
+        if (!is_wide) {
+            report(reconstruction_diff(fused, plain) < 1e-9, "fused halko equals the separate passes (tall)",
+                   num(reconstruction_diff(fused, plain)));
+        }
+    }
+
+    // Rank 4 < l: R is singular, so A' Q has to come from one extra pass.
+    const arma::mat low_rank = with_singular_values(100, arma::vec{8, 4, 2, 1}, 53) * actionet::randNorm(4, 30, 54);
+    CountingOperator op(low_rank);
+    actionet::CpuOperatorBackend be(op);
+    actionet::HalkoOptions opt;
+    opt.k = 6;
+    opt.fused_power = true;
+    const actionet::SVDResult res = actionet::halko(be, opt);
+    const arma::vec exact = arma::svd(low_rank);
+    report(op.single == 1 && std::abs(res.sigma(3) / exact(3) - 1.0) < 1e-10 && res.sigma(4) < 1e-10 * exact(0),
+           "fused halko recovers on a rank-deficient matrix", std::to_string(op.single) + " extra passes");
+
+    const arma::sp_mat sparse(low_rank);
+    report(reconstruction_diff(actionet::svdHalko(sparse, 4, 5, 0, false),
+                               actionet::svdHalko(low_rank, 4, 5, 0, false)) < 1e-10,
+           "svdHalko: sparse and dense input agree");
+
+    bool threw = false;
+    try {
+        actionet::svdHalko(arma::mat(1, 5, arma::fill::ones), 1, 5, 0, false);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    report(threw, "svdHalko rejects a dimension below 2");
+    const actionet::SVDResult tiny = actionet::svdHalko(arma::mat(arma::diagmat(arma::vec{3, 1})), 5, 5, 0, false);
+    report(tiny.sigma.n_elem == 1 && std::abs(tiny.sigma(0) - 3.0) < 1e-10, "svdHalko handles a 2 x 2 matrix");
+}
+
+double max_abs(const arma::mat& X) { return arma::abs(X).max(); }
+
+void check_filtered(const actionet::MatrixOperator& op, const arma::mat& dense, const std::string& name) {
+    const arma::mat P = actionet::randNorm(dense.n_cols, 3, 71);
+    const arma::mat Q = actionet::randNorm(dense.n_rows, 3, 72);
+    arma::mat Y, W, Yn, Zn;
+    op.matmat(P, Y);
+    op.rmatmat(Q, W);
+    op.normal_matmat(P, Yn, Zn);
+    arma::vec y(dense.n_rows), w(dense.n_cols);
+    op.matvec(P.col(1), y);
+    op.rmatvec(Q.col(1), w);
+
+    const double scale = std::max(1.0, max_abs(dense)) * static_cast<double>(dense.n_elem);
+    const double err = std::max({max_abs(Y - dense * P), max_abs(W - dense.t() * Q), max_abs(Yn - dense * P),
+                                 max_abs(Zn - dense.t() * dense * P) / scale, max_abs(y - dense * P.col(1)),
+                                 max_abs(w - dense.t() * Q.col(1))});
+    report(err < 1e-10, "RightFilteredOperator products: " + name, num(err));
+    const double adjoint = max_abs(Q.t() * Y - W.t() * P);
+    report(adjoint < 1e-9, "RightFilteredOperator adjoint: " + name, num(adjoint));
+}
+
+void test_right_filtered_operator() {
+    for (const bool is_wide : {false, true}) {
+        const std::string shape = is_wide ? "wide" : "tall";
+        const arma::uword m = is_wide ? 25 : 80;
+        const arma::uword n = is_wide ? 80 : 25;
+        arma::mat S = actionet::randNorm(m, n, 61);
+        S.elem(arma::find(S < 0.5)).zeros();
+        const arma::sp_mat S_sp(S);
+        const actionet::DenseMatrixOperator dense_op(S);
+        const actionet::SparseMatrixOperator sparse_op(S_sp);
+
+        const arma::mat A = actionet::randNorm(n, 3, 62);
+        const arma::mat C = actionet::randNorm(n, 3, 63) / static_cast<double>(n);
+        const arma::mat T = S + (S * C) * A.t();
+        check_filtered(actionet::RightFilteredOperator(dense_op, A, C), T, shape + ", dense");
+        check_filtered(actionet::RightFilteredOperator(sparse_op, A, C), T, shape + ", sparse");
+        check_filtered(actionet::RightFilteredOperator(sparse_op, arma::mat(), arma::mat()), S,
+                       shape + ", empty filter");
+
+        // A second filter on top of the first equals one filter with both updates.
+        arma::mat Z, R;
+        arma::qr_econ(Z, R, actionet::randNorm(n, 2, 64));
+        const actionet::RightFilteredOperator inner(sparse_op, A, C);
+        const actionet::RightFilteredOperator outer(inner, Z, -Z);
+        const arma::mat T2 = T - (T * Z) * Z.t();
+        check_filtered(outer, T2, shape + ", nested");
+    }
+
+    const arma::mat S = with_singular_values(120, arma::linspace<arma::vec>(20, 1, 30), 65) + 0.5;
+    const actionet::DenseMatrixOperator op(S);
+    // Row centering: A = 1, C = -1/n.
+    const actionet::RightFilteredOperator centered(op, arma::ones<arma::mat>(30, 1),
+                                                   -arma::ones<arma::mat>(30, 1) / 30.0);
+    const arma::mat T = S.each_col() - arma::mean(S, 1);
+    const arma::vec exact = arma::svd(T);
+    const actionet::SVDResult res = actionet::svdIRLB(centered, 8, 1000, 0, false);
+    report(res.diagnostics.converged && max_sigma_error(res.sigma, exact) < 1e-8,
+           "IRLB on a RightFilteredOperator matches the dense SVD", num(max_sigma_error(res.sigma, exact)));
+
+    int rejected = 0;
+    for (int which = 0; which < 2; ++which) {
+        try {
+            actionet::RightFilteredOperator bad(op, arma::ones<arma::mat>(which == 0 ? 30 : 29, 1),
+                                                arma::ones<arma::mat>(which == 0 ? 30 : 29, which == 0 ? 2 : 1));
+        } catch (const std::invalid_argument&) {
+            ++rejected;
+        }
+    }
+    report(rejected == 2, "RightFilteredOperator rejects mismatched A and C");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -235,6 +407,8 @@ int main() {
     test_orthonormalize_fallback();
     test_orient_svd();
     test_perturbed_svd_orientation();
+    test_halko_driver();
+    test_right_filtered_operator();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

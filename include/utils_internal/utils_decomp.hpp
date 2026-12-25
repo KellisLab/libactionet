@@ -20,6 +20,12 @@ namespace actionet {
 /// @return True when the Householder fallback was used.
 bool orthonormalize(arma::mat& Y);
 
+/// @brief `Z <- Z R^-1` in place for an upper triangular @p R.
+///
+/// @return False, with @p Z untouched, when the reciprocal condition number of @p R is below
+///         `1e-7` (or not finite).
+bool right_solve_triangular(arma::mat& Z, const arma::mat& R);
+
 /// Default relative tolerance below which a direction is treated as numerically dependent.
 constexpr double kRankRelTol = 1e-10;
 
@@ -90,18 +96,6 @@ void orient_SVD(arma::field<arma::mat>& SVD_res);
 /// @param cols  Number of columns.
 /// @param label Caller identifier (e.g. "svdIRLB (sparse)", "Halko operator").
 void check_svd_axis_dimensions(arma::uword rows, arma::uword cols, const char* label);
-
-/// @brief Clamp Halko's target rank `dim` to a legal value given axis dimensions.
-///
-/// Halko forms a sketch of width `dim + 2` and later trims the trailing two
-/// columns, so `dim + 2 <= min(rows, cols)` is required. This helper also
-/// enforces `dim >= 1`. Callers must have already invoked
-/// `check_svd_axis_dimensions` so that `rows`/`cols` fit in `int`.
-///
-/// @param rows Number of rows in the input.
-/// @param cols Number of columns in the input.
-/// @param dim  Requested rank (mutated in place).
-void clamp_halko_dim(arma::uword rows, arma::uword cols, int& dim);
 
 } // namespace actionet
 

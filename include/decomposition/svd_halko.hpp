@@ -11,38 +11,27 @@
 
 namespace actionet {
 
-/// @brief Randomized SVD using the Halko method.
+/// @brief Randomized SVD using the Halko method (driver: halko_driver.hpp).
 ///
-/// Computes a rank-@p dim approximation of @p A via randomized range finding
-/// followed by exact SVD of the low-dimensional sketch.  Power iterations
-/// improve accuracy at the cost of additional matrix-vector products.
+/// Computes a rank-@p dim approximation of @p A from a sketch of `dim + 2` columns, refined
+/// by power iterations, followed by an exact SVD of the projected matrix.  Makes
+/// `2 * (iters + 1)` passes over @p A.
 ///
-/// @tparam T Dense (arma::mat) or sparse (arma::sp_mat) matrix type.
-/// @param A       Input matrix (m × n).
-/// @param dim     Number of singular vectors/values to compute.
+/// @param A       Operator for an m × n matrix, m and n at least 2 (throws otherwise).
+/// @param dim     Number of singular triplets, clamped to `min(m, n) - 2` (at least 1).
 /// @param iters   Number of power iterations (default 5; higher = more accurate, slower).
 /// @param seed    Seed of the Gaussian sketch (`randNorm`); the result is deterministic.
 /// @param verbose Print progress messages if true.
 ///
 /// @return {U (m×dim), sigma (dim), V (n×dim)}; `diagnostics.n_matvec` counts the sketch columns
 ///         multiplied by A or A'.
-template <typename T>
-SVDResult svdHalko(const T& A, int dim, int iters = 5, int seed = 0, bool verbose = true);
-
-/// @brief Randomized SVD using the Halko method via a matrix operator backend.
-///
-/// Identical algorithm to the matrix overload but delegates all block products
-/// to @p A.matmat / @p A.rmatmat.  Use when the full matrix is not
-/// materialised in memory (out-of-core or Python-backed arrays).
-///
-/// @param A       Matrix operator representing an m × n matrix.
-/// @param dim     Number of singular vectors/values to compute.
-/// @param iters   Number of power iterations (default 5).
-/// @param seed    Seed of the Gaussian sketch (`randNorm`); the result is deterministic.
-/// @param verbose Print progress messages if true.
-///
-/// @return {U (m×dim), sigma (dim), V (n×dim)} with diagnostics, as above.
 SVDResult svdHalko(const MatrixOperator& A, int dim, int iters = 5, int seed = 0, bool verbose = true);
+
+/// @brief The same solve for a dense in-memory matrix.
+SVDResult svdHalko(const arma::mat& A, int dim, int iters = 5, int seed = 0, bool verbose = true);
+
+/// @brief The same solve for a sparse in-memory matrix, on the parallel sparse kernels.
+SVDResult svdHalko(const arma::sp_mat& A, int dim, int iters = 5, int seed = 0, bool verbose = true);
 
 } // namespace actionet
 

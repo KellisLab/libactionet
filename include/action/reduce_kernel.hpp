@@ -99,11 +99,6 @@ namespace actionet {
 
     // ---- In-memory precomputed SVD entry points -------------------------------------------
 
-    /// @brief Compute reduced ACTION kernel from precomputed SVD and precomputed perturbation terms.
-    ///
-    /// Caller provides both the SVD and the perturbation matrices A/B.
-    KernelReductionResult reduceKernelFromSVD(const SVDResult& svd, const arma::mat& A, const arma::mat& B);
-
     /// @brief Compute reduced ACTION kernel from precomputed SVD and an in-memory matrix.
     ///
     /// Computes perturbation terms directly from S (dense or sparse), then applies

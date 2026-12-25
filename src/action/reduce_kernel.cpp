@@ -197,10 +197,6 @@ namespace actionet {
 
     // ---- In-memory precomputed SVD entry points ------------------------------------------
 
-    KernelReductionResult reduceKernelFromSVD(const SVDResult& svd, const arma::mat& A, const arma::mat& B) {
-        return applyKernelPostSVD(svd, A, B);
-    }
-
     template <typename T>
     KernelReductionResult reduceKernelFromSVD_InMemory(const T& S, const SVDResult& svd, bool verbose) {
         if (verbose) {

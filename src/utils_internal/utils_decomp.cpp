@@ -42,6 +42,14 @@ bool cholesky_qr_pass(arma::mat& Y, bool check_condition) {
 
 } // namespace
 
+bool right_solve_triangular(arma::mat& Z, const arma::mat& R) {
+    if (!(arma::rcond(arma::trimatu(R)) >= kCholeskyQrMinRcond)) {
+        return false;
+    }
+    right_solve_upper(Z, R);
+    return true;
+}
+
 bool orthonormalize(arma::mat& Y) {
     if (Y.n_cols > Y.n_rows) {
         throw std::invalid_argument("orthonormalize: more columns than rows");
@@ -234,19 +242,6 @@ void check_svd_axis_dimensions(arma::uword rows, arma::uword cols, const char* l
         << "Per-axis dimensions above INT_MAX (~2.1B) are not yet supported "
            "by any SVD algorithm.";
     throw std::overflow_error(msg.str());
-}
-
-void clamp_halko_dim(arma::uword rows, arma::uword cols, int& dim) {
-    const arma::uword mn_min = std::min(rows, cols);
-    if (dim < 1) {
-        dim = 1;
-    }
-    if (static_cast<arma::uword>(dim) + 2 > mn_min) {
-        dim = static_cast<int>(mn_min) - 2;
-    }
-    if (dim < 1) {
-        dim = 1;
-    }
 }
 
 } // namespace actionet
