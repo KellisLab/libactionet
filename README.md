@@ -91,6 +91,7 @@ ctest --output-on-failure    # or run a single binary, e.g. ./tests/test_xicor_e
 Tests:
 - `xicor_enrichment`: `tools/xicor` and `tools/enrichment` (golden values against R's `XICOR::xicor` asymptotic path).
 - `index_overflow`: 64-bit index arithmetic in the ACTION solvers, the inline dense kernels and the IRLB workspace guard.
+- `kernel_correction`: kernel reduction and batch/basal corrections against a dense SVD, and the low-rank update kept for R.
 - `action_decomp`: `decompACTION` k-range, block offsets, and results independent of loop order and thread count.
 - `graph_diagonal_fill`: diagonal handling in `normalizeGraph` and `runLPA` on graphs with isolated nodes.
 - `h5ad_matrix_io` (only with `LIBACTIONET_ENABLE_HDF5=ON`): h5ad matrix I/O and backed operators, including reads of a file that another handle already holds open.
@@ -131,8 +132,8 @@ Tests:
 All public symbols are exposed under the `actionet` namespace via `include/libactionet.hpp`.
 
 - **Decomposition / SVD**: `runSVD`, `runSVD_Operator`, `perturbedSVD`,
-  plus result structs (`SVDResult`, `PerturbedSVDResult`) and the `MatrixOperator` interface (`DenseMatrixOperator`, `SparseMatrixOperator`)
-- **Batch orthogonalization**: `orthogonalizeBatchEffect`, `orthogonalizeBasal` (in-memory and operator-backed variants)
+  plus result structs (`SVDResult`, `PerturbedSVDResult`) and the `MatrixOperator` interface (`DenseMatrixOperator`, `SparseMatrixOperator`, `RightFilteredOperator`)
+- **Batch orthogonalization**: `orthogonalizeBatchEffect_Operator`, `orthogonalizeBatchEffect_Labels`, `orthogonalizeBasal_Operator` (SVD of the corrected matrix); `orthogonalizeBatchEffect`, `orthogonalizeBasal` (low-rank update, used by R)
 - **Kernel reduction**: `reduceKernel`, `reduceKernel_Operator`, `reduceKernelFromSVD_Operator`, `applyKernelPostSVD`, plus `KernelReductionResult`
 - **ACTION decomposition**: `runACTION`, `decompACTION`, `collectArchetypes`, `mergeArchetypes`, `runAA`, `runSPA`, `runSimplexRegression`
 - **Backed I/O**: `createBackedOperator` (auto-detects sparse/dense from HDF5), `BackedSparseMatrixOperator`, `BackedDenseMatrixOperator`

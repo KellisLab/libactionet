@@ -4,10 +4,12 @@
 
 `orthogonalizeBatchEffect` / `orthogonalizeBasal` (Python:
 `correct_batch_effect`, `correct_basal_expression`) remove covariate-associated
-gene-space directions from a low-rank kernel reduction. They work on the rank-k
-SVD returned by `reduce_kernel` and update it with a Brand (2006) low-rank SVD
-modification, so the full SVD is never recomputed. The data matrix is read
-twice: once for `S' D` and once for `S Z`.
+gene-space directions from a kernel reduction. They find the directions, remove
+them from the matrix the reduction describes, and compute its rank-k SVD.
+This costs a full truncated SVD, about the same as `reduce_kernel`.
+
+The field-returning C++ functions that R calls differ in the last step: they
+update the existing rank-k SVD instead ("Low-rank update (R)" below).
 
 ---
 
@@ -39,14 +41,41 @@ Algorithm: orthogonalize(S, reduction {UΣ, V, A0, B0}, D)
            (re-project and re-orthonormalize once more)
 5. if Z has no columns: return reduction unchanged
 6. B     ← −S Z                                   // = −K Z, see below
-7. {U', Σ', V'} ← perturbedSVD({U, Σ, V}, B, Z)   // rank-k Brand update of UΣV' + B Z'
-8. A ← [A0, Z],  B ← [B0, B]                      // extend the history
+           check that B0 = S C0 in the same pass  // else: S is not the reduction's matrix
+7. A ← [A0, Z],  B ← [B0, B],  C ← [C0, −Z]       // extend the history
+8. {U', Σ', V'} ← rank-k SVD of S (I + C A')      // = S + B A' = K (I − Z Z')
 ```
+
+### The matrix that is solved
+
+Every column of $B$ is $S$ times a gene-space vector, so $B = S C$ with
+
+$$
+C = [\, -a_1 \mid \bar{a}_1 a_1 - 1_g / g \mid -Z \,], \qquad S + B A^\top = S (I + C A^\top) .
+$$
+
+`historyFilter(A)` builds $C$ and `RightFilteredOperator` applies the product
+and its transpose with one product by $S$ each, plus small dense terms. $S$
+can be dense, sparse or backed, and the dense matrix $S + B A^\top$ is never
+formed. `reduce_kernel` solves the same form with $Z$ empty.
+
+IRLB is asked for $k + 2$ components, of which $k$ are kept: removing batch
+directions tends to leave components $k$ and $k + 1$ close, and the spare
+components roughly halve its iterations. Halko oversamples by itself.
+
+### The history check
+
+Step 6 also multiplies $S$ by a weighted sum of the columns of $C_0$ and
+compares the result with the same sum of $B_0$, relative to the column norms.
+A difference above $10^{-3}$ throws `std::invalid_argument`: the reduction came
+from another layer, transform or version of the data. On 25k cells, float32
+storage differs by $4 \cdot 10^{-8}$, a lazy instead of eager log transform by
+$1.2 \cdot 10^{-4}$, and one zeroed cell by $5 \cdot 10^{-3}$.
 
 ### Why Z is projected off $[A_0, 1_g]$
 
-$K = S + B_0 A_0^\top$, so for $Z \perp A_0$ we get $K Z = S Z$. The update in
-step 7 is therefore exactly $K_k - K Z Z^\top$ for the current kernel, whatever
+$K = S + B_0 A_0^\top$, so for $Z \perp A_0$ we get $K Z = S Z$. Appending $Z$
+and $-S Z$ to the history therefore gives exactly $K (I - Z Z^\top)$, whatever
 the history. Without the projection, a design correlated with the gene-mean
 direction $a_1$ (every one-hot batch design is) removed $a_1$ a second time.
 That reflects $s = S a_1$ back into the embedding as a depth-correlated axis.
@@ -65,9 +94,11 @@ groups (each row sums to zero) plus an extra covariate. Only dependent
 directions are dropped, so a dependent column never removes the columns after
 it.
 
-### Perturbed SVD (Brand 2006)
+### Low-rank update (R)
 
-With $M = U^\top B$, $N = V^\top Z$:
+`orthogonalizeBatchEffect`, `orthogonalizeBatchEffect_sparse_labels` and
+`orthogonalizeBasal` (on `arma::field`) replace step 8 with a Brand (2006) update
+of $U \Sigma V^\top + B Z^\top$. With $M = U^\top B$, $N = V^\top Z$:
 
 $$
 P R_P = (I - UU^\top) B, \qquad Q R_Q = (I - VV^\top) Z
@@ -88,19 +119,17 @@ that. If a residual column is numerically dependent, it falls back to an SVD
 factorization that drops only that direction. In the well-conditioned case the
 results match the plain Gram-Schmidt / QR path bit for bit.
 
-### What the update represents
-
-The matrix updated in step 7 is
+The updated matrix is
 
 $$
 K_k - K Z Z^\top = K_k (I - Z Z^\top) - (K - K_k) Z Z^\top .
 $$
 
-The second term is the part of the residual outside the top $k$ components
-that lies along the correction directions. It is kept: this is the update
-validated on the multi-region brain atlas. The projected alternative
-$K_k (I - Z Z^\top)$ needs one data pass instead of two and has no residual
-term. It is a candidate under evaluation, not implemented.
+The second term is the part of the residual outside the top $k$ components that
+lies along the removed directions. It should cancel against the same part of
+$K - K_k$, which the rank-k reduction no longer has. So the removed directions
+reappear in the trailing components, about one per direction. On 25k cells with
+26 batches, the worst singular value was 30% off. The direct solve has no such term.
 
 ---
 
@@ -129,9 +158,8 @@ internally when given `groups`, `strata_key` or `depth`:
 | $Z_{raw} = S^\top D$ | $O(\mathrm{nnz} \cdot q)$ | $O(\mathrm{nnz} + g q)$ for sparse one-hot labels |
 | Prior projection, `orth(Z)` | $O(g (p + q)^2)$ | Small dense |
 | $B = -S Z$ | $O(\mathrm{nnz} \cdot r)$ | Second data pass |
-| Residuals $P, Q$ | $O((n + g)(k + r) r)$ | |
-| Core SVD | $O((k + r)^3)$ | Dense, small |
-| Factor expansion | $O((n + g)(k + r) k)$ | Two narrow GEMMs for large $r$ |
+| SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ products: about 190-270 for IRLB at $k = 30$; 12 blocks of $k + 2$ for Halko |
+| Low-rank update (R only) | $O((n + g)(k + r)(k + r) + (k + r)^3)$ | Instead of the SVD |
 
 ---
 
@@ -149,22 +177,22 @@ an.correct_batch_effect(adata, batch_key="Donor", groups="auto", strata_key="Reg
 
 ### Storage Convention
 
-- `obsm[corrected_key]`: corrected $U'\Sigma'$
+- `obsm[corrected_key]`: corrected $U'\Sigma'$, not rounded
 - `varm[f"{corrected_key}_U"]`: gene loadings $V'$
 - `varm[f"{corrected_key}_A"]`: gene-side history $[A_0, Z]$
 - `obsm[f"{corrected_key}_B"]`: cell-side history $[B_0, -SZ]$
-- `uns[f"{corrected_key}_params"]`: `sigma`, `correction_rank` ($r$), and for
-  within-group designs a `grouped_design` provenance record
+- `uns[f"{corrected_key}_params"]`: `sigma`, `correction_rank` ($r$), the solver,
+  its settings and diagnostics, `layer`, and for within-group designs a
+  `grouped_design` provenance record
 
 ### Numerical Notes
 
 - `reduce_kernel` rounds $U\Sigma$ to a $0.01/\sqrt{n}$ grid, so
-  $U = U\Sigma / \sigma$ is orthonormal only to about $10^{-4}$. Brand's update
-  assumes orthonormal $U$. Compared with an exact SVD of $K_k - KZZ^\top$, this
+  $U = U\Sigma / \sigma$ is orthonormal only to about $10^{-4}$. The direct solve
+  does not use $U$. Brand's update (R) assumes orthonormal $U$. Compared with an exact SVD of $K_k - KZZ^\top$, this
   shifts $\Sigma'$ by about $10^{-4} \lVert K \rVert$ and can rotate trailing
   components with near-degenerate singular values.
-- For sparse $S$ with one-hot labels, `orthogonalize_batch_effect_sparse_labels`
-  fills $S^\top D$ in a single sparse pass.
+- For sparse $S$ with one-hot labels, `orthogonalizeBatchEffect_Labels` fills $S^\top D$ in a single sparse pass.
 
 ---
 

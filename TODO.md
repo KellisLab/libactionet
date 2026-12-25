@@ -38,6 +38,11 @@
   * `svdIRLB` and `svdHalko` now return `SVDResult` instead of `arma::field<arma::mat>`. The R wrappers call only `runSVD` and `reduceKernel`, whose signatures are unchanged (checked at `bfaf1e8`).
   * IRLB now throws `std::runtime_error` (an R error) if the small SVD of the bidiagonal matrix fails, where it used to continue with its output undefined.
   * Not yet verified in R: rebuild against this submodule and rerun testthat.
+* `actionet-r` after bumping this submodule past P4.9 (2026-12-24; see `context/DECISIONS.md` "One Halko driver and direct solves for reductions and corrections"):
+  * No output change: `reduceKernel` and the `orthogonalize*` functions R calls keep the low-rank update, checked bitwise against `b47eda8`.
+  * R results therefore keep the truncation error that Python no longer has: the last kernel component, and about one trailing component per removed direction, are unreliable. R and Python reductions of the same data now differ.
+  * To opt in, call `reduceKernel_Operator`, `orthogonalizeBatchEffect_Operator` / `orthogonalizeBatchEffect_Labels` and `orthogonalizeBasal_Operator` over a `SparseMatrixOperator` or `DenseMatrixOperator`. Corrections then cost a full SVD, need `(svd_alg, max_it, seed)` arguments in R, and raise an R error if the reduction came from another matrix. This changes R output, so note it in NEWS and regenerate references.
+  * Halko now throws `std::invalid_argument` when a matrix dimension is below 2.
 
 ## Secondary
 * Compile to Windows x86

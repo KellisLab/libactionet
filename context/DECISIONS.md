@@ -144,6 +144,24 @@ This document records **deliberate architectural and operational decisions** for
 - Python-front-end decision record and benchmark: `../../../context/DECISIONS.md`; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md` (P4.2).
 - `tests/test_index_overflow.cpp`; `../../../tests/test_svd_robustness.py`.
 
+### One Halko driver and direct solves for reductions and corrections (2026-12-24)
+
+**Decision:**
+
+- `halko(be, opt)` (`decomposition/halko_driver.hpp`) is the only Halko implementation. It works on a backend that supplies the products; `CpuOperatorBackend` wraps any `MatrixOperator`. `fused_power` uses `normal_matmat` and is off by default.
+- `RightFilteredOperator` applies `S (I + C A')` for any `MatrixOperator`. `historyFilter(A)` gives the `C` with `B = S C` for a reduction history.
+- `reduceKernel_Operator`, `orthogonalizeBatchEffect_Operator`, `orthogonalizeBatchEffect_Labels` and `orthogonalizeBasal_Operator` solve for the truncated SVD of `S + B A'`. The orthogonalization functions take `(svd_alg, max_it, seed)`, return diagnostics, and throw `std::invalid_argument` when the stored history does not match `S`.
+- `reduceKernelFromSVD_Operator` and the field-returning functions (`reduceKernel<T>`, `orthogonalizeBatchEffect<T>`, `orthogonalizeBatchEffect_sparse_labels`, `orthogonalizeBasal<T>`) keep the `perturbedSVD` update.
+
+**Rationale:** the update of a truncated SVD misses the part that was discarded, so trailing components are wrong and removed directions reappear in them.
+
+**Effect:** the typed entry points change (T3). The field-returning functions are bitwise unchanged: 70 output arrays (dense and sparse, IRLB and Halko) match `b47eda8`. R follow-ups are in `TODO.md`.
+
+**Related:**
+
+- Python-front-end decision record and evidence: `../../../context/DECISIONS.md`, "Kernel reductions and corrections are direct solves"; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md` (P4.9).
+- `tests/test_kernel_correction.cpp`; `docs/batch_orthogonalization_algorithm.md`.
+
 ---
 
 ## BLAS policy for ACTION
