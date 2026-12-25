@@ -345,6 +345,40 @@ void check_filtered(const actionet::MatrixOperator& op, const arma::mat& dense, 
     report(adjoint < 1e-9, "RightFilteredOperator adjoint: " + name, num(adjoint));
 }
 
+void test_cache_transpose() {
+    arma::mat S = actionet::randNorm(70, 40, 81);
+    S.elem(arma::find(S < 0.8)).zeros();
+    const arma::sp_mat csc(S);
+    const arma::sp_mat csc_t(arma::mat(S.t()));
+    actionet::SparseView csr_view = actionet::view_of(csc_t);  // CSC of S' read as CSR of S
+    std::swap(csr_view.rows, csr_view.cols);
+    csr_view.fmt = actionet::SparseFormat::CSR;
+
+    const arma::mat P = actionet::randNorm(40, 4, 82);
+    const arma::mat Q = actionet::randNorm(70, 4, 83);
+    for (const actionet::SparseView& view : {actionet::view_of(csc), csr_view}) {
+        actionet::SparseMatrixOperator plain(view), cached(view);
+        cached.cache_transpose();
+        cached.cache_transpose();
+        const actionet::SparseMatrixOperator copy = cached;
+        arma::mat Y0, Y1, W0, W1;
+        arma::vec y0, y1, w0, w1;
+        plain.matmat(P, Y0);
+        copy.matmat(P, Y1);
+        plain.rmatmat(Q, W0);
+        copy.rmatmat(Q, W1);
+        plain.matvec(P.col(0), y0);
+        copy.matvec(P.col(0), y1);
+        plain.rmatvec(Q.col(0), w0);
+        copy.rmatvec(Q.col(0), w1);
+        report(arma::approx_equal(Y0, Y1, "absdiff", 0.0) && arma::approx_equal(W0, W1, "absdiff", 0.0) &&
+                   arma::approx_equal(y0, y1, "absdiff", 0.0) && arma::approx_equal(w0, w1, "absdiff", 0.0) &&
+                   max_abs(Y0 - S * P) < 1e-12,
+               std::string("cache_transpose keeps products bitwise equal: ") +
+                   (view.fmt == actionet::SparseFormat::CSR ? "CSR" : "CSC"));
+    }
+}
+
 void test_right_filtered_operator() {
     for (const bool is_wide : {false, true}) {
         const std::string shape = is_wide ? "wide" : "tall";
@@ -408,6 +442,7 @@ int main() {
     test_orient_svd();
     test_perturbed_svd_orientation();
     test_halko_driver();
+    test_cache_transpose();
     test_right_filtered_operator();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);

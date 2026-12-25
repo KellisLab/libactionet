@@ -97,24 +97,9 @@ namespace actionet {
     KernelReductionResult reduceKernel_Operator(const MatrixOperator& S, int k, int svd_alg = ALG_HALKO,
                                                 int max_it = 0, int seed = 0, bool verbose = true);
 
-    // ---- In-memory precomputed SVD entry points -------------------------------------------
+    // ---- Field-returning entry points (R) -------------------------------------------------
 
-    /// @brief Compute reduced ACTION kernel from precomputed SVD and an in-memory matrix.
-    ///
-    /// Computes perturbation terms directly from S (dense or sparse), then applies
-    /// the post-SVD kernel pipeline.  This avoids the operator overhead for matrices
-    /// that are already materialised in memory.
-    ///
-    /// @tparam T Dense (arma::mat) or sparse (arma::sp_mat) matrix type.
-    /// @param S      Input matrix (cells × genes, obs × var).
-    /// @param svd    Precomputed truncated SVD of S.
-    /// @param verbose Print status messages.
-    template <typename T>
-    KernelReductionResult reduceKernelFromSVD_InMemory(const T& S, const SVDResult& svd, bool verbose = true);
-
-    // ---- In-memory entry points ------------------------------------------------------------
-
-    /// @brief Compute a reduced kernel matrix using truncated SVD.
+    /// @brief Compute a reduced kernel from an in-memory matrix, kept for the R wrappers.
     ///
     /// @tparam T Dense or sparse Armadillo matrix type.
     /// @param S Input matrix (<em>cells</em> × <em>genes</em>, i.e. obs × var).
@@ -123,13 +108,6 @@ namespace actionet {
     /// @param max_it Maximum number of SVD iterations.
     /// @param seed Random seed.
     /// @param verbose Print status messages.
-    ///
-    /// @return Reduction {S_r (cells × k), sigma, U (genes × k), A, B} with the SVD diagnostics.
-    template <typename T>
-    KernelReductionResult reduceKernel_InMemory(const T& S, int k, int svd_alg = ALG_IRLB, int max_it = 0,
-                                                int seed = 0, bool verbose = true);
-
-    /// @brief Field-returning form of reduceKernel_InMemory, kept for the R wrappers.
     ///
     /// @return Field with 5 elements: {S_r (cells × k), sigma, U (genes × k), A, B}.
     template <typename T>

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace actionet {
 
@@ -44,34 +45,6 @@ namespace actionet {
             B = arma::join_rows(b1, b2);
         }
 
-        /// @brief Compute centering perturbation terms from a fully materialised matrix.
-        ///
-        /// S is cells × genes (obs × var).
-        ///
-        /// The perturbation encodes a rank-2 correction that centers the matrix:
-        ///   a1 = mu / ||mu||    (normalised gene-mean direction, genes-length)
-        ///   b1 = -(S * a1)      (cell-length projection: (cells x genes)(genes x 1))
-        ///   a2 = ones            (gene-length all-ones vector)
-        ///   b2 = -(mean(a1) * b1 + row_means_of_S)
-        ///
-        /// A = [a1, a2] (genes × 2), B = [b1, b2] (cells × 2).
-        template <typename T>
-        void computeKernelPerturbationTermsInMemory(const T& S, arma::mat& A, arma::mat& B) {
-            // Column means (gene means) — S is cells × genes, so mean across rows (dim=0)
-            arma::vec mu(arma::trans(arma::mean(S, 0)));
-            double mu_norm = arma::norm(mu, 2);
-            if (mu_norm <= std::numeric_limits<double>::epsilon()) {
-                throw std::runtime_error("reduceKernel: mean vector has zero norm");
-            }
-
-            arma::vec a1 = mu / mu_norm;                  // genes-length
-            arma::mat rhs(S.n_cols, 2);                   // genes x 2
-            rhs.col(0) = a1;
-            rhs.col(1).ones();
-            arma::mat projected = S * rhs;                // cells x 2
-            assemblePerturbationFromMeansAndProjection(a1, projected, S.n_cols, A, B);
-        }
-
         /// @brief Validate that SVD dimensions are self-consistent and compatible with
         ///        perturbation matrices A and B.
         ///
@@ -99,10 +72,14 @@ namespace actionet {
             }
         }
 
-        /// @brief Compute centering perturbation terms from a MatrixOperator (out-of-memory path).
+        /// @brief Centering perturbation terms of S (cells × genes), from two passes.
         ///
-        /// S is cells × genes (obs × var); shares the same rank-2 centering as the in-memory
-        /// variant, but uses matmat/rmatvec instead of materialising S.
+        ///   a1 = mu / ||mu||    (normalised gene-mean direction, genes-length)
+        ///   b1 = -(S * a1)      (cell-length projection)
+        ///   a2 = ones           (gene-length all-ones vector)
+        ///   b2 = -(mean(a1) * b1 + row_means_of_S)
+        ///
+        /// A = [a1, a2] (genes × 2), B = [b1, b2] (cells × 2).
         void computeKernelPerturbationTerms(const MatrixOperator& S, arma::mat& A, arma::mat& B) {
             arma::uword m = S.rows();  // cells (obs)
             arma::uword n = S.cols();  // genes (var)
@@ -130,6 +107,9 @@ namespace actionet {
             S.matmat(rhs, projected);                          // cells x 2
             assemblePerturbationFromMeansAndProjection(a1, projected, n, A, B);
         }
+
+        DenseMatrixOperator as_operator(const arma::mat& S) { return DenseMatrixOperator(S); }
+        SparseMatrixOperator as_operator(const arma::sp_mat& S) { return SparseMatrixOperator(S); }
     } // namespace
 
     // ---- Core post-SVD kernel assembly ---------------------------------------------------
@@ -143,24 +123,27 @@ namespace actionet {
         //   Bpert for the col-space side (right/V side) → A (genes × p)
         PerturbedSVDResult perturbed = perturbedSVD(svd, B, A);
 
-        KernelReductionResult out;
-        out.sigma = perturbed.sigma;
-
         // Discretisation step: round the LEFT singular vectors (cells × k) to a grid
         // determined by epsilon = 0.01 / sqrt(n_cells).  This suppresses small numerical
         // noise in the cell coordinates before scaling by the singular values to form S_r.
         // The constant 0.01 was empirically chosen to balance noise suppression against
         // loss of discriminating detail in downstream archetypal analysis.
-        double epsilon = 0.01 / std::sqrt(static_cast<double>(perturbed.U.n_rows));
-        arma::mat U_rounded = arma::round(perturbed.U / epsilon) * epsilon;
-        for (arma::uword i = 0; i < U_rounded.n_cols; i++) {
-            U_rounded.col(i) *= out.sigma(i);
+        const double epsilon = 0.01 / std::sqrt(static_cast<double>(perturbed.U.n_rows));
+        arma::mat& S_r = perturbed.U;
+        for (arma::uword i = 0; i < S_r.n_cols; ++i) {
+            const double sigma = perturbed.sigma(i);
+            double* col = S_r.colptr(i);
+            for (arma::uword j = 0; j < S_r.n_rows; ++j) {
+                col[j] = std::round(col[j] / epsilon) * epsilon * sigma;
+            }
         }
 
-        out.S_r = U_rounded;        // cells × k  (left singular vectors, scaled)
-        out.U   = perturbed.V;      // genes × k  (right singular vectors = gene loadings)
-        out.A   = perturbed.B;      // genes × p  (accumulated col-space perturbation, stored as A for compat)
-        out.B   = perturbed.A;      // cells × p  (accumulated row-space perturbation, stored as B for compat)
+        KernelReductionResult out;
+        out.S_r   = std::move(perturbed.U);  // cells × k  (left singular vectors, scaled)
+        out.sigma = std::move(perturbed.sigma);
+        out.U     = std::move(perturbed.V);  // genes × k  (right singular vectors = gene loadings)
+        out.A     = std::move(perturbed.B);  // genes × p  (accumulated col-space perturbation, stored as A for compat)
+        out.B     = std::move(perturbed.A);  // cells × p  (accumulated row-space perturbation, stored as B for compat)
         out.svd_diagnostics = svd.diagnostics;
         return out;
     }
@@ -195,64 +178,12 @@ namespace actionet {
         return reduceKernelFromSVD_Operator(S, svd, verbose);
     }
 
-    // ---- In-memory precomputed SVD entry points ------------------------------------------
-
-    template <typename T>
-    KernelReductionResult reduceKernelFromSVD_InMemory(const T& S, const SVDResult& svd, bool verbose) {
-        if (verbose) {
-            stdout_printf("Computing reduced ACTION kernel from precomputed SVD (in-memory):\n");
-            FLUSH;
-        }
-
-        arma::mat A, B;
-        computeKernelPerturbationTermsInMemory(S, A, B);
-        KernelReductionResult out = applyKernelPostSVD(svd, A, B);
-
-        if (verbose) {
-            stdout_printf("Kernel computed successfully.\n");
-            FLUSH;
-        }
-        return out;
-    }
-
-    // Explicit instantiations for dense and sparse.
-    template KernelReductionResult reduceKernelFromSVD_InMemory<arma::mat>(
-        const arma::mat& S, const SVDResult& svd, bool verbose);
-    template KernelReductionResult reduceKernelFromSVD_InMemory<arma::sp_mat>(
-        const arma::sp_mat& S, const SVDResult& svd, bool verbose);
-
-    // ---- In-memory entry points -----------------------------------------------------------
-
-    template <typename T>
-    KernelReductionResult reduceKernel_InMemory(const T& S, int k, int svd_alg, int max_it, int seed,
-                                                bool verbose) {
-        if (verbose) {
-            stdout_printf("Computing reduced ACTION kernel:\n");
-            FLUSH;
-        }
-
-        SVDResult svd = runSVD_InMemory(S, k, max_it, seed, svd_alg, verbose);
-
-        arma::mat A, B;
-        computeKernelPerturbationTermsInMemory(S, A, B);
-
-        KernelReductionResult reduction = applyKernelPostSVD(svd, A, B);
-
-        if (verbose) {
-            stdout_printf("Kernel computed successfully.\n");
-            FLUSH;
-        }
-        return reduction;
-    }
-
-    template KernelReductionResult reduceKernel_InMemory<arma::mat>(const arma::mat& S, int k, int svd_alg,
-                                                                    int max_it, int seed, bool verbose);
-    template KernelReductionResult reduceKernel_InMemory<arma::sp_mat>(const arma::sp_mat& S, int k, int svd_alg,
-                                                                       int max_it, int seed, bool verbose);
+    // ---- Field-returning entry points (R) ------------------------------------------------
 
     template <typename T>
     arma::field<arma::mat> reduceKernel(const T& S, int k, int svd_alg, int max_it, int seed, bool verbose) {
-        return kernelFieldFromResult(reduceKernel_InMemory(S, k, svd_alg, max_it, seed, verbose));
+        const SVDResult svd = runSVD_InMemory(S, k, max_it, seed, svd_alg, verbose);
+        return kernelFieldFromResult(reduceKernelFromSVD_Operator(as_operator(S), svd, verbose));
     }
 
     template arma::field<arma::mat> reduceKernel<arma::mat>(const arma::mat& S, int k, int svd_alg,

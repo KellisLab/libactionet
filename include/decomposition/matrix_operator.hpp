@@ -35,6 +35,9 @@
 #include "core/views_arma.hpp"
 #include "kernels/sparse_kernels.hpp"
 
+#include <memory>
+#include <utility>
+
 namespace actionet {
 
     /// @brief Abstract matrix operator with forward and transpose products.
@@ -158,20 +161,54 @@ namespace actionet {
             kernels::check_sparse_input(view_, "SparseMatrixOperator");
         }
 
+        /// Build an owned float64 copy in the other format (16 bytes per nonzero), so that
+        /// A X and A' X both gather over the outer slices, the faster kernel. Worth it for
+        /// iterative solves, single-vector ones above all. Results are bitwise the same
+        /// with or without the copy.
+        void cache_transpose() {
+            if (mirror_) return;
+            SparseView source = view_;
+            const bool from_csc = view_.fmt == SparseFormat::CSC;
+            if (from_csc) {  // the CSC arrays of A are the CSR arrays of A'
+                std::swap(source.rows, source.cols);
+                source.fmt = SparseFormat::CSR;
+            }
+            mirror_ = std::make_shared<const arma::sp_mat>(to_sp_mat(source, policy_));
+            mirror_view_ = view_of(*mirror_);
+            if (from_csc) {
+                std::swap(mirror_view_.rows, mirror_view_.cols);
+                mirror_view_.fmt = SparseFormat::CSR;
+            }
+        }
+
         arma::uword rows() const override { return static_cast<arma::uword>(view_.rows); }
         arma::uword cols() const override { return static_cast<arma::uword>(view_.cols); }
 
-        void matvec(const arma::vec& x, arma::vec& y) const override { kernels::spmv(view_, x, y, policy_); }
-        void rmatvec(const arma::vec& x, arma::vec& y) const override { kernels::spmv_t(view_, x, y, policy_); }
-        void matmat(const arma::mat& X, arma::mat& Y) const override { kernels::spmm(view_, X, Y, policy_); }
-        void rmatmat(const arma::mat& X, arma::mat& Y) const override { kernels::spmm_t(view_, X, Y, policy_); }
+        void matvec(const arma::vec& x, arma::vec& y) const override {
+            kernels::spmv(prefer_(SparseFormat::CSR), x, y, policy_);
+        }
+        void rmatvec(const arma::vec& x, arma::vec& y) const override {
+            kernels::spmv_t(prefer_(SparseFormat::CSC), x, y, policy_);
+        }
+        void matmat(const arma::mat& X, arma::mat& Y) const override {
+            kernels::spmm(prefer_(SparseFormat::CSR), X, Y, policy_);
+        }
+        void rmatmat(const arma::mat& X, arma::mat& Y) const override {
+            kernels::spmm_t(prefer_(SparseFormat::CSC), X, Y, policy_);
+        }
 
         const SparseView& view() const noexcept { return view_; }
         const ExecutionPolicy& policy() const noexcept { return policy_; }
 
     private:
+        const SparseView& prefer_(SparseFormat fmt) const noexcept {
+            return (mirror_ && view_.fmt != fmt) ? mirror_view_ : view_;
+        }
+
         SparseView view_;
         ExecutionPolicy policy_;
+        std::shared_ptr<const arma::sp_mat> mirror_;
+        SparseView mirror_view_;
     };
 
 } // namespace actionet

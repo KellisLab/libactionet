@@ -124,7 +124,7 @@ This document records **deliberate architectural and operational decisions** for
 
 **Decision:**
 
-- `svdIRLB` and `svdHalko` return `SVDResult` (`decomposition/svd_main.hpp`): `U`, `sigma`, `V` and `SVDDiagnostics` (`converged`, `n_restarts`, `n_matvec`, the last counted per vector). `runSVD_InMemory` and `reduceKernel_InMemory` return the structs, and `KernelReductionResult` carries `svd_diagnostics`. `runSVD` and `reduceKernel` stay as `arma::field` shims for R and drop the diagnostics.
+- `svdIRLB` and `svdHalko` return `SVDResult` (`decomposition/svd_main.hpp`): `U`, `sigma`, `V` and `SVDDiagnostics` (`converged`, `n_restarts`, `n_matvec`, the last counted per vector). `runSVD_InMemory` and `reduceKernel_Operator` return the structs, and `KernelReductionResult` carries `svd_diagnostics`. `runSVD` and `reduceKernel` stay as `arma::field` shims for R and drop the diagnostics.
 - When IRLB reaches its iteration limit, it stops before restarting, so `U` and `V` come from the live Lanczos basis. The result is then a valid partial SVD: `U` and `V` are orthonormal and `U' A V = diag(sigma)`. The non-convergence message prints only under `verbose`.
 - The Lanczos basis width is `min(dim + 7, min(m, n))`. IRLB also counts as converged when the residual norm is at most `1e-12 * sigma_max`, which is what an exhausted basis gives.
 - A failed small SVD of the bidiagonal matrix throws `std::runtime_error`.

@@ -133,7 +133,7 @@ All public symbols are exposed under the `actionet` namespace via `include/libac
 - **Decomposition / SVD**: `runSVD`, `runSVD_Operator`, `perturbedSVD`,
   plus result structs (`SVDResult`, `PerturbedSVDResult`) and the `MatrixOperator` interface (`DenseMatrixOperator`, `SparseMatrixOperator`)
 - **Batch orthogonalization**: `orthogonalizeBatchEffect`, `orthogonalizeBasal` (in-memory and operator-backed variants)
-- **Kernel reduction**: `reduceKernel`, `reduceKernel_Operator`, `reduceKernelFromSVD`, `reduceKernelFromSVD_Operator`, `reduceKernelFromSVD_InMemory`, `applyKernelPostSVD`, plus `KernelReductionResult`
+- **Kernel reduction**: `reduceKernel`, `reduceKernel_Operator`, `reduceKernelFromSVD_Operator`, `applyKernelPostSVD`, plus `KernelReductionResult`
 - **ACTION decomposition**: `runACTION`, `decompACTION`, `collectArchetypes`, `mergeArchetypes`, `runAA`, `runSPA`, `runSimplexRegression`
 - **Backed I/O**: `createBackedOperator` (auto-detects sparse/dense from HDF5), `BackedSparseMatrixOperator`, `BackedDenseMatrixOperator`
 - **Network**: `buildNetwork`, `computeNetworkDiffusion`, `runLPA`, `computeCoreness`, `computeArchetypeCentrality`
