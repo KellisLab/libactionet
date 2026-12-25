@@ -1,7 +1,9 @@
 // Kernel reduction for the ACTION algorithm.
 //
 // Implements the reduction pipeline described in reduce_kernel.hpp:
-//   SVD (cells x genes) → perturbation terms → perturbedSVD (B/A swapped) → rounding/scaling → S_r (cells x k)
+//   centering terms A, B → SVD of S + B A' (cells x genes) → rounding/scaling → S_r (cells x k)
+// The precomputed-SVD and field-returning entry points instead update a truncated SVD of S
+// with perturbedSVD, which cannot recover what that SVD discarded.
 //
 // AnnData-native orientation (Plan 02):
 //   S is cells x genes.  Gene-space (col-space) perturbation → A (genes x p).
@@ -9,6 +11,7 @@
 //   S_r is assembled from the left singular vectors U (cells x k), not V.
 
 #include "action/reduce_kernel.hpp"
+#include "decomposition/right_filtered_operator.hpp"
 #include "decomposition/svd_main.hpp"
 #include <cmath>
 #include <limits>
@@ -108,6 +111,32 @@ namespace actionet {
             assemblePerturbationFromMeansAndProjection(a1, projected, n, A, B);
         }
 
+        // Build the reduction from an oriented SVD of the centered matrix and its history.
+        KernelReductionResult assemble_reduction(SVDResult&& svd, arma::mat&& A, arma::mat&& B) {
+            // Discretisation step: round the LEFT singular vectors (cells × k) to a grid
+            // determined by epsilon = 0.01 / sqrt(n_cells).  This suppresses small numerical
+            // noise in the cell coordinates before scaling by the singular values to form S_r.
+            // The constant 0.01 was empirically chosen to balance noise suppression against
+            // loss of discriminating detail in downstream archetypal analysis.
+            const double epsilon = 0.01 / std::sqrt(static_cast<double>(svd.U.n_rows));
+            for (arma::uword i = 0; i < svd.U.n_cols; ++i) {
+                const double sigma = svd.sigma(i);
+                double* col = svd.U.colptr(i);
+                for (arma::uword j = 0; j < svd.U.n_rows; ++j) {
+                    col[j] = std::round(col[j] / epsilon) * epsilon * sigma;
+                }
+            }
+
+            KernelReductionResult out;
+            out.S_r   = std::move(svd.U);  // cells × k
+            out.sigma = std::move(svd.sigma);
+            out.U     = std::move(svd.V);  // genes × k  (right singular vectors = gene loadings)
+            out.A     = std::move(A);      // genes × p
+            out.B     = std::move(B);      // cells × p
+            out.svd_diagnostics = svd.diagnostics;
+            return out;
+        }
+
         DenseMatrixOperator as_operator(const arma::mat& S) { return DenseMatrixOperator(S); }
         SparseMatrixOperator as_operator(const arma::sp_mat& S) { return SparseMatrixOperator(S); }
     } // namespace
@@ -123,29 +152,25 @@ namespace actionet {
         //   Bpert for the col-space side (right/V side) → A (genes × p)
         PerturbedSVDResult perturbed = perturbedSVD(svd, B, A);
 
-        // Discretisation step: round the LEFT singular vectors (cells × k) to a grid
-        // determined by epsilon = 0.01 / sqrt(n_cells).  This suppresses small numerical
-        // noise in the cell coordinates before scaling by the singular values to form S_r.
-        // The constant 0.01 was empirically chosen to balance noise suppression against
-        // loss of discriminating detail in downstream archetypal analysis.
-        const double epsilon = 0.01 / std::sqrt(static_cast<double>(perturbed.U.n_rows));
-        arma::mat& S_r = perturbed.U;
-        for (arma::uword i = 0; i < S_r.n_cols; ++i) {
-            const double sigma = perturbed.sigma(i);
-            double* col = S_r.colptr(i);
-            for (arma::uword j = 0; j < S_r.n_rows; ++j) {
-                col[j] = std::round(col[j] / epsilon) * epsilon * sigma;
-            }
-        }
+        SVDResult updated;
+        updated.U = std::move(perturbed.U);
+        updated.sigma = std::move(perturbed.sigma);
+        updated.V = std::move(perturbed.V);
+        updated.diagnostics = svd.diagnostics;
+        return assemble_reduction(std::move(updated), std::move(perturbed.B), std::move(perturbed.A));
+    }
 
-        KernelReductionResult out;
-        out.S_r   = std::move(perturbed.U);  // cells × k  (left singular vectors, scaled)
-        out.sigma = std::move(perturbed.sigma);
-        out.U     = std::move(perturbed.V);  // genes × k  (right singular vectors = gene loadings)
-        out.A     = std::move(perturbed.B);  // genes × p  (accumulated col-space perturbation, stored as A for compat)
-        out.B     = std::move(perturbed.A);  // cells × p  (accumulated row-space perturbation, stored as B for compat)
-        out.svd_diagnostics = svd.diagnostics;
-        return out;
+    arma::mat historyFilter(const arma::mat& A) {
+        if (A.n_cols == 0) {
+            return arma::mat(A.n_rows, 0);
+        }
+        if (A.n_cols < 2 || !arma::all(A.col(1) == 1.0)) {
+            throw std::invalid_argument(
+                "historyFilter: the gene-side history must start with the gene-mean direction and a column of ones");
+        }
+        arma::mat C = -A;
+        C.col(1) = arma::mean(A.col(0)) * A.col(0) - 1.0 / static_cast<double>(A.n_rows);
+        return C;
     }
 
     // ---- Operator-backed entry points ----------------------------------------------------
@@ -174,14 +199,24 @@ namespace actionet {
             FLUSH;
         }
 
-        SVDResult svd = runSVD_Operator(S, k, max_it, seed, svd_alg, verbose);
-        return reduceKernelFromSVD_Operator(S, svd, verbose);
+        arma::mat A, B;
+        computeKernelPerturbationTerms(S, A, B);
+        const RightFilteredOperator centered(S, A, historyFilter(A));
+        SVDResult svd = runSVD_Operator(centered, k, max_it, seed, svd_alg, verbose);
+        KernelReductionResult out = assemble_reduction(std::move(svd), std::move(A), std::move(B));
+
+        if (verbose) {
+            stdout_printf("Kernel computed successfully.\n");
+            FLUSH;
+        }
+        return out;
     }
 
     // ---- Field-returning entry points (R) ------------------------------------------------
 
     template <typename T>
     arma::field<arma::mat> reduceKernel(const T& S, int k, int svd_alg, int max_it, int seed, bool verbose) {
+        // R keeps the truncated update until it opts in (see TODO.md).
         const SVDResult svd = runSVD_InMemory(S, k, max_it, seed, svd_alg, verbose);
         return kernelFieldFromResult(reduceKernelFromSVD_Operator(as_operator(S), svd, verbose));
     }

@@ -13,11 +13,15 @@
 //   B  : cells x p      (perturbation right, unchanged)
 //
 // The reduction pipeline is:
-//   1. Compute (or accept precomputed) truncated SVD of S.
-//   2. Compute perturbation matrices A (gene-space) and B (cell-space) from
-//      column/row means of S (cells x genes).
-//   3. Apply perturbedSVD with swapped A/B roles (B pertains to row-space = cells).
-//   4. Round and scale the left singular vectors (U, cells x k) to produce S_r.
+//   1. Compute the centering terms A (gene-space) and B (cell-space) from the column and
+//      row means of S (cells x genes).
+//   2. Compute the truncated SVD of the centered matrix S + B A' (implicitly, through
+//      RightFilteredOperator).
+//   3. Round and scale the left singular vectors (cells x k) to produce S_r.
+//
+// reduceKernelFromSVD_Operator (precomputed SVD) and reduceKernel (R) start from a
+// truncated SVD of S and apply perturbedSVD instead. The part of S that SVD discarded is
+// missing from the update, so their trailing component is unreliable.
 
 #ifndef ACTIONET_REDUCE_KERNEL_HPP
 #define ACTIONET_REDUCE_KERNEL_HPP
@@ -40,12 +44,11 @@ namespace actionet {
         arma::mat S_r;      ///< Reduced kernel (cells × k)    — was (k × cells)
         arma::vec sigma;    ///< Singular values (k)
         arma::mat U;        ///< Gene loadings / right singular vectors (genes × k)
-        arma::mat A;        ///< Gene-space (col-space) perturbation (genes × p).
-                            ///< Note: populated from the internal perturbedSVD's B term because
-                            ///< S is cells × genes; kept named `A` for legacy field-layout compat.
-        arma::mat B;        ///< Cell-space (row-space) perturbation (cells × p).
-                            ///< Note: populated from the internal perturbedSVD's A term (see A above).
-        SVDDiagnostics svd_diagnostics;  ///< Of the input SVD; defaults for a precomputed one.
+        arma::mat A;        ///< Gene-space (col-space) history (genes × p): the gene-mean
+                            ///< direction, ones, then any removed directions.
+        arma::mat B;        ///< Cell-space (row-space) history (cells × p). The reduction is the
+                            ///< truncated SVD of S + B A', and B = S * historyFilter(A).
+        SVDDiagnostics svd_diagnostics;  ///< Of the SVD solve; defaults for a precomputed one.
                                          ///< Not carried by the field shims.
     };
 
@@ -93,7 +96,16 @@ namespace actionet {
     KernelReductionResult reduceKernelFromSVD_Operator(const MatrixOperator& S, const SVDResult& svd,
                                                        bool verbose = true);
 
-    /// @brief Compute reduced ACTION kernel from operator-backed matrix (cells × genes) using selected SVD.
+    /// @brief The matrix C with `B = S C` for a reduction history A = [a1, 1, Z...].
+    ///
+    /// `C = [-a1, mean(a1) a1 - 1/n, -Z...]`, so the matrix a reduction describes is
+    /// `S + B A' = S (I + C A')`. An empty history gives an empty C.
+    ///
+    /// @throws std::invalid_argument if a non-empty @p A lacks the two centering columns.
+    arma::mat historyFilter(const arma::mat& A);
+
+    /// @brief Compute reduced ACTION kernel of S (cells × genes): the selected truncated SVD of
+    ///        the centered matrix.
     KernelReductionResult reduceKernel_Operator(const MatrixOperator& S, int k, int svd_alg = ALG_HALKO,
                                                 int max_it = 0, int seed = 0, bool verbose = true);
 
