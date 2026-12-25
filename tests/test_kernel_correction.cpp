@@ -106,6 +106,28 @@ void check_same(const KernelReductionResult& a, const KernelReductionResult& b, 
                           max_abs(a.A - b.A), max_abs(a.B - b.B)}), tol, name);
 }
 
+// Equal corrections of `prior`. The new history columns are any orthonormal basis of the
+// removed directions, so rounding in the input may rotate them: compare their projector and
+// the matrix the history describes, not the columns.
+void check_same_correction(const KernelReductionResult& a, const KernelReductionResult& b,
+                           const KernelReductionResult& prior, double tol, const std::string& name) {
+    const arma::uword p = prior.A.n_cols;
+    const bool shapes = arma::size(a.S_r) == arma::size(b.S_r) && arma::size(a.U) == arma::size(b.U) &&
+                        arma::size(a.A) == arma::size(b.A) && arma::size(a.B) == arma::size(b.B) && a.A.n_cols > p;
+    if (!shapes) {
+        report(false, name, "shapes differ");
+        return;
+    }
+    const arma::mat Za = a.A.tail_cols(a.A.n_cols - p);
+    const arma::mat Zb = b.A.tail_cols(b.A.n_cols - p);
+    check_small(std::max({max_abs(a.S_r - b.S_r), max_abs(a.sigma - b.sigma), max_abs(a.U - b.U)}), tol,
+                name + " (reduction)");
+    check_small(std::max(max_abs(a.A.head_cols(p) - b.A.head_cols(p)), max_abs(a.B.head_cols(p) - b.B.head_cols(p))),
+                0.0, name + " (prior history)");
+    check_small(max_abs(Za * Za.t() - Zb * Zb.t()), 1e-10, name + " (removed directions)");
+    check_small(max_abs(a.B * a.A.t() - b.B * b.A.t()), 1e-10, name + " (B A')");
+}
+
 void check_throws(const std::function<void()>& f, const std::string& name) {
     bool threw = false;
     try {
@@ -142,10 +164,10 @@ void test_direct_corrections(const Data& d) {
     check_small(max_abs(batch.A.tail_cols(3).t() * batch.U), 1e-6, "batch: no removed direction is left in U");
     report(batch.svd_diagnostics.converged && batch.svd_diagnostics.n_matvec > 0, "batch reports its diagnostics");
 
-    check_same(actionet::orthogonalizeBatchEffect_Labels(sparse, r, d.labels, 4, irlb), batch, 1e-6,
-               "batch: labels equal the one-hot design");
-    check_same(actionet::orthogonalizeBatchEffect_Operator(dense, r, d.design, irlb), batch, 1e-6,
-               "batch: dense equals sparse");
+    check_same_correction(actionet::orthogonalizeBatchEffect_Labels(sparse, r, d.labels, 4, irlb), batch, r, 1e-6,
+                          "batch: labels equal the one-hot design");
+    check_same_correction(actionet::orthogonalizeBatchEffect_Operator(dense, r, d.design, irlb), batch, r, 1e-6,
+                          "batch: dense equals sparse");
 
     const KernelReductionResult basal = actionet::orthogonalizeBasal_Operator(sparse, r, d.basal, irlb);
     check_direct(d.dense, basal, false, "basal");
