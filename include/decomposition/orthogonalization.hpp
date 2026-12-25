@@ -11,11 +11,17 @@
 //      vector) plus the all-ones vector removed by row-centering;
 //   2. orthonormalizes the remainder, dropping numerically dependent directions
 //      (rank-deficient designs such as within-group centered one-hots are allowed);
-//   3. deflates the reduction by the rank-q update -(S Z) Z' through perturbedSVD and
-//      appends Z (genes) and -S Z (cells) to the history A / B.
+//   3. removes those directions and appends Z (genes) and -S Z (cells) to the history A / B.
 // Step 1 makes S Z equal to K Z for the current kernel K, so a correction never removes
 // a direction the kernel already excludes. If nothing remains after step 1 the reduction
 // is returned unchanged.
+//
+// Step 3 differs between the two families:
+//   - The typed entry points (_Operator, _Labels) compute the truncated SVD of the corrected
+//     matrix S + B A' itself, at the width of the input reduction. This costs a full SVD.
+//   - The field-returning entry points (R) update the truncated reduction with perturbedSVD.
+//     The part of S that the reduction discarded still has the removed directions, so they
+//     reappear in the trailing components, about one per direction removed.
 
 namespace actionet {
 
@@ -68,43 +74,51 @@ namespace actionet {
         const arma::Col<arma::sword>& batch_labels,
         arma::uword n_batches);
 
-    // ---- Operator-backed orthogonalization ------------------------------------------------
+    // ---- Typed entry points: SVD of the corrected matrix ----------------------------------
 
-    /// @brief Orthogonalize a reduced representation against a batch design matrix
-    ///        using a MatrixOperator for the backed matrix products.
+    /// @brief Remove the batch effect of a design matrix from a reduction.
     ///
-    /// AnnData-native orientation (Plan 02): S operator is cells × genes.
-    ///   Z_raw = S.rmatmat(design)  (genes × q via S' * design)
-    ///   B     = -(S.matmat(Z))     (cells × q via S * Z)
+    /// Z_raw = S' * design. S must be the matrix @p reduction was computed from: its stored
+    /// history is checked against S during the S Z pass.
     ///
-    /// @param S       Matrix operator (cells × genes, obs × var).
-    /// @param reduction Current reduction state from reduceKernel(), in public
-    ///                  Plan 02 layout {S_r, sigma, U, A, B}.
-    /// @param design  Batch design matrix (cells × covariates). May be rank deficient.
+    /// @param S         Matrix operator (cells × genes, obs × var).
+    /// @param reduction Current reduction from reduceKernel_Operator() or a previous
+    ///                  correction, in public Plan 02 layout {S_r, sigma, U, A, B}.
+    /// @param design    Batch design matrix (cells × covariates). May be rank deficient.
+    /// @param svd_alg   ALG_IRLB or ALG_HALKO.
+    /// @param max_it    Maximum SVD iterations (0 = solver default).
+    /// @param seed      Random seed.
     ///
-    /// @return Updated reduction state in the same public layout.
+    /// @return Corrected reduction in the same layout, with the SVD diagnostics.
+    /// @throws std::invalid_argument if the stored history does not match S.
     KernelReductionResult orthogonalizeBatchEffect_Operator(
         const MatrixOperator& S,
         const KernelReductionResult& reduction,
-        const arma::mat& design);
+        const arma::mat& design,
+        int svd_alg = ALG_HALKO, int max_it = 0, int seed = 0);
 
-    /// @brief Orthogonalize a reduced representation against a basal expression
-    ///        profile using a MatrixOperator for the backed matrix products.
+    /// @brief orthogonalizeBatchEffect_Operator for a one-hot design given as labels.
     ///
-    /// AnnData-native orientation (Plan 02): S operator is cells × genes.
-    ///   Z_raw = basal_state        (genes × q)
-    ///   B     = -(S.matmat(Z))     (cells × q via S * Z)
+    /// Z_raw is summed in one pass over the nonzeros, whatever the number of batches.
     ///
-    /// @param S           Matrix operator (cells × genes, obs × var).
-    /// @param reduction   Current reduction state from reduceKernel(), in public
-    ///                    Plan 02 layout {S_r, sigma, U, A, B}.
-    /// @param basal_state Basal expression vector/matrix (genes × q).
+    /// @param batch_labels Batch index per cell in [0, n_batches); negative values are skipped.
+    /// @param n_batches    Number of distinct batch indices.
+    KernelReductionResult orthogonalizeBatchEffect_Labels(
+        const SparseMatrixOperator& S,
+        const KernelReductionResult& reduction,
+        const arma::Col<arma::sword>& batch_labels,
+        arma::uword n_batches,
+        int svd_alg = ALG_IRLB, int max_it = 0, int seed = 0);
+
+    /// @brief Remove basal expression profiles from a reduction.
     ///
-    /// @return Updated reduction state in the same public layout.
+    /// @param basal_state Basal expression vector/matrix (genes × q), used as Z_raw.
+    ///                    Other parameters as in orthogonalizeBatchEffect_Operator.
     KernelReductionResult orthogonalizeBasal_Operator(
         const MatrixOperator& S,
         const KernelReductionResult& reduction,
-        const arma::mat& basal_state);
+        const arma::mat& basal_state,
+        int svd_alg = ALG_HALKO, int max_it = 0, int seed = 0);
 
 } // namespace actionet
 

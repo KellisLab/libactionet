@@ -1,0 +1,250 @@
+// Kernel reduction and orthogonalization (reduce_kernel.hpp, orthogonalization.hpp).
+//
+// The typed entry points must return the truncated SVD of the matrix their history
+// describes, checked against a dense SVD. The field-returning entry points used by R must
+// keep the low-rank update of the truncated SVD, checked against an explicit perturbedSVD.
+//
+// Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_kernel_correction
+
+#include "action/reduce_kernel.hpp"
+#include "decomposition/orthogonalization.hpp"
+#include "decomposition/svd_main.hpp"
+#include "utils_internal/utils_decomp.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+using actionet::KernelReductionResult;
+
+int g_tests_run = 0;
+int g_tests_failed = 0;
+
+void report(bool ok, const std::string& name, const std::string& details = "") {
+    ++g_tests_run;
+    if (!ok) {
+        ++g_tests_failed;
+    }
+    std::fprintf(stderr, "  %s  %s%s\n", ok ? "PASS" : "FAIL", name.c_str(),
+                 ok || details.empty() ? "" : ("  [" + details + "]").c_str());
+}
+
+void check_small(double value, double tol, const std::string& name) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3e > %.1e", value, tol);
+    report(value <= tol, name, buf);
+}
+
+double max_abs(const arma::mat& X) { return X.is_empty() ? 0.0 : arma::abs(X).max(); }
+
+constexpr arma::uword kCells = 150;
+constexpr arma::uword kGenes = 60;
+constexpr int kK = 6;
+
+struct Data {
+    arma::mat dense;
+    arma::sp_mat sparse;
+    arma::mat design;                // one-hot batches
+    arma::Col<arma::sword> labels;
+    arma::mat basal;
+};
+
+// Nonnegative sparse counts with a few programs, and gene shifts per batch.
+Data make_data() {
+    Data d;
+    const arma::uword n_batches = 4;
+    arma::mat X = arma::abs(actionet::randNorm(kCells, 5, 1)) * arma::abs(actionet::randNorm(5, kGenes, 2));
+    d.labels.set_size(kCells);
+    d.design.zeros(kCells, n_batches);
+    const arma::mat shift = 2.0 * arma::abs(actionet::randNorm(n_batches, kGenes, 3));
+    for (arma::uword i = 0; i < kCells; ++i) {
+        const arma::uword b = (i * 7) % n_batches;
+        d.labels(i) = static_cast<arma::sword>(b);
+        d.design(i, b) = 1.0;
+        X.row(i) += shift.row(b);
+    }
+    X += arma::abs(actionet::randNorm(kCells, kGenes, 4));
+    X.elem(arma::find(X < 2.0)).zeros();
+    d.dense = X;
+    d.sparse = arma::sp_mat(X);
+    d.basal.zeros(kGenes, 1);
+    d.basal.rows(3, 9).ones();
+    return d;
+}
+
+// The output must be the exact top-k SVD of S + B A'.
+void check_direct(const arma::mat& S, const KernelReductionResult& r, bool rounded, const std::string& name) {
+    arma::mat U, V;
+    arma::vec s;
+    arma::svd_econ(U, s, V, S + r.B * r.A.t());
+    const arma::uword k = r.sigma.n_elem;
+    check_small(max_abs(r.sigma / s.head(k) - 1.0), 1e-8, name + ": sigma matches the dense SVD");
+    double vectors = 0.0;
+    for (arma::uword i = 0; i < k; ++i) {
+        const double sign = arma::dot(V.col(i), r.U.col(i)) < 0.0 ? -1.0 : 1.0;
+        vectors = std::max(vectors, max_abs(sign * V.col(i) - r.U.col(i)));
+        const double cell = max_abs(sign * U.col(i) - r.S_r.col(i) / r.sigma(i));
+        vectors = std::max(vectors, rounded ? std::max(0.0, cell - 0.5 * 0.01 / std::sqrt(double(S.n_rows))) : cell);
+    }
+    check_small(vectors, 1e-4, name + ": singular vectors match the dense SVD");
+    check_small(max_abs(S * actionet::historyFilter(r.A) - r.B), 1e-10, name + ": B = S * historyFilter(A)");
+}
+
+void check_same(const KernelReductionResult& a, const KernelReductionResult& b, double tol, const std::string& name) {
+    const bool shapes = arma::size(a.S_r) == arma::size(b.S_r) && arma::size(a.U) == arma::size(b.U) &&
+                        arma::size(a.A) == arma::size(b.A) && arma::size(a.B) == arma::size(b.B);
+    if (!shapes) {
+        report(false, name, "shapes differ");
+        return;
+    }
+    check_small(std::max({max_abs(a.S_r - b.S_r), max_abs(a.sigma - b.sigma), max_abs(a.U - b.U),
+                          max_abs(a.A - b.A), max_abs(a.B - b.B)}), tol, name);
+}
+
+void check_throws(const std::function<void()>& f, const std::string& name) {
+    bool threw = false;
+    try {
+        f();
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    report(threw, name);
+}
+
+void test_direct_kernel(const Data& d) {
+    const actionet::DenseMatrixOperator dense(d.dense);
+    const actionet::SparseMatrixOperator sparse(d.sparse);
+    const KernelReductionResult r = actionet::reduceKernel_Operator(sparse, kK, actionet::ALG_IRLB, 0, 0, false);
+    check_direct(d.dense, r, true, "kernel, sparse");
+    check_direct(d.dense, actionet::reduceKernel_Operator(dense, kK, actionet::ALG_IRLB, 0, 0, false), true,
+                 "kernel, dense");
+    report(r.svd_diagnostics.converged && r.svd_diagnostics.n_matvec > 0, "kernel reports its diagnostics");
+
+    const arma::mat T = d.dense + r.B * r.A.t();
+    check_small(max_abs(arma::sum(T, 1)), 1e-9, "kernel: the described matrix has zero cell means");
+}
+
+void test_direct_corrections(const Data& d) {
+    const actionet::DenseMatrixOperator dense(d.dense);
+    const actionet::SparseMatrixOperator sparse(d.sparse);
+    const int irlb = actionet::ALG_IRLB;
+    const KernelReductionResult r = actionet::reduceKernel_Operator(sparse, kK, irlb, 0, 0, false);
+
+    const KernelReductionResult batch = actionet::orthogonalizeBatchEffect_Operator(sparse, r, d.design, irlb);
+    check_direct(d.dense, batch, false, "batch");
+    // Four one-hot columns span the gene-mean direction, which the kernel already excludes.
+    report(batch.A.n_cols == 5, "batch: three directions are appended to the history");
+    check_small(max_abs(batch.A.tail_cols(3).t() * batch.U), 1e-6, "batch: no removed direction is left in U");
+    report(batch.svd_diagnostics.converged && batch.svd_diagnostics.n_matvec > 0, "batch reports its diagnostics");
+
+    check_same(actionet::orthogonalizeBatchEffect_Labels(sparse, r, d.labels, 4, irlb), batch, 1e-6,
+               "batch: labels equal the one-hot design");
+    check_same(actionet::orthogonalizeBatchEffect_Operator(dense, r, d.design, irlb), batch, 1e-6,
+               "batch: dense equals sparse");
+
+    const KernelReductionResult basal = actionet::orthogonalizeBasal_Operator(sparse, r, d.basal, irlb);
+    check_direct(d.dense, basal, false, "basal");
+    const KernelReductionResult batch_basal = actionet::orthogonalizeBasal_Operator(sparse, batch, d.basal, irlb);
+    const KernelReductionResult basal_batch = actionet::orthogonalizeBatchEffect_Operator(sparse, basal, d.design, irlb);
+    check_direct(d.dense, batch_basal, false, "batch, then basal");
+    check_small(max_abs(batch_basal.sigma / basal_batch.sigma - 1.0), 1e-8, "corrections commute");
+
+    const KernelReductionResult again = actionet::orthogonalizeBatchEffect_Operator(sparse, batch, d.design, irlb);
+    check_same(again, batch, 0.0, "batch: correcting twice returns the input");
+    report(again.svd_diagnostics.n_matvec == 0, "batch: a rank-0 correction runs no SVD");
+}
+
+void test_history_check(const Data& d) {
+    const actionet::SparseMatrixOperator sparse(d.sparse);
+    const KernelReductionResult r = actionet::reduceKernel_Operator(sparse, kK, actionet::ALG_IRLB, 0, 0, false);
+
+    const arma::sp_mat log_data(arma::mat(arma::log1p(d.dense)));
+    const actionet::SparseMatrixOperator other(log_data);
+    check_throws([&] { actionet::orthogonalizeBatchEffect_Operator(other, r, d.design); },
+                 "correcting another matrix throws");
+    check_throws([&] { actionet::orthogonalizeBatchEffect_Labels(other, r, d.labels, 4); },
+                 "correcting another matrix throws (labels)");
+
+    KernelReductionResult no_ones = r;
+    no_ones.A.shed_col(1);
+    no_ones.B.shed_col(1);
+    check_throws([&] { actionet::orthogonalizeBasal_Operator(sparse, no_ones, d.basal); },
+                 "a history without the centering columns throws");
+
+    // float32 storage of the same data is accepted.
+    const arma::sp_mat single(arma::conv_to<arma::mat>::from(arma::conv_to<arma::fmat>::from(d.dense * 1.1)) / 1.1);
+    const actionet::SparseMatrixOperator rounded(single);
+    const KernelReductionResult ok = actionet::orthogonalizeBasal_Operator(rounded, r, d.basal, actionet::ALG_IRLB);
+    report(ok.A.n_cols == 3, "float32 rounding passes the history check");
+}
+
+// ---- Field-returning entry points (R) ------------------------------------------------------
+
+KernelReductionResult brand_update(const KernelReductionResult& r, const arma::mat& B, const arma::mat& Z) {
+    actionet::SVDResult svd;
+    svd.U = r.S_r * arma::diagmat(1.0 / r.sigma);
+    svd.sigma = r.sigma;
+    svd.V = r.U;
+    const actionet::PerturbedSVDResult p = actionet::perturbedSVD(svd, B, Z);
+    KernelReductionResult out;
+    out.S_r = p.U * arma::diagmat(p.sigma);
+    out.sigma = p.sigma;
+    out.U = p.V;
+    out.A = arma::join_rows(r.A, Z);
+    out.B = arma::join_rows(r.B, B);
+    return out;
+}
+
+template <typename T>
+void test_field_entry_points(const Data& d, const T& S, const std::string& storage) {
+    const actionet::DenseMatrixOperator dense(d.dense);
+    const actionet::SVDResult svd = actionet::runSVD_InMemory(S, kK, 0, 0, actionet::ALG_IRLB, false);
+    const KernelReductionResult direct = actionet::reduceKernel_Operator(dense, kK, actionet::ALG_IRLB, 0, 0, false);
+    const actionet::PerturbedSVDResult p = actionet::perturbedSVD(svd, direct.B, direct.A);
+    KernelReductionResult expected;
+    const double eps = 0.01 / std::sqrt(static_cast<double>(kCells));
+    expected.S_r = arma::round(p.U / eps) * eps * arma::diagmat(p.sigma);
+    expected.sigma = p.sigma;
+    expected.U = p.V;
+    expected.A = direct.A;
+    expected.B = direct.B;
+
+    const arma::field<arma::mat> field = actionet::reduceKernel(S, kK, actionet::ALG_IRLB, 0, 0, false);
+    const KernelReductionResult r = actionet::kernelResultFromField(field);
+    check_same(r, expected, 1e-9, "R reduceKernel keeps the low-rank update, " + storage);
+    report(max_abs(r.sigma / direct.sigma - 1.0) > 1e-4, "R reduceKernel differs from the direct solve, " + storage);
+
+    const auto check = [&](const arma::field<arma::mat>& out, const std::string& name) {
+        const KernelReductionResult got = actionet::kernelResultFromField(out);
+        const arma::mat Z = got.A.tail_cols(got.A.n_cols - 2);
+        check_small(max_abs(got.B.tail_cols(Z.n_cols) + d.dense * Z), 1e-10, name + ": B = -S Z, " + storage);
+        check_same(got, brand_update(r, -d.dense * Z, Z), 1e-8, name + " keeps the low-rank update, " + storage);
+    };
+    check(actionet::orthogonalizeBatchEffect(S, field, d.design), "R orthogonalizeBatchEffect");
+    check(actionet::orthogonalizeBasal(S, field, d.basal), "R orthogonalizeBasal");
+    if constexpr (std::is_same_v<T, arma::sp_mat>) {
+        check(actionet::orthogonalizeBatchEffect_sparse_labels(S, field, d.labels, 4),
+              "R orthogonalizeBatchEffect_sparse_labels");
+    }
+}
+
+} // anonymous namespace
+
+int main() {
+    std::fprintf(stderr, "Running kernel and correction tests\n");
+    const Data d = make_data();
+
+    test_direct_kernel(d);
+    test_direct_corrections(d);
+    test_history_check(d);
+    test_field_entry_points(d, d.dense, "dense");
+    test_field_entry_points(d, d.sparse, "sparse");
+
+    std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
+    return g_tests_failed == 0 ? 0 : 1;
+}
