@@ -122,7 +122,7 @@ boundary:
 The precise chunk representation, buffering strategy, and transform placement
 are implementation details to be decided by spikes and benchmarks.
 
-## Seams Available After P3
+## Seams Available After P3 and P4
 
 The core-cleanup phase P3 (2026-12-07,
 `../../../plans/core_cleanup/P3_shared_cpp_seams.md`) added CPU-side seams
@@ -139,6 +139,11 @@ that a CUDA backend can build on:
 - `MatrixOperator::normal_matmat(P, Y, Z)` computes `Y = A P` and
   `Z = A^T Y`. It is the seam for fused passes: the unified Halko driver uses
   it (P4), and backed operators override it with one pass over the data (P8).
+- `halko(backend, options)` in `include/decomposition/halko_driver.hpp` (P4) is the only randomized SVD
+  driver, and its Backend concept is the CUDA implementation target. A CUDA backend supplies the block
+  type, the products (`A`, `At`, `AtA`), `orthonormalize`, `unscale`, `expand`, and the `upload` /
+  `download` transfers; the header lists the exact contract, and `CpuOperatorBackend` is the reference.
+  The sketch is generated on the host (`randNorm`) and uploaded, so CPU and GPU results are comparable.
 - The kernels in `include/kernels/sparse_kernels.hpp` (`spmm`, `spmm_t`,
   `spmv`, `spmv_t`, `group_sum`, row and column sums) take a `SparseView` and
   an `ExecutionPolicy`. They are the CPU product backend, and a parity
