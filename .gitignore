@@ -1,6 +1,9 @@
 .idea/
 .vscode/
 .cursor/
+# clangd index and compilation database
+.cache/
+compile_commands.json
 pybind11/
 build/
 build*/
