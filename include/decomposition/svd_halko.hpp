@@ -13,8 +13,8 @@ namespace actionet {
 
 /// @brief Randomized SVD using the Halko method (driver: halko_driver.hpp).
 ///
-/// Computes a rank-@p dim approximation of @p A from a sketch of `dim + 2` columns, refined
-/// by power iterations, followed by an exact SVD of the projected matrix.  Makes
+/// Computes a rank-@p dim approximation of @p A from a sketch of `dim + 10` columns (at
+/// most `min(m, n)`), refined by power iterations, followed by an exact SVD of the projected matrix.  Makes
 /// `2 * (iters + 1)` passes over @p A.
 ///
 /// @param A       Operator for an m × n matrix, m and n at least 2 (throws otherwise).

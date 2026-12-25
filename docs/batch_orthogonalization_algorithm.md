@@ -158,7 +158,7 @@ internally when given `groups`, `strata_key` or `depth`:
 | $Z_{raw} = S^\top D$ | $O(\mathrm{nnz} \cdot q)$ | $O(\mathrm{nnz} + g q)$ for sparse one-hot labels |
 | Prior projection, `orth(Z)` | $O(g (p + q)^2)$ | Small dense |
 | $B = -S Z$ | $O(\mathrm{nnz} \cdot r)$ | Second data pass |
-| SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ products: about 190-270 for IRLB at $k = 30$; 12 blocks of $k + 2$ for Halko |
+| SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ products: about 190-270 for IRLB at $k = 30$; 12 blocks of $k + 10$ for Halko |
 | Low-rank update (R only) | $O((n + g)(k + r)(k + r) + (k + r)^3)$ | Instead of the SVD |
 
 ---

@@ -33,7 +33,9 @@ namespace actionet {
 
     struct HalkoOptions {
         int k = 30;
-        int oversample = 2;
+        /// Sketch columns beyond k.  More columns lower the error of the trailing components
+        /// (docs/svd_algorithm_benchmark.md in actionet-python).
+        int oversample = 10;
         int power_iters = 5;
         std::uint64_t seed = 0;
         /// Use AtA (one pass over the data per product pair) instead of separate A and A'
@@ -76,7 +78,9 @@ namespace actionet {
     /// With fused_power the sketch is always A * Omega.  Both variants apply the same
     /// polynomial of A, so for rows >= cols they agree up to rounding.
     ///
-    /// k is clamped to [1, min(rows, cols) - oversample] where that range is not empty.
+    /// The sketch has min(k + oversample, rows, cols) columns.  k is clamped to
+    /// [1, min(rows, cols) - 2], or to min(rows, cols) - oversample when oversample < 2, so a
+    /// small matrix narrows the sketch rather than the result.
     ///
     /// @throws std::invalid_argument if either dimension is below 2.
     template <class Backend>
@@ -92,7 +96,7 @@ namespace actionet {
 
         const int min_dim = static_cast<int>(std::min(m, n));
         const int oversample = std::max(opt.oversample, 0);
-        const int k = std::max(1, std::min(opt.k, min_dim - oversample));
+        const int k = std::max(1, std::min(opt.k, min_dim - std::min(oversample, 2)));
         const int l = std::min(k + oversample, min_dim);
         const int iters = std::max(opt.power_iters, 0);
 

@@ -312,6 +312,18 @@ void test_halko_driver() {
                                actionet::svdHalko(low_rank, 4, 5, 0, false)) < 1e-10,
            "svdHalko: sparse and dense input agree");
 
+    // The oversampling is limited by the matrix, not taken from the requested components.
+    const arma::mat small = with_singular_values(30, arma::linspace<arma::vec>(12, 1, 12), 55);
+    const arma::vec small_exact = arma::svd(small);
+    for (const int k : {4, 10, 50}) {
+        const actionet::SVDResult s = actionet::svdHalko(small, k, 5, 0, false);
+        const arma::uword expected = std::min(k, 10);
+        report(s.sigma.n_elem == expected && s.diagnostics.n_matvec == 12 * std::min(k + 10, 12) &&
+                   max_sigma_error(s.sigma, small_exact) < 1e-12,
+               "svdHalko keeps k = " + std::to_string(k) + " up to min(m, n) - 2 and is exact with a full sketch",
+               std::to_string(s.sigma.n_elem) + " components, error " + num(max_sigma_error(s.sigma, small_exact)));
+    }
+
     bool threw = false;
     try {
         actionet::svdHalko(arma::mat(1, 5, arma::fill::ones), 1, 5, 0, false);
