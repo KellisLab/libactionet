@@ -138,9 +138,6 @@ namespace actionet {
             out.svd_diagnostics = svd.diagnostics;
             return out;
         }
-
-        DenseMatrixOperator as_operator(const arma::mat& S) { return DenseMatrixOperator(S); }
-        SparseMatrixOperator as_operator(const arma::sp_mat& S) { return SparseMatrixOperator(S); }
     } // namespace
 
     // ---- Core post-SVD kernel assembly ---------------------------------------------------

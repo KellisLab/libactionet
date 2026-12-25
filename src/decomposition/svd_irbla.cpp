@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -53,35 +52,7 @@ void irlb_convtests(int Bsz, int n, double tol, double svtol, double Smax,
     *converged = 0;
 }
 
-using MatvecFn = std::function<void(char transpose, const double* x, double* out)>;
-
-// Helper: sparse matrix-vector multiplication into raw buffer
-void sparse_matvec(char transpose, const arma::sp_mat& A, const double* x, double* out) {
-    if (transpose == 'n') {
-        arma::vec x_vec(const_cast<double*>(x), A.n_cols, false, true);
-        arma::vec out_vec(out, A.n_rows, false, true);
-        out_vec = A * x_vec;
-    } else {
-        arma::vec x_vec(const_cast<double*>(x), A.n_rows, false, true);
-        arma::vec out_vec(out, A.n_cols, false, true);
-        out_vec = A.t() * x_vec;
-    }
-}
-
-// Helper: dense matrix-vector multiplication into raw buffer
-void dense_matvec(char transpose, const arma::mat& A, const double* x, double* out) {
-    if (transpose == 'n') {
-        arma::vec x_vec(const_cast<double*>(x), A.n_cols, false, true);
-        arma::vec out_vec(out, A.n_rows, false, true);
-        out_vec = A * x_vec;
-    } else {
-        arma::vec x_vec(const_cast<double*>(x), A.n_rows, false, true);
-        arma::vec out_vec(out, A.n_cols, false, true);
-        out_vec = A.t() * x_vec;
-    }
-}
-
-// Helper: operator-backed matrix-vector multiplication into raw buffer
+// y = A x ('n') or A' x ('t') on raw buffers.
 void operator_matvec(char transpose, const MatrixOperator& A,
                      const double* x, double* out) {
     if (transpose == 'n') {
@@ -94,14 +65,6 @@ void operator_matvec(char transpose, const MatrixOperator& A,
         A.rmatvec(x_vec, out_vec);
     }
 }
-
-// Guard: IRLB narrows the row/col dimensions to `int` for the CBLAS calls on
-// the (dim+7)-column sketch buffers. Sparse `nnz` is 64-bit clean via arma
-// (see the header comment on `svdIRLB_core`), but a per-axis dimension larger
-// than `INT_MAX` would silently overflow the BLAS ldm/ldn arguments.
-//
-// Delegates to the shared `check_svd_axis_dimensions` helper so IRLB and Halko
-// throw the same exception type with the same message shape.
 
 // The Lanczos bases are (axis length) x work buffers; their element counts must be
 // addressable.
@@ -120,29 +83,25 @@ void check_irlb_workspace(int m, int n, int work) {
 constexpr double kInvariantResidualRelTol = 1e-12;
 
 // Unified IRLB core: Lanczos bidiagonalization with implicit restarts.
-// The matvec callback abstracts over sparse, dense, and operator-backed matrices.
 //
 // 64-bit contract:
 //   - Row/column dimensions are passed in as `int`. Callers MUST guard their
 //     inputs so both dimensions fit in `INT_MAX`; this is enforced by the
-//     public overloads below via `check_svd_axis_dimensions`.
-//   - Sparse `nnz > INT32_MAX` is fully supported: `arma::sp_mat` uses 64-bit
-//     indices under `ARMA_64BIT_WORD` (force-defined for libactionet builds in
-//     `libactionet_config.hpp`), and the sparse matvec path routes through
-//     `arma::sp_mat::operator*(vec)`, which is 64-bit clean. The CBLAS calls
+//     public overload below via `check_svd_axis_dimensions`.
+//   - Sparse `nnz > INT32_MAX` is fully supported: the sparse products run on the
+//     64-bit-clean kernels of `kernels/sparse_kernels.hpp`. The CBLAS calls
 //     inside this routine operate on the (dim+7)-column sketches and take
 //     only per-axis sizes and leading dimensions, so they stay inside the
 //     32-bit BLAS API. Sketch buffer sizes (`m * work`, `n * work`) and column
 //     offsets are computed in 64-bit.
 SVDResult svdIRLB_core(int m, int n, int dim, int iters,
                        int seed, bool verbose,
-                       const char* label,
-                       const MatvecFn& matvec) {
+                       const MatrixOperator& A) {
     dim = std::min(dim, std::min(m, n) - 1);
     iters = std::max(iters, 1);
 
     if (verbose) {
-        stdout_printf("IRLB (%s) -- A: %d x %d\n", label, m, n);
+        stdout_printf("IRLB -- A: %d x %d\n", m, n);
         FLUSH;
     }
 
@@ -163,7 +122,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
     const auto apply = [&](char transpose, const double* x, double* out) {
         cancellation_point();
         ++n_matvec;
-        matvec(transpose, x, out);
+        operator_matvec(transpose, A, x, out);
     };
 
     // Column strides of the m x work, n x work and work x work buffers.
@@ -388,33 +347,17 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
 
 } // anonymous namespace
 
-// --- Public overloads: thin wrappers that construct the appropriate matvec ---
-
-SVDResult svdIRLB(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose) {
-    check_svd_axis_dimensions(A.n_rows, A.n_cols, "svdIRLB (sparse)");
-    MatvecFn mv = [&A](char t, const double* x, double* out) {
-        sparse_matvec(t, A, x, out);
-    };
-    return svdIRLB_core(static_cast<int>(A.n_rows), static_cast<int>(A.n_cols),
-                        dim, iters, seed, verbose, "sparse", mv);
+SVDResult svdIRLB(const MatrixOperator& A, int dim, int iters, int seed, bool verbose) {
+    check_svd_axis_dimensions(A.rows(), A.cols(), "svdIRLB");
+    return svdIRLB_core(static_cast<int>(A.rows()), static_cast<int>(A.cols()), dim, iters, seed, verbose, A);
 }
 
 SVDResult svdIRLB(const arma::mat& A, int dim, int iters, int seed, bool verbose) {
-    check_svd_axis_dimensions(A.n_rows, A.n_cols, "svdIRLB (dense)");
-    MatvecFn mv = [&A](char t, const double* x, double* out) {
-        dense_matvec(t, A, x, out);
-    };
-    return svdIRLB_core(static_cast<int>(A.n_rows), static_cast<int>(A.n_cols),
-                        dim, iters, seed, verbose, "dense", mv);
+    return svdIRLB(as_operator(A), dim, iters, seed, verbose);
 }
 
-SVDResult svdIRLB(const MatrixOperator& A, int dim, int iters, int seed, bool verbose) {
-    check_svd_axis_dimensions(A.rows(), A.cols(), "svdIRLB (operator)");
-    MatvecFn mv = [&A](char t, const double* x, double* out) {
-        operator_matvec(t, A, x, out);
-    };
-    return svdIRLB_core(static_cast<int>(A.rows()), static_cast<int>(A.cols()),
-                        dim, iters, seed, verbose, "operator", mv);
+SVDResult svdIRLB(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose) {
+    return svdIRLB(as_operator(A), dim, iters, seed, verbose);
 }
 
 } // namespace actionet

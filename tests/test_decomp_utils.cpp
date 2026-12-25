@@ -195,18 +195,10 @@ void test_orient_svd() {
     V.col(1) = -arma::abs(V.col(1));
     const arma::mat product = U * V.t();
 
-    arma::field<arma::mat> field(3);
-    field(0) = U;
-    field(1) = arma::ones<arma::vec>(4);
-    field(2) = V;
-
     actionet::orient_svd(U, V);
-    actionet::orient_SVD(field);
     report(is_oriented(U, V), "orient_svd orients every column pair");
     report(arma::all(U.col(1) >= 0.0), "orient_svd flips a negative column pair");
     report(arma::approx_equal(U * V.t(), product, "absdiff", 1e-13), "orient_svd keeps U V'");
-    report(arma::approx_equal(field(0), U, "absdiff", 0.0) && arma::approx_equal(field(2), V, "absdiff", 0.0),
-           "orient_SVD (field) equals orient_svd (struct)");
 }
 
 void test_perturbed_svd_orientation() {

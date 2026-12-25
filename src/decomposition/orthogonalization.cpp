@@ -281,9 +281,6 @@ namespace {
             throw std::runtime_error("orthogonalizeBatchEffect: n_batches must be positive");
         }
     }
-
-    actionet::DenseMatrixOperator as_operator_(const arma::mat& S) { return actionet::DenseMatrixOperator(S); }
-    actionet::SparseMatrixOperator as_operator_(const arma::sp_mat& S) { return actionet::SparseMatrixOperator(S); }
 } // namespace
 
 namespace actionet {
@@ -294,7 +291,7 @@ namespace actionet {
         check_design_rows_(design.n_rows, S.n_rows);
         // Z = S.t() * design: (cells x genes)' * (cells x q) = genes x q
         arma::mat Z_raw = arma::mat(S.t() * design);
-        return orthogonalize_field_(as_operator_(S), reduction_results, Z_raw, "batch effect");
+        return orthogonalize_field_(as_operator(S), reduction_results, Z_raw, "batch effect");
     }
 
     template arma::field<arma::mat>
@@ -308,7 +305,7 @@ namespace actionet {
     template <typename T>
     arma::field<arma::mat> orthogonalizeBasal(const T& S, const arma::field<arma::mat>& reduction_results,
                                               const arma::mat& basal_state) {
-        return orthogonalize_field_(as_operator_(S), reduction_results, basal_state, "basal");
+        return orthogonalize_field_(as_operator(S), reduction_results, basal_state, "basal");
     }
 
     template arma::field<arma::mat>

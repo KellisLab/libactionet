@@ -211,6 +211,12 @@ namespace actionet {
         SparseView mirror_view_;
     };
 
+    /// @brief Operator over an in-memory matrix. Non-owning: @p A must outlive the operator.
+    inline DenseMatrixOperator as_operator(const arma::mat& A) { return DenseMatrixOperator(A); }
+    inline SparseMatrixOperator as_operator(const arma::sp_mat& A) { return SparseMatrixOperator(A); }
+    DenseMatrixOperator as_operator(const arma::mat&&) = delete;
+    SparseMatrixOperator as_operator(const arma::sp_mat&&) = delete;
+
 } // namespace actionet
 
 #endif // ACTIONET_MATRIX_OPERATOR_HPP

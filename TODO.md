@@ -49,6 +49,8 @@
   * `runSVD` and `reduceKernel` raise an R error when `k < 1` or a matrix dimension is below 2. IRLB returned empty factors for these, and Halko raised `k` to 1.
   * `C_perturbedSVD` raises an R error if its inner SVD fails (NaN or Inf input) instead of an indexing error.
   * IRLB is now correct for input whose largest singular value is below about 1e-12. Other converged results are bitwise unchanged.
+  * IRLB on in-memory matrices runs on `SparseMatrixOperator` / `DenseMatrixOperator`, so `C_runSVDSparse` and `C_reduceKernelSparse` are multithreaded with `algorithm = 0` too (all available threads; limit with `OMP_NUM_THREADS`). Results are bitwise unchanged (96 `runSVD`, `reduceKernel` and `orthogonalizeBatchEffect` results against `a8918f7`), and 2.9x faster on 30,000 x 5,000 with 7.5M nonzeros (macOS).
+  * `svdResultFromField` and `orient_SVD` (the field version of `orient_svd`) are removed. No R wrapper calls them (checked in `actionet-r/src/wr_*.cpp`).
   * IRLB and Halko check for cancellation before every product, so a `CancellationScope` (P3 item above) also covers SVD and kernel reduction.
 
 ## Secondary

@@ -77,9 +77,6 @@ arma::mat randNorm(arma::uword l, arma::uword m, std::uint64_t seed);
 /// `X^+` / `X^-` are the positive / negative entries. `U diag(s) V'` is unchanged.
 void orient_svd(arma::mat& U, arma::mat& V);
 
-/// @brief `orient_svd` on a {U, sigma, V} field (modifies in place).
-void orient_SVD(arma::field<arma::mat>& SVD_res);
-
 /// @brief Guard that both per-axis dimensions fit in `INT_MAX`.
 ///
 /// All SVD algorithms in libactionet (IRLB, Halko) narrow the row/col
@@ -94,7 +91,7 @@ void orient_SVD(arma::field<arma::mat>& SVD_res);
 ///
 /// @param rows  Number of rows.
 /// @param cols  Number of columns.
-/// @param label Caller identifier (e.g. "svdIRLB (sparse)", "Halko operator").
+/// @param label Caller identifier (e.g. "svdIRLB").
 void check_svd_axis_dimensions(arma::uword rows, arma::uword cols, const char* label);
 
 } // namespace actionet

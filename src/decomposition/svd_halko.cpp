@@ -14,11 +14,11 @@ SVDResult svdHalko(const MatrixOperator& A, int dim, int iters, int seed, bool v
 }
 
 SVDResult svdHalko(const arma::mat& A, int dim, int iters, int seed, bool verbose) {
-    return svdHalko(DenseMatrixOperator(A), dim, iters, seed, verbose);
+    return svdHalko(as_operator(A), dim, iters, seed, verbose);
 }
 
 SVDResult svdHalko(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose) {
-    return svdHalko(SparseMatrixOperator(A), dim, iters, seed, verbose);
+    return svdHalko(as_operator(A), dim, iters, seed, verbose);
 }
 
 } // namespace actionet

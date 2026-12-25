@@ -225,10 +225,6 @@ void orient_svd(arma::mat& U, arma::mat& V) {
     }
 }
 
-void orient_SVD(arma::field<arma::mat>& SVD_res) {
-    orient_svd(SVD_res(0), SVD_res(2));
-}
-
 void check_svd_axis_dimensions(arma::uword rows, arma::uword cols, const char* label) {
     constexpr arma::uword INT_MAX_UW = static_cast<arma::uword>(std::numeric_limits<int>::max());
     if (rows <= INT_MAX_UW && cols <= INT_MAX_UW) {
