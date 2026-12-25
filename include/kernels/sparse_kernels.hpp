@@ -27,10 +27,24 @@
 #include "core/execution_policy.hpp"
 #include "core/views.hpp"
 
+#include <memory>
+
 namespace actionet::kernels {
 
 // Structural and dtype checks applied by every kernel.
 void check_sparse_input(const SparseView& A, const char* who);
+
+// A compressed matrix that owns its arrays (shared between copies).
+struct OwnedSparse {
+    SparseView view;
+    std::shared_ptr<void> indptr, indices, values;
+};
+
+// Copy of A in the other format (CSR for CSC input and the reverse), in one
+// parallel pass.  It keeps A's value type and implicit ones, and uses int32
+// indices when nnz and both dimensions fit, so it takes 8 (float32) or 12
+// (float64) bytes per nonzero.  Products with it are bitwise equal to those with A.
+OwnedSparse other_format(const SparseView& A, const ExecutionPolicy& pol = {});
 
 // Y = A X.  X: A.cols x k (any dtype and strides; C-contiguous float64 is used
 // in place).  Y: A.rows x k.  Y may be X.

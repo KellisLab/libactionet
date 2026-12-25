@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -338,6 +339,45 @@ bool rejects(F&& f) {
     return false;
 }
 
+// other_format keeps values, value type and implicit ones, for every input dtype, and narrows
+// the indices.
+void test_other_format() {
+    arma::mat S = actionet::randNorm(70, 40, 93);
+    S.elem(arma::find(S < 0.8)).zeros();
+    const arma::sp_mat csc(S), csc_t(arma::mat(S.t()));
+    const actionet::SparseView wide = actionet::view_of(csc);
+    const arma::uword nnz = csc.n_nonzero;
+    const std::vector<int32_t> ptr32(csc.col_ptrs, csc.col_ptrs + 41), idx32(csc.row_indices, csc.row_indices + nnz);
+    const std::vector<int64_t> ptr64(csc.col_ptrs, csc.col_ptrs + 41), idx64(csc.row_indices, csc.row_indices + nnz);
+    const std::vector<float> val32(csc.values, csc.values + nnz);
+    using actionet::SparseFormat;
+    const std::vector<actionet::SparseView> views = {
+        wide,
+        actionet::sparse_view(SparseFormat::CSC, 70, 40, nnz, ptr32.data(), idx32.data(), csc.values, true),
+        actionet::sparse_view(SparseFormat::CSC, 70, 40, nnz, ptr64.data(), idx64.data(), val32.data(), true),
+        actionet::sparse_view<int32_t, double>(SparseFormat::CSC, 70, 40, nnz, ptr32.data(), idx32.data(), nullptr,
+                                               true)};
+    for (const actionet::SparseView& A : views) {
+        const actionet::kernels::OwnedSparse B = actionet::kernels::other_format(A);
+        const auto* indptr = static_cast<const int32_t*>(B.view.indptr);
+        const auto* indices = static_cast<const int32_t*>(B.view.indices);
+        bool ok = B.view.fmt == SparseFormat::CSR && B.view.rows == 70 && B.view.cols == 40 && B.view.canonical &&
+                  B.view.index_t == actionet::DType::I32 && B.view.indptr_t == actionet::DType::I32 &&
+                  B.view.value_t == A.value_t && B.view.implicit_ones() == A.implicit_ones();
+        for (arma::uword i = 0; ok && i <= 70; ++i) ok = indptr[i] == static_cast<int32_t>(csc_t.col_ptrs[i]);
+        for (arma::uword p = 0; ok && p < nnz; ++p) {
+            ok = indices[p] == static_cast<int32_t>(csc_t.row_indices[p]);
+            if (ok && !A.implicit_ones()) {
+                ok = A.value_t == actionet::DType::F32
+                         ? static_cast<const float*>(B.view.values)[p] == static_cast<float>(csc_t.values[p])
+                         : static_cast<const double*>(B.view.values)[p] == csc_t.values[p];
+            }
+        }
+        report(ok, std::string("other_format: ") + actionet::dtype_name(A.index_t) + " indices, " +
+                       (A.implicit_ones() ? "implicit ones" : actionet::dtype_name(A.value_t)));
+    }
+}
+
 void test_svd_request_validation() {
     const arma::mat X = actionet::randNorm(12, 9, 91);
     const arma::mat row = actionet::randNorm(1, 9, 92);
@@ -481,6 +521,7 @@ int main() {
     test_halko_driver();
     test_svd_request_validation();
     test_cache_transpose();
+    test_other_format();
     test_right_filtered_operator();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);

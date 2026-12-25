@@ -203,14 +203,13 @@ void csc_into_sp_mat_(const SparseView& v, Val val, arma::sp_mat& out, const Exe
 
 // Counting transpose: per-task column histograms over contiguous row ranges,
 // a prefix sum, then a scatter in increasing row order, so row indices come
-// out increasing within each column.  Count holds offsets up to nnz.
-template <class Count, class I, class Val>
-void csr_into_sp_mat_(const SparseView& v, Val val, arma::sp_mat& out, const ExecutionPolicy& pol) {
+// out increasing within each column.  Count holds offsets up to nnz.  Writes
+// v.cols + 1 pointers, and v.nnz indices and values (none if values is nullptr).
+template <class Count, class I, class Val, class IndexOut, class ValueOut>
+void counting_transpose_(const SparseView& v, Val val, IndexOut* col_ptrs, IndexOut* row_indices, ValueOut* values,
+                         const ExecutionPolicy& pol) {
     const I* indptr = static_cast<const I*>(v.indptr);
     const I* indices = static_cast<const I*>(v.indices);
-    arma::uword* col_ptrs = arma::access::rwp(out.col_ptrs);
-    arma::uword* row_indices = arma::access::rwp(out.row_indices);
-    double* values = arma::access::rwp(out.values);
     const int64_t n_rows = v.rows;
     const int64_t n_cols = v.cols;
     const int64_t nnz = v.nnz;
@@ -235,10 +234,10 @@ void csr_into_sp_mat_(const SparseView& v, Val val, arma::sp_mat& out, const Exe
         for (int64_t r = row_begin[t]; r < row_begin[t + 1]; ++r) {
             const auto p0 = static_cast<int64_t>(indptr[r]);
             const auto p1 = static_cast<int64_t>(indptr[r + 1]);
-            throw_if(p0 < 0 || p1 < p0 || p1 > nnz, "to_sp_mat: indptr must be non-decreasing within [0, nnz]");
+            throw_if(p0 < 0 || p1 < p0 || p1 > nnz, "sparse transpose: indptr must be non-decreasing within [0, nnz]");
             for (int64_t p = p0; p < p1; ++p) {
                 const auto c = static_cast<uint64_t>(indices[p]);
-                throw_if(c >= static_cast<uint64_t>(n_cols), "to_sp_mat: column index ", indices[p],
+                throw_if(c >= static_cast<uint64_t>(n_cols), "sparse transpose: column index ", indices[p],
                          " out of range [0, ", n_cols, ")");
                 ++hist[c];
             }
@@ -250,8 +249,8 @@ void csr_into_sp_mat_(const SparseView& v, Val val, arma::sp_mat& out, const Exe
     parallel_for_safe(0, n_col_tasks, col_pol, Schedule::Static(), [&](std::ptrdiff_t b) {
         const int64_t j1 = std::min(n_cols, (b + 1) * kSpCopyChunk);
         for (int64_t j = b * kSpCopyChunk; j < j1; ++j) {
-            arma::uword total = 0;
-            for (int64_t t = 0; t < n_tasks; ++t) total += offsets[static_cast<size_t>(t * n_cols + j)];
+            IndexOut total = 0;
+            for (int64_t t = 0; t < n_tasks; ++t) total += static_cast<IndexOut>(offsets[static_cast<size_t>(t * n_cols + j)]);
             col_ptrs[j + 1] = total;
         }
     });
@@ -276,11 +275,17 @@ void csr_into_sp_mat_(const SparseView& v, Val val, arma::sp_mat& out, const Exe
             const auto p1 = static_cast<int64_t>(indptr[r + 1]);
             for (auto p = static_cast<int64_t>(indptr[r]); p < p1; ++p) {
                 const Count dst = next[indices[p]]++;
-                row_indices[dst] = static_cast<arma::uword>(r);
-                values[dst] = val(p);
+                row_indices[dst] = static_cast<IndexOut>(r);
+                if (values != nullptr) values[dst] = static_cast<ValueOut>(val(p));
             }
         }
     });
+}
+
+template <class Count, class I, class Val>
+void csr_into_sp_mat_(const SparseView& v, Val val, arma::sp_mat& out, const ExecutionPolicy& pol) {
+    counting_transpose_<Count, I>(v, val, arma::access::rwp(out.col_ptrs), arma::access::rwp(out.row_indices),
+                                  arma::access::rwp(out.values), pol);
 }
 
 template <class I, class Val>

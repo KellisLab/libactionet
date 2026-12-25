@@ -171,6 +171,19 @@ This document records **deliberate architectural and operational decisions** for
 
 **Related:** `tests/test_decomp_utils.cpp`; `../../../tests/test_svd_robustness.py`, `../../../tests/test_parallel_safety.py`.
 
+### Transposed copy of sparse input (2026-12-25)
+
+**Decision:**
+
+- `SparseMatrixOperator::cache_transpose()` stores `kernels::other_format(A)`: the source's value type (or implicit ones), and int32 indices when `nnz` and both dimensions fit. That is 8 bytes per nonzero for float32 and 12 for float64; the previous copy was a float64 `sp_mat` at 16.
+- The caller decides. The Python bindings build it for IRLB only.
+
+**Rationale:** IRLB makes 150 or more single-vector products, and the copy makes it 1.7x faster at 25k and 200k cells. Halko makes 12 block products: the copy saved 0.1 s at 25k cells and cost 4 s and 6.2 GB at 200k (macOS, 14 cores).
+
+**Effect:** T0. The kernels accumulate in the same order in either format.
+
+**Related:** `tests/test_decomp_utils.cpp` (`test_cache_transpose`, `test_other_format`); `../../../docs/svd_algorithm_benchmark.md`.
+
 ### One Halko driver and direct solves for reductions and corrections (2026-12-24)
 
 **Decision:**

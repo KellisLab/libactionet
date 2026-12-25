@@ -35,8 +35,6 @@
 #include "core/views_arma.hpp"
 #include "kernels/sparse_kernels.hpp"
 
-#include <memory>
-#include <utility>
 
 namespace actionet {
 
@@ -161,24 +159,12 @@ namespace actionet {
             kernels::check_sparse_input(view_, "SparseMatrixOperator");
         }
 
-        /// Build an owned float64 copy in the other format (16 bytes per nonzero), so that
-        /// A X and A' X both gather over the outer slices, the faster kernel. Worth it for
-        /// iterative solves, single-vector ones above all. Results are bitwise the same
-        /// with or without the copy.
+        /// Build an owned copy in the other format (kernels::other_format: 8 bytes per nonzero
+        /// for float32 values, 12 for float64), so that A X and A' X both gather over the
+        /// outer slices, the faster kernel. Worth it for IRLB's many single-vector products,
+        /// not for Halko's few block products. Results are bitwise the same either way.
         void cache_transpose() {
-            if (mirror_) return;
-            SparseView source = view_;
-            const bool from_csc = view_.fmt == SparseFormat::CSC;
-            if (from_csc) {  // the CSC arrays of A are the CSR arrays of A'
-                std::swap(source.rows, source.cols);
-                source.fmt = SparseFormat::CSR;
-            }
-            mirror_ = std::make_shared<const arma::sp_mat>(to_sp_mat(source, policy_));
-            mirror_view_ = view_of(*mirror_);
-            if (from_csc) {
-                std::swap(mirror_view_.rows, mirror_view_.cols);
-                mirror_view_.fmt = SparseFormat::CSR;
-            }
+            if (!has_mirror_()) mirror_ = kernels::other_format(view_, policy_);
         }
 
         arma::uword rows() const override { return static_cast<arma::uword>(view_.rows); }
@@ -202,13 +188,13 @@ namespace actionet {
 
     private:
         const SparseView& prefer_(SparseFormat fmt) const noexcept {
-            return (mirror_ && view_.fmt != fmt) ? mirror_view_ : view_;
+            return (has_mirror_() && view_.fmt != fmt) ? mirror_.view : view_;
         }
+        bool has_mirror_() const noexcept { return mirror_.view.indptr != nullptr; }
 
         SparseView view_;
         ExecutionPolicy policy_;
-        std::shared_ptr<const arma::sp_mat> mirror_;
-        SparseView mirror_view_;
+        kernels::OwnedSparse mirror_;
     };
 
     /// @brief Operator over an in-memory matrix. Non-owning: @p A must outlive the operator.

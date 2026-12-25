@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -637,6 +638,55 @@ arma::vec row_sum_sq(const SparseView& A, const ExecutionPolicy& pol) {
 
 arma::vec col_sum_sq(const SparseView& A, const ExecutionPolicy& pol) {
     return sums(A, true, true, pol, "col_sum_sq");
+}
+
+// ---- Copy in the other format ------------------------------------------------
+
+namespace {
+
+template <class T>
+std::shared_ptr<void> uninitialized(int64_t n) {
+    return std::shared_ptr<void>(new T[static_cast<size_t>(n)], [](void* p) { delete[] static_cast<T*>(p); });
+}
+
+// by_row: the source with its outer slices as rows.
+template <class I, class Val, class IndexOut>
+void fill_other_format(const SparseView& by_row, OwnedSparse& out, const ExecutionPolicy& pol) {
+    constexpr bool ones = std::is_same_v<Val, ImplicitOnes>;
+    using ValueOut = typename std::conditional_t<ones, Tag<double>, Val>::type;
+    out.indptr = uninitialized<IndexOut>(by_row.cols + 1);
+    out.indices = uninitialized<IndexOut>(by_row.nnz);
+    if (!ones) out.values = uninitialized<ValueOut>(by_row.nnz);
+    out.view.indptr_t = out.view.index_t = dtype_of<IndexOut>();
+    actionet::detail::counting_transpose_<std::make_unsigned_t<IndexOut>, I>(
+        by_row, compressed<I, Val>(by_row).val, static_cast<IndexOut*>(out.indptr.get()),
+        static_cast<IndexOut*>(out.indices.get()), static_cast<ValueOut*>(out.values.get()), pol);
+}
+
+} // namespace
+
+OwnedSparse other_format(const SparseView& A, const ExecutionPolicy& pol) {
+    check_sparse_input(A, "other_format");
+    SparseView by_row = A;
+    by_row.fmt = SparseFormat::CSR;
+    by_row.rows = A.outer();
+    by_row.cols = A.inner();
+
+    OwnedSparse out;
+    out.view = A;
+    out.view.fmt = A.fmt == SparseFormat::CSR ? SparseFormat::CSC : SparseFormat::CSR;
+    constexpr int64_t int32_max = std::numeric_limits<int32_t>::max();
+    const bool narrow = A.nnz <= int32_max && A.rows <= int32_max && A.cols <= int32_max;
+    dispatch(A, [&](auto index_tag, auto value_tag) {
+        using I = typename decltype(index_tag)::type;
+        using V = typename decltype(value_tag)::type;
+        actionet::detail::check_indptr_ends_<I>(by_row);
+        narrow ? fill_other_format<I, V, int32_t>(by_row, out, pol) : fill_other_format<I, V, int64_t>(by_row, out, pol);
+    });
+    out.view.indptr = out.indptr.get();
+    out.view.indices = out.indices.get();
+    out.view.values = out.values.get();
+    return out;
 }
 
 } // namespace actionet::kernels
