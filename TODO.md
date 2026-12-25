@@ -45,6 +45,11 @@
   * Halko now throws `std::invalid_argument` when a matrix dimension is below 2.
 * `actionet-r` after bumping this submodule past the Halko oversampling change (2026-12-25; see `context/DECISIONS.md` "Halko oversampling is 10"):
   * Halko results change (T3): `C_runSVDSparse` / `C_runSVDDense` with `algorithm = 1` and `C_reduceKernelSparse` / `C_reduceKernelDense` with `svd_alg = 1`. They are more accurate and take about 22% longer. Regenerate R references that include Halko, together with the P4 slice A ones. IRLB results are unchanged.
+* `actionet-r` after bumping this submodule past the P4 audit follow-ups (2026-12-25; see `context/DECISIONS.md` "SVD requests, breakdowns and cancellation"):
+  * `runSVD` and `reduceKernel` raise an R error when `k < 1` or a matrix dimension is below 2. IRLB returned empty factors for these, and Halko raised `k` to 1.
+  * `C_perturbedSVD` raises an R error if its inner SVD fails (NaN or Inf input) instead of an indexing error.
+  * IRLB is now correct for input whose largest singular value is below about 1e-12. Other converged results are bitwise unchanged.
+  * IRLB and Halko check for cancellation before every product, so a `CancellationScope` (P3 item above) also covers SVD and kernel reduction.
 
 ## Secondary
 * Compile to Windows x86

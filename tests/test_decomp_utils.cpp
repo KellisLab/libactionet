@@ -4,6 +4,7 @@
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_decomp_utils
 
+#include "action/reduce_kernel.hpp"
 #include "decomposition/halko_driver.hpp"
 #include "decomposition/right_filtered_operator.hpp"
 #include "decomposition/svd_halko.hpp"
@@ -335,6 +336,38 @@ void test_halko_driver() {
     report(tiny.sigma.n_elem == 1 && std::abs(tiny.sigma(0) - 3.0) < 1e-10, "svdHalko handles a 2 x 2 matrix");
 }
 
+template <class F>
+bool rejects(F&& f) {
+    try {
+        f();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+void test_svd_request_validation() {
+    const arma::mat X = actionet::randNorm(12, 9, 91);
+    const arma::mat row = actionet::randNorm(1, 9, 92);
+    const actionet::DenseMatrixOperator op(X), row_op(row);
+    for (const int alg : {actionet::ALG_IRLB, actionet::ALG_HALKO}) {
+        const std::string name = alg == actionet::ALG_IRLB ? " (IRLB)" : " (Halko)";
+        bool all = true;
+        for (const int k : {0, -1}) {
+            all = all && rejects([&] { actionet::runSVD(X, k, 0, 0, alg, false); }) &&
+                  rejects([&] { actionet::runSVD_Operator(op, k, 0, 0, alg, false); }) &&
+                  rejects([&] { actionet::reduceKernel(X, k, alg, 0, 0, false); }) &&
+                  rejects([&] { actionet::reduceKernel_Operator(op, k, alg, 0, 0, false); });
+        }
+        report(all, "SVD and kernel entry points reject k < 1" + name);
+        report(rejects([&] { actionet::runSVD(row, 1, 0, 0, alg, false); }) &&
+                   rejects([&] { actionet::runSVD_Operator(row_op, 1, 0, 0, alg, false); }),
+               "SVD entry points reject a dimension below 2" + name);
+        report(actionet::runSVD_Operator(op, 50, 0, 0, alg, false).sigma.n_elem < 9,
+               "k above the limit is clamped" + name);
+    }
+}
+
 double max_abs(const arma::mat& X) { return arma::abs(X).max(); }
 
 void check_filtered(const actionet::MatrixOperator& op, const arma::mat& dense, const std::string& name) {
@@ -454,6 +487,7 @@ int main() {
     test_orient_svd();
     test_perturbed_svd_orientation();
     test_halko_driver();
+    test_svd_request_validation();
     test_cache_transpose();
     test_right_filtered_operator();
 

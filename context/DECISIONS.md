@@ -154,6 +154,23 @@ This document records **deliberate architectural and operational decisions** for
 
 **Related:** `../../../context/DECISIONS.md`, "Halko oversampling is 10"; `tests/test_decomp_utils.cpp`.
 
+### SVD requests, breakdowns and cancellation (2026-12-25)
+
+**Decision:**
+
+- `runSVD`, `runSVD_InMemory`, `runSVD_Operator`, `reduceKernel` and `reduceKernel_Operator` throw `std::invalid_argument` when `k < 1` or a dimension is below 2 (`check_svd_request`), for both algorithms. A `k` above what the matrix allows is still clamped.
+- IRLB treats a new Lanczos vector as a breakdown when its norm is below `3e-13 * min(1, b_max)`, where `b_max` is the largest entry of the bidiagonal matrix so far.
+- IRLB and Halko call `cancellation_point()` before every product with the matrix, and the setup passes of reductions and corrections do so between passes. Backed solves stop after the pass they are in.
+- `perturbedSVD` throws `std::runtime_error` when its inner SVD fails.
+
+**Rationale:**
+
+- For `k < 1` or a single row, IRLB returned empty factors or a memory error, while Halko returned one component or threw.
+- The breakdown bound was an absolute 3e-13. On input scaled by 1e-14, IRLB broke down at every step, was 100% off and reported convergence. The bound is capped at the old value, so ordinary-scale solves are bitwise unchanged.
+- A solve can take minutes, and nothing in it checked the cancellation token.
+
+**Related:** `tests/test_decomp_utils.cpp`; `../../../tests/test_svd_robustness.py`, `../../../tests/test_parallel_safety.py`.
+
 ### One Halko driver and direct solves for reductions and corrections (2026-12-24)
 
 **Decision:**

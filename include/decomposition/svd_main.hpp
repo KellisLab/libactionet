@@ -67,17 +67,23 @@ namespace actionet {
         return out;
     }
 
+    /// @brief Reject a truncated SVD request that has no result.
+    ///
+    /// @throws std::invalid_argument if @p k is below 1 or either dimension is below 2.
+    void check_svd_request(arma::uword rows, arma::uword cols, int k, const char* label);
+
     /// @brief Compute truncated SVD of an in-memory matrix using the selected algorithm.
     ///
     /// @tparam T Dense or sparse matrix type.
     /// @param A Input matrix.
-    /// @param k Number of singular vectors/values.
+    /// @param k Number of singular vectors/values, at least 1; clamped to what the matrix allows.
     /// @param max_it Maximum iterations (0 = auto).
     /// @param seed Random seed.
     /// @param algorithm SVD algorithm code. Must be ALG_IRLB or ALG_HALKO.
     /// @param verbose Print progress messages.
     ///
     /// @return Structured SVD result {U (m×k), sigma (k), V (n×k)} with solver diagnostics.
+    /// @throws std::invalid_argument for an invalid request (check_svd_request).
     template <typename T>
     SVDResult runSVD_InMemory(const T& A, int k, int max_it = 0, int seed = 0, int algorithm = ALG_IRLB,
                               bool verbose = true);
@@ -101,13 +107,15 @@ namespace actionet {
     /// @c context/DECISIONS.md.
     ///
     /// @param op        Matrix operator representing an m × n matrix.
-    /// @param k         Number of singular vectors/values to compute.
+    /// @param k         Number of singular vectors/values to compute, at least 1; clamped to what
+    ///                  the matrix allows.
     /// @param max_it    Maximum iterations (0 = auto).
     /// @param seed      Random seed.
     /// @param algorithm SVD algorithm code. Must be ALG_IRLB or ALG_HALKO.
     /// @param verbose   Print progress messages if true.
     ///
     /// @return Structured SVD result {U (m×k), sigma (k), V (n×k)}.
+    /// @throws std::invalid_argument for an invalid request (check_svd_request).
     SVDResult runSVD_Operator(const MatrixOperator& op, int k, int max_it = 0, int seed = 0,
                               int algorithm = ALG_HALKO, bool verbose = true);
 

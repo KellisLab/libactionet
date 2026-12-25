@@ -11,6 +11,7 @@
 //   S_r is assembled from the left singular vectors U (cells x k), not V.
 
 #include "action/reduce_kernel.hpp"
+#include "core/parallel.hpp"
 #include "decomposition/right_filtered_operator.hpp"
 #include "decomposition/svd_main.hpp"
 #include <cmath>
@@ -107,6 +108,7 @@ namespace actionet {
             rhs.col(0) = a1;
             rhs.col(1).ones();
             arma::mat projected;
+            cancellation_point();
             S.matmat(rhs, projected);                          // cells x 2
             assemblePerturbationFromMeansAndProjection(a1, projected, n, A, B);
         }
@@ -198,6 +200,7 @@ namespace actionet {
             stdout_printf("Computing reduced ACTION kernel (operator):\n");
             FLUSH;
         }
+        check_svd_request(S.rows(), S.cols(), k, "reduceKernel_Operator");
 
         arma::mat A, B;
         computeKernelPerturbationTerms(S, A, B);

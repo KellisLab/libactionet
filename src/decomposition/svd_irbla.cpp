@@ -1,6 +1,7 @@
 // Singular value decomposition (SVD) algorithms
 // IRLB implementation.
 #include "decomposition/svd_irbla.hpp"
+#include "core/parallel.hpp"
 #include "utils_internal/utils_decomp.hpp"
 #include "blas_deps.hpp"
 #include <algorithm>
@@ -145,8 +146,13 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
         FLUSH;
     }
 
-    double eps = 3e-13;
     double tol = 1e-05, svtol = 1e-5;
+
+    // A new Lanczos vector shorter than this is a breakdown: only rounding error is left of it.
+    // The bound follows the largest entry of B, a lower bound of the largest singular value, so
+    // small-scale input doesn't break down at every step. It stays at 3e-13 for larger input.
+    double b_max = 0;
+    const auto is_breakdown = [&b_max](double norm) { return norm < 3e-13 * std::min(1.0, b_max); };
 
     // The basis cannot be wider than the smaller dimension.
     const int work = static_cast<int>(
@@ -155,6 +161,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
 
     std::int64_t n_matvec = 0;
     const auto apply = [&](char transpose, const double* x, double* out) {
+        cancellation_point();
         ++n_matvec;
         matvec(transpose, x, out);
     };
@@ -238,6 +245,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
         S = cblas_dnrm2(m, W + j * m_stride, inc);
         SS = 1.0 / S;
         cblas_dscal(m, SS, W + j * m_stride, inc);
+        b_max = std::max(b_max, S);
 
         /* The Lanczos process */
         while (j < work) {
@@ -250,8 +258,9 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
             if (j + 1 < work) {
                 R_F = cblas_dnrm2(n, F, inc);
                 R = 1.0 / R_F;
+                b_max = std::max(b_max, R_F);
 
-                if (R_F < eps) {
+                if (is_breakdown(R_F)) {
                     fill_standard_normal(F, n, engine);
 
                     irlb_orthog(V, F, T, n, j + 1, 1);
@@ -274,8 +283,9 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
                 irlb_orthog(W, W + (j + 1) * m_stride, T, m, j + 1, 1);
                 S = cblas_dnrm2(m, W + (j + 1) * m_stride, inc);
                 SS = 1.0 / S;
+                b_max = std::max(b_max, S);
 
-                if (S < eps) {
+                if (is_breakdown(S)) {
                     fill_standard_normal(W + (j + 1) * m_stride, m, engine);
 
                     irlb_orthog(W, W + (j + 1) * m_stride, T, m, j + 1, 1);
@@ -304,7 +314,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
         R = 1.0 / R_F;
         cblas_dscal(n, R, F, inc);
 
-        if (R_F < eps)
+        if (is_breakdown(R_F))
             R_F = 0;
 
         for (jj = 0; jj < j; ++jj) {

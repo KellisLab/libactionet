@@ -5,6 +5,7 @@
 #include "utils_internal/utils_decomp.hpp"
 #include <sstream>
 #include <stdexcept>
+#include <string>
 
 namespace actionet {
     namespace {
@@ -34,8 +35,20 @@ namespace actionet {
         }
     } // anonymous namespace
 
+    void check_svd_request(arma::uword rows, arma::uword cols, int k, const char* label) {
+        if (k < 1) {
+            throw std::invalid_argument(std::string(label) + ": the number of components must be at least 1, got "
+                                        + std::to_string(k));
+        }
+        if (rows < 2 || cols < 2) {
+            throw std::invalid_argument(std::string(label) + ": both matrix dimensions must be at least 2, got "
+                                        + std::to_string(rows) + " x " + std::to_string(cols));
+        }
+    }
+
     template <typename T>
     SVDResult runSVD_InMemory(const T& A, int k, int max_it, int seed, const int algorithm, bool verbose) {
+        check_svd_request(A.n_rows, A.n_cols, k, "runSVD");
         if (max_it < 1) {
             max_it = default_max_it(algorithm);
         }
@@ -70,6 +83,7 @@ namespace actionet {
                                                          bool verbose);
 
     SVDResult runSVD_Operator(const MatrixOperator& op, int k, int max_it, int seed, int algorithm, bool verbose) {
+        check_svd_request(op.rows(), op.cols(), k, "runSVD_Operator");
         if (max_it < 1) {
             max_it = default_max_it(algorithm);
         }
@@ -158,7 +172,9 @@ namespace actionet {
 
         arma::vec sigma_p;
         arma::mat U_p, V_p;
-        arma::svd(U_p, sigma_p, V_p, K);
+        if (!arma::svd(U_p, sigma_p, V_p, K)) {
+            throw std::runtime_error("perturbedSVD: SVD of the update matrix failed; the inputs may contain NaN or Inf");
+        }
 
         // Expand back to feature/sample space.
         //   - Large c:  Two narrow GEMMs `U·U_p_top + P·U_p_bot` (avoids the

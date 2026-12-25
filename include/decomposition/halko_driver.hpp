@@ -13,13 +13,15 @@
 //   void A(const Block& X, Block& Y);                      Y = A X
 //   void At(const Block& X, Block& Y);                     Y = A' X
 //   void AtA(const Block& P, Block& Y, Block& Z);          Y = A P, Z = A' Y
-//   void orthonormalize(Block& Y);                         Y <- Q, Y = Q R, diag(R) > 0
+//   bool orthonormalize(Block& Y);                         Y <- Q, Y = Q R, diag(R) > 0;
+//       true when the fallback for ill-conditioned blocks was used (reported if verbose).
 //   bool unscale(const Block& Q, const Block& Y, Block& Z);
 //       Given Y = Q R, Z <- Z R^-1.  False (Z untouched) when R is too ill-conditioned.
 //   arma::mat expand(Block&& Q, const arma::mat& small);   Q * small
 #ifndef ACTIONET_HALKO_DRIVER_HPP
 #define ACTIONET_HALKO_DRIVER_HPP
 
+#include "core/parallel.hpp"
 #include "decomposition/matrix_operator.hpp"
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
@@ -61,7 +63,7 @@ namespace actionet {
         void At(const Block& X, Block& Y) { op_->rmatmat(X, Y); }
         void AtA(const Block& P, Block& Y, Block& Z) { op_->normal_matmat(P, Y, Z); }
 
-        void orthonormalize(Block& Y) { actionet::orthonormalize(Y); }
+        bool orthonormalize(Block& Y) { return actionet::orthonormalize(Y); }
         bool unscale(const Block& Q, const Block& Y, Block& Z) {
             return right_solve_triangular(Z, arma::trimatu(Q.t() * Y));
         }
@@ -81,6 +83,8 @@ namespace actionet {
     /// The sketch has min(k + oversample, rows, cols) columns.  k is clamped to
     /// [1, min(rows, cols) - 2], or to min(rows, cols) - oversample when oversample < 2, so a
     /// small matrix narrows the sketch rather than the result.
+    ///
+    /// Cancellation is checked before every product.
     ///
     /// @throws std::invalid_argument if either dimension is below 2.
     template <class Backend>
@@ -112,6 +116,13 @@ namespace actionet {
             }
         };
 
+        int n_fallbacks = 0;
+        const auto orthonormalize = [&](Block& Y) { n_fallbacks += be.orthonormalize(Y) ? 1 : 0; };
+        const auto apply_AtA = [&](const Block& X, Block& Y, Block& Z) {
+            cancellation_point();
+            be.AtA(X, Y, Z);
+        };
+
         // Q: orthonormal basis of the range (row space if `transposed`); W: the other side's
         // product with it (A' Q, or A Q if `transposed`).
         const bool transposed = !opt.fused_power && m < n;
@@ -122,32 +133,37 @@ namespace actionet {
         if (opt.fused_power) {
             Block P = be.upload(randNorm(n, l, opt.seed));
             Block Y;
-            be.AtA(P, Y, W);
+            apply_AtA(P, Y, W);
             for (int it = 1; it <= iters; ++it) {
                 progress(it);
                 std::swap(P, W);
-                be.orthonormalize(P);
-                be.AtA(P, Y, W);
+                orthonormalize(P);
+                apply_AtA(P, Y, W);
             }
             // W = A' Y and Y = Q R, so A' Q = W R^-1 needs no further pass.
             Q = Y;
-            be.orthonormalize(Q);
+            orthonormalize(Q);
             if (!be.unscale(Q, Y, W)) {
+                cancellation_point();
                 be.At(Q, W);
                 out.diagnostics.n_matvec += l;
             }
         } else {
-            const auto to_range = [&](const Block& X, Block& Y) { transposed ? be.At(X, Y) : be.A(X, Y); };
-            const auto from_range = [&](const Block& X, Block& Y) { transposed ? be.A(X, Y) : be.At(X, Y); };
+            const auto apply = [&](bool transpose, const Block& X, Block& Y) {
+                cancellation_point();
+                transpose ? be.At(X, Y) : be.A(X, Y);
+            };
+            const auto to_range = [&](const Block& X, Block& Y) { apply(transposed, X, Y); };
+            const auto from_range = [&](const Block& X, Block& Y) { apply(!transposed, X, Y); };
 
             to_range(be.upload(randNorm(transposed ? m : n, l, opt.seed)), Q);
-            be.orthonormalize(Q);
+            orthonormalize(Q);
             for (int it = 1; it <= iters; ++it) {
                 progress(it);
                 from_range(Q, W);
-                be.orthonormalize(W);
+                orthonormalize(W);
                 to_range(W, Q);
-                be.orthonormalize(Q);
+                orthonormalize(Q);
             }
             from_range(Q, W);
         }
@@ -171,7 +187,7 @@ namespace actionet {
         out.sigma = sigma.head(k);
 
         if (opt.verbose) {
-            stderr_printf("\n");
+            stderr_printf("\n\tHouseholder QR fallbacks: %d\n", n_fallbacks);
             FLUSH;
         }
         orient_svd(out.U, out.V);

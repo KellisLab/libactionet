@@ -1,4 +1,5 @@
 #include "decomposition/orthogonalization.hpp"
+#include "core/parallel.hpp"
 #include "decomposition/matrix_operator.hpp"
 #include "decomposition/right_filtered_operator.hpp"
 #include "decomposition/svd_main.hpp"
@@ -180,6 +181,7 @@ namespace {
         const arma::uword p = C_prior.n_cols;
         const arma::uword q = Z.n_cols;
 
+        actionet::cancellation_point();
         // One pass: S Z, plus S times a combination of the stored history to check it.
         const arma::vec w = history_weights_(reduction.B);
         arma::mat B_new;
