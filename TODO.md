@@ -43,6 +43,8 @@
   * R results therefore keep the truncation error that Python no longer has: the last kernel component, and about one trailing component per removed direction, are unreliable. R and Python reductions of the same data now differ.
   * To opt in, call `reduceKernel_Operator`, `orthogonalizeBatchEffect_Operator` / `orthogonalizeBatchEffect_Labels` and `orthogonalizeBasal_Operator` over a `SparseMatrixOperator` or `DenseMatrixOperator`. Corrections then cost a full SVD, need `(svd_alg, max_it, seed)` arguments in R, and raise an R error if the reduction came from another matrix. This changes R output, so note it in NEWS and regenerate references.
   * Halko now throws `std::invalid_argument` when a matrix dimension is below 2.
+* `actionet-r` after bumping this submodule past the Halko oversampling change (2026-12-25; see `context/DECISIONS.md` "Halko oversampling is 10"):
+  * Halko results change (T3): `C_runSVDSparse` / `C_runSVDDense` with `algorithm = 1` and `C_reduceKernelSparse` / `C_reduceKernelDense` with `svd_alg = 1`. They are more accurate and take about 22% longer. Regenerate R references that include Halko, together with the P4 slice A ones. IRLB results are unchanged.
 
 ## Secondary
 * Compile to Windows x86

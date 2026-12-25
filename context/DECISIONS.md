@@ -144,6 +144,16 @@ This document records **deliberate architectural and operational decisions** for
 - Python-front-end decision record and benchmark: `../../../context/DECISIONS.md`; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md` (P4.2).
 - `tests/test_index_overflow.cpp`; `../../../tests/test_svd_robustness.py`.
 
+### Halko oversampling is 10 (2026-12-25)
+
+**Decision:** `HalkoOptions::oversample` is 10 (was 2), so the sketch has `min(k + 10, m, n)` columns. `k` is still limited to `min(m, n) - 2`: a small matrix narrows the sketch, not the result. The default stays at 5 power iterations.
+
+**Rationale:** the worst singular value's error at `k = 30` falls from 5.5-9.9% to 1.8-6.6%, for about 22% more time in memory and 4-5% on backed data.
+
+**Effect:** every Halko result changes (T3), including the field-returning functions R calls. IRLB is bitwise unchanged. R follow-ups are in `TODO.md`.
+
+**Related:** `../../../context/DECISIONS.md`, "Halko oversampling is 10"; `tests/test_decomp_utils.cpp`.
+
 ### One Halko driver and direct solves for reductions and corrections (2026-12-24)
 
 **Decision:**
