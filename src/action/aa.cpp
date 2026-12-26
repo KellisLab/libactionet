@@ -7,6 +7,8 @@
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
+#include <limits>
+
 namespace actionet {
 
     namespace small_dense = utils_internal::small_dense;
@@ -152,7 +154,10 @@ namespace actionet {
                 double delta_RSS = std::abs(RSS - old_RSS) / A_norm;
                 old_RSS = RSS;
 
-                if (delta_RSS < tol)
+                // Relative changes are resolved to about epsilon. A smaller tolerance could only be
+                // met when two rounded norms happen to be equal, so it means "run max_it
+                // iterations", which may end early only if they would all repeat this one.
+                if (tol < std::numeric_limits<double>::epsilon() ? ws.delta.is_zero() : delta_RSS < tol)
                     break;
             }
 
