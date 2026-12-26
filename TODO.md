@@ -54,6 +54,10 @@
   * IRLB and Halko check for cancellation before every product, so a `CancellationScope` (P3 item above) also covers SVD and kernel reduction.
 * `actionet-r` after bumping past P5 (ACTION, 2026-12-25):
   * **Breaking for files written by Python:** reduction parameters, `sigma` included, are now in `uns[["<slot>_reduction_params"]]`, and `uns[["action_params"]]` holds `run_action`'s parameters. R reads and writes `<slot>_params$sigma` (`r_reduction.R`, `batch_correct.R`, `utils_anndata_adapter.R`). Adopt the new name, and fall back to the old one only if that entry contains `sigma`. Python reads files written by R through the same fallback.
+  * `runACTION` lowers `k_max` to `min(dim(S_r))`, and to the rank SPA finds. Results change only for `k_max > ncol(S_r)` (T3), where the extra levels started from rounding noise. `actionet::runACTION_internal` returns the range that was run, so R can warn as Python does. If the range is empty, R gets an error.
+  * `runACTION` and `C_mergeArchetypes` honor `thread_no` in the merge regression; it used all threads. An all-pruned run is an R error instead of undefined behavior, and an archetype with a constant H row no longer switches specificity pruning off.
+  * `runSimplexRegression` and `runACTION` raise an R error when the active-set solver runs out of space, which happens for entries of about 100 and above. They used to write past the buffers. R's `runACTION` normalizes by default, so only `prenormalize = FALSE` on unscaled data is affected.
+  * Shims kept for R: `runACTION(cells x d, ...)` with field output over `runACTION_internal(d x cells, ACTIONOptions, ExecutionPolicy)`, and `mergeArchetypes(..., int thread_no)` over the `ExecutionPolicy` overload.
 
 ## Secondary
 * Compile to Windows x86

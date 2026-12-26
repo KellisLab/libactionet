@@ -3,27 +3,55 @@
 #define ACTIONET_ACTION_MAIN_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
 
 // Exported
 namespace actionet {
-    /// @brief Run ACTION decomposition with pruning and merging.
+    /// @brief Parameters of <code>runACTION_internal()</code>.
+    struct ACTIONOptions {
+        int k_min = 2;                  ///< Minimum number of archetypes; values below 2 are raised to 2.
+        int k_max = 30;                 ///< Maximum number of archetypes, or -1. Clamped as in decompACTION().
+        int max_it = 100;               ///< Maximum number of iterations for AA.
+        double tol = 1e-6;              ///< Convergence tolerance for AA.
+        double spec_th = -3;            ///< Specificity threshold (z-score) for pruning.
+        int min_obs = 3;                ///< Minimum observations per archetype.
+        bool return_c_matrices = true;  ///< Keep C_stacked and C_merged in the result.
+    };
+
+    /// @brief Result of <code>runACTION_internal()</code>, in the core's orientation.
     ///
-    /// AnnData-native orientation contract (Plan 02):
-    ///   Input  S_r: cells × k  (obs × archetypes-dim; was k × cells).
-    ///   Output field(5):
-    ///     (0) H_stacked: cells × archetypes  (was archetypes × cells)
-    ///     (1) C_stacked: cells × archetypes  (unchanged)
-    ///     (2) H_merged:  cells × archetypes  (was archetypes × cells)
-    ///     (3) C_merged:  cells × archetypes  (unchanged)
-    ///     (4) assigned_archetypes: (cells,)  (unchanged)
+    /// The column-major buffer of an archetypes x cells matrix is also the row-major
+    /// buffer of its transpose, so a front-end can hand out H as cells x archetypes
+    /// without a copy.
+    struct ACTIONResult {
+        int k_min = 0;                   ///< The k-range that was run, after clamping.
+        int k_max = 0;
+        arma::mat H_stacked;             ///< Retained archetypes x cells; each cell sums to 1.
+        arma::mat C_stacked;             ///< Cells x retained archetypes; empty unless requested.
+        arma::mat H_merged;              ///< Merged archetypes x cells.
+        arma::mat C_merged;              ///< Cells x merged archetypes; empty unless requested.
+        arma::uvec assigned_archetypes;  ///< Merged archetype of each cell, 0-based.
+    };
+
+    /// @brief ACTION decomposition with pruning and merging.
     ///
-    /// Internally the pipeline transposes S_r to k × cells before passing it
-    /// to the column-oriented SPA/AA/simplex routines, then transposes the H
-    /// outputs back to cells × archetypes before returning.
+    /// @param S_r_dxn Reduced matrix, <em>dimensions</em> x <em>cells</em>. Only read, so it
+    ///                may alias a front-end's buffer.
+    /// @param opt Parameters.
+    /// @param pol Threads and cancellation.
     ///
-    /// @param S_r Reduced input matrix (cells × k).
+    /// @throws std::invalid_argument if the clamped k-range is empty or every archetype is
+    ///         pruned.
+    ACTIONResult runACTION_internal(const arma::mat& S_r_dxn, const ACTIONOptions& opt,
+                                    const ExecutionPolicy& pol = {});
+
+    /// @brief ACTION for cells x dimensions input, with field output. Kept for
+    /// <code>actionet-r</code>; it transposes the input and both H matrices.
+    ///
+    /// @param S_r Reduced input matrix (cells x dimensions).
     /// @param k_min Minimum number of archetypes (>= 2).
-    /// @param k_max Maximum number of archetypes (<= <code>S_r.n_rows</code>).
+    /// @param k_max Maximum number of archetypes. Values above <code>S_r.n_cols</code> or
+    ///              <code>S_r.n_rows</code> are lowered to the smaller of the two.
     /// @param max_it Maximum number of iterations for AA.
     /// @param tol Convergence tolerance for AA.
     /// @param spec_th Specificity threshold (z-score) for pruning.
@@ -33,7 +61,8 @@ namespace actionet {
     /// in the output field. If false, slots (1) and (3) are returned as empty
     /// matrices while preserving field indices.
     ///
-    /// @return Field of matrices containing stacked and merged C/H results.
+    /// @return Field(5), every matrix cells x archetypes: (0) H_stacked, (1) C_stacked,
+    /// (2) H_merged, (3) C_merged, (4) assigned_archetypes (one column).
     arma::field<arma::mat> runACTION(const arma::mat& S_r, int k_min, int k_max, int max_it = 100, double tol = 1e-6,
                                      double spec_th = -3, int min_obs = 3, int thread_no = 0,
                                      bool return_c_matrices = true);

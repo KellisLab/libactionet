@@ -3,6 +3,7 @@
 #define ACTIONET_ACTION_DECOMP_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
 
 #include <vector>
 
@@ -12,13 +13,15 @@ namespace actionet {
     /// @brief Stores the output of <code>decompACTION()</code>.
     ///
     /// Contains the following members:
-    /// - <b>selected_cols</b>: Selected columns from <code>runSPA()</code> for each k.
+    /// - <b>selected_cols</b>: For each k, the k columns <code>runSPA()</code> selects. SPA is
+    ///   greedy, so they are the first k of its selection at k_max.
     /// - <b>C_stacked</b>: All per-k C matrices column-stacked into a single dense matrix
     ///   (n_cells x T, where T = sum(k_min..k_max)).
     /// - <b>H_stacked</b>: All per-k H matrices row-stacked into a single dense matrix
     ///   (T x n_cells).
     /// - <b>k_min</b>, <b>k_max</b>: The k-range actually decomposed, after clamping the
-    ///   requested range to [2, <code>S_r.n_cols</code>].
+    ///   requested range to [2, min(<code>S_r.n_rows</code>, <code>S_r.n_cols</code>)] and
+    ///   to the number of columns SPA can select.
     /// - <b>col_offset</b>: Size <code>k_max + 1</code>. For k in [k_min, k_max],
     ///   <code>col_offset[k]</code> is the first column of level k's block in
     ///   <b>C_stacked</b> and the first row of its block in <b>H_stacked</b>.
@@ -37,14 +40,20 @@ namespace actionet {
     ///            orientation used throughout the ACTION decomposition; Python bindings
     ///            transpose at the boundary (see <code>wp_action.cpp</code>).
     /// @param k_min Minimum number of archetypes. Values below 2 are raised to 2.
-    /// @param k_max Maximum number of archetypes. -1 selects <code>S_r.n_cols</code>; larger
-    ///              values are lowered to <code>S_r.n_cols</code>.
+    /// @param k_max Maximum number of archetypes. -1 selects the largest possible value, the
+    ///              smaller dimension of <code>S_r</code>; larger values are lowered to it.
+    ///              Past the rank of <code>S_r</code>, SPA would select from rounding noise.
     /// @param max_it Maximum number of iterations for AA.
     /// @param tol Convergence tolerance for AA.
-    /// @param thread_no Number of CPU threads (0 = auto).
+    /// @param pol Threads (one level per thread at a time) and cancellation.
     ///
     /// @return <code>ResACTION</code> with SPA selections, pre-stacked C/H matrices, and the
     ///         clamped k-range with its per-k block offsets.
+    /// @throws std::invalid_argument if the clamped k-range is empty.
+    ResACTION
+        decompACTION(const arma::mat& S_r, int k_min, int k_max, int max_it, double tol, const ExecutionPolicy& pol);
+
+    /// @brief The same with a thread count (0 = auto).
     ResACTION
         decompACTION(const arma::mat& S_r, int k_min, int k_max, int max_it = 100, double tol = 1e-16,
                   int thread_no = 0);

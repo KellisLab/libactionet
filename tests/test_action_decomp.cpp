@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -92,6 +93,33 @@ void test_clamped_range() {
     report(failure.empty(), "an in-range request is reported unchanged", failure);
 }
 
+void test_clamp_to_rank() {
+    const arma::uword n_cells = 40;
+    const arma::mat S_r = reduced_input(6, n_cells, 12);
+    for (int k_max : {-1, 6, 7, 40, 100}) {
+        const std::string failure =
+            check_layout(actionet::decompACTION(S_r, 2, k_max, 5, 1e-16, 2), 2, 6, n_cells);
+        report(failure.empty(), "k_max = " + std::to_string(k_max) + " with 6 dimensions runs 2..6", failure);
+    }
+
+    // Cells are multiples of 3 basis vectors, so the residual is exactly 0 after 3 picks.
+    arma::mat low_rank(6, n_cells, arma::fill::zeros);
+    for (arma::uword j = 0; j < n_cells; ++j) low_rank(j % 3, j) = 1.0 + 0.01 * static_cast<double>(j);
+    const std::string failure =
+        check_layout(actionet::decompACTION(low_rank, 2, 6, 5, 1e-16, 2), 2, 3, n_cells);
+    report(failure.empty(), "an exhausted residual lowers k_max to the rank", failure);
+
+    for (const arma::mat* input : {&S_r, static_cast<const arma::mat*>(&low_rank)}) {
+        bool threw = false;
+        try {
+            actionet::decompACTION(*input, 7, 9, 5, 1e-16, 1);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        report(threw, "k_min above the clamped k_max throws");
+    }
+}
+
 // Each level must equal SPA + AA run on its own, so neither the descending
 // dynamic schedule nor the thread count can change the stacked outputs.
 void test_levels_match_standalone() {
@@ -137,6 +165,7 @@ int main() {
     std::fprintf(stderr, "Running decompACTION tests\n");
 
     test_clamped_range();
+    test_clamp_to_rank();
     test_levels_match_standalone();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
