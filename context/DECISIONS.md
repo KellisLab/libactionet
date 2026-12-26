@@ -271,10 +271,12 @@ This document records **deliberate architectural and operational decisions** for
 
 - `solve_aa` forms `R H'`, `H H'` and `|R|^2` once per iteration over fixed blocks of
   cells (`cross_products`). The archetypes' moves `delta` then update them in O(d k).
-- `share_blocks` (`core/parallel.hpp`) runs blocks of a guarded loop's body as OpenMP
-  tasks. Threads that have reached the end of the region run them while they wait at its
-  barrier, so no nested team is needed. The cancellation owner joins them
-  (`Worker::finish(false)`) and polls before each block.
+- `share_blocks` (`core/parallel.hpp`) offers blocks of a guarded loop's body to threads of
+  the team that have run out of iterations and wait in `Worker::finish(true)`. There is no
+  nested team, and every waiting thread, the cancellation owner included, keeps polling.
+- It does not use OpenMP tasks. The first version did: libgomp runs a `taskloop` on one
+  thread once more than 64 tasks per thread are queued, so large inputs were not shared,
+  and an owner waiting at the region's barrier could not poll for Ctrl-C.
 - A tolerance below machine epsilon stops AA only when `delta` is exactly 0.
 - `row_correlations` replaces `arma::cor` in `collectArchetypes`.
 - C is sparse inside ACTION: `AAJob` returns `SparseColumn`s, and `decomposeLevels` and the

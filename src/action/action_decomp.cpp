@@ -92,8 +92,8 @@ namespace actionet {
             for (int kk = 0; kk < k_tot; kk++) {
                 worker.run([&] { run_level(kk); });
             }
-            worker.finish(/*keep_polling=*/!share);
-        } // idle threads run the blocks that share_blocks() hands out while they wait here
+            worker.finish(/*help=*/share);
+        }
         guard.rethrow();
         trace.C_stacked = to_sp_mat(C_columns, S_r.n_cols);
 

@@ -432,7 +432,7 @@ void run_shared(int threads, int jobs, std::ptrdiff_t blocks, const ExecutionPol
         for (int job = 0; job < jobs; ++job) {
             worker.run([&] { actionet::share_blocks(blocks, true, [&](std::ptrdiff_t b) { block(job, b); }); });
         }
-        worker.finish(/*keep_polling=*/false);
+        worker.finish(/*help=*/true);
     }
     guard.rethrow();
 }
@@ -454,6 +454,66 @@ void test_share_blocks() {
         report(once, "share_blocks runs every block once on " + std::to_string(threads) + " threads");
         report(n_used > std::min(threads, jobs) || threads == 1,
                "threads without a job help (" + std::to_string(n_used) + " of " + std::to_string(threads) + " worked)");
+    }
+
+    // More blocks than libgomp shares as tasks (64 per thread), handed out by thread 1, so that
+    // the token's owner (thread 0) can only help.
+    const auto run_on_thread_1 = [](const ExecutionPolicy& policy, std::ptrdiff_t blocks, auto&& block) {
+        ParallelGuard guard(policy);
+        #pragma omp parallel num_threads(4)
+        {
+            ParallelGuard::Worker worker(guard);
+            if (omp_get_thread_num() == 1) worker.run([&] { actionet::share_blocks(blocks, true, block); });
+            worker.finish(/*help=*/true);
+        }
+        guard.rethrow();
+    };
+    {
+        std::vector<std::atomic<int>> runs(3000);
+        std::vector<std::atomic<int>> used(4);
+        run_on_thread_1(pol, 3000, [&](std::ptrdiff_t b) {
+            ++runs[b];
+            ++used[omp_get_thread_num()];
+            spin_for(std::chrono::microseconds(100));
+        });
+        const bool once = std::all_of(runs.begin(), runs.end(), [](const std::atomic<int>& r) { return r == 1; });
+        const auto n_used = std::count_if(used.begin(), used.end(), [](const std::atomic<int>& u) { return u > 0; });
+        report(once && n_used == 4, "3000 blocks run once each, shared by 4 threads", std::to_string(n_used) + " worked");
+    }
+    for (bool in_blocks : {true, false}) {
+        const auto start = Clock::now();
+        CancellationToken token([&] { return ms_between(start, Clock::now()) > 100; }, milliseconds(20));
+        ExecutionPolicy cancellable;
+        cancellable.cancel = &token;
+        bool cancelled = false;
+        try {
+            if (in_blocks) {
+                run_on_thread_1(cancellable, 100000, [](std::ptrdiff_t) { spin_for(std::chrono::microseconds(200)); });
+            } else {
+                // Serial work between shared calls: the idle owner must still poll.
+                ParallelGuard guard(cancellable);
+                #pragma omp parallel num_threads(4)
+                {
+                    ParallelGuard::Worker worker(guard);
+                    if (omp_get_thread_num() == 1) {
+                        worker.run([&] {
+                            for (int i = 0; i < 100000; ++i) {
+                                spin_for(std::chrono::microseconds(200));
+                                cancellation_point();
+                            }
+                        });
+                    }
+                    worker.finish(/*help=*/true);
+                }
+                guard.rethrow();
+            }
+        } catch (const Cancelled&) {
+            cancelled = true;
+        }
+        const long long ms = ms_between(start, Clock::now());
+        report(cancelled && ms < 1000,
+               std::string("an owner without a job of its own cancels ") + (in_blocks ? "shared blocks" : "serial work"),
+               "after " + std::to_string(ms) + " ms");
     }
 
     for (int threads : {1, 6}) {

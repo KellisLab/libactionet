@@ -13,9 +13,13 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace actionet {
 
@@ -97,6 +101,91 @@ public:
 private:
     int prev_;
 };
+
+// One share_blocks() call.  Lives on the caller's stack.
+struct SharedBlocks {
+    std::ptrdiff_t n_blocks = 0;
+    void* body = nullptr;
+    void (*call)(void* body, std::ptrdiff_t block) = nullptr;
+    const CancellationToken* token = nullptr;
+    std::atomic<std::ptrdiff_t> next{0};
+    std::atomic<int> helpers{0};
+    std::atomic<bool> stop{false};
+    std::exception_ptr error;  // written by the thread that sets stop
+
+    std::ptrdiff_t remaining() const noexcept {
+        return stop.load(std::memory_order_relaxed) ? 0 : n_blocks - next.load(std::memory_order_relaxed);
+    }
+
+    // Takes blocks until none are left, on the caller and on every helper.
+    void run() noexcept {
+        while (!stop.load(std::memory_order_relaxed)) {
+            try {
+                if (token != nullptr) {
+                    token->poll_if_owner();
+                    if (token->requested()) return;
+                }
+                const std::ptrdiff_t block = next.fetch_add(1, std::memory_order_relaxed);
+                if (block >= n_blocks) return;
+                call(body, block);
+            } catch (...) {
+                if (!stop.exchange(true, std::memory_order_acq_rel)) error = std::current_exception();
+            }
+        }
+    }
+};
+
+// The share_blocks() calls of one parallel region that idle threads can help with.
+class ShareBoard {
+public:
+    void open(SharedBlocks& work) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        works_.push_back(&work);
+        n_open_.store(static_cast<int>(works_.size()), std::memory_order_release);
+    }
+
+    // Withdraws work and waits for its helpers, each at most one block from done.
+    void close(SharedBlocks& work) noexcept {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            works_.erase(std::find(works_.begin(), works_.end(), &work));
+            n_open_.store(static_cast<int>(works_.size()), std::memory_order_release);
+        }
+        while (work.helpers.load(std::memory_order_acquire) > 0) std::this_thread::yield();
+    }
+
+    // Helps the call with the most blocks left.  False if there was nothing to do.
+    bool help() noexcept {
+        if (n_open_.load(std::memory_order_acquire) == 0) return false;
+        SharedBlocks* work = nullptr;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            std::ptrdiff_t most = 0;
+            for (SharedBlocks* w : works_) {
+                if (w->remaining() > most) {
+                    most = w->remaining();
+                    work = w;
+                }
+            }
+            if (work == nullptr) return false;
+            work->helpers.fetch_add(1, std::memory_order_relaxed);  // under the lock: close() then waits
+        }
+        work->run();
+        work->helpers.fetch_sub(1, std::memory_order_release);
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<SharedBlocks*> works_;
+    std::atomic<int> n_open_{0};
+};
+
+// Board of the guarded region this thread works in, or nullptr.
+inline ShareBoard*& current_board_() noexcept {
+    static thread_local ShareBoard* board = nullptr;
+    return board;
+}
 } // namespace detail
 
 // Thread-local bridge into entry points that do not take an ExecutionPolicy
@@ -197,6 +286,7 @@ private:
     std::atomic<bool> has_error_{false};
     std::atomic<int> finished_{0};
     std::exception_ptr error_;
+    detail::ShareBoard board_;
 };
 
 // Installs the guard's token on this thread for the worker's lifetime and
@@ -205,9 +295,15 @@ class ParallelGuard::Worker {
 public:
     explicit Worker(ParallelGuard& guard) noexcept
         : guard_(guard), scope_(guard.token_), level_(detail::omp_level_()),
-          team_(detail::omp_team_size_()), owner_(guard.token_ != nullptr && guard.token_->polls_here()) {}
+          team_(detail::omp_team_size_()), owner_(guard.token_ != nullptr && guard.token_->polls_here()),
+          prev_board_(detail::current_board_()) {
+        detail::current_board_() = team_ > 1 ? &guard.board_ : nullptr;
+    }
 
-    ~Worker() { finish(); }
+    ~Worker() {
+        finish();
+        detail::current_board_() = prev_board_;
+    }
 
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
@@ -228,21 +324,29 @@ public:
 
     // Marks this thread done.  The owner thread keeps polling until the rest of
     // the team is done or the guard stops, so cancellation stays responsive
-    // after its own share of the iterations.  Pass keep_polling = false when the
-    // bodies use share_blocks(): the owner then goes on to the region's end like
-    // the other threads, runs their tasks there, and polls before each one.
-    void finish(bool keep_polling = true) noexcept {
+    // after its own share of the iterations.  With help, every thread stays, and runs
+    // blocks of the share_blocks() calls of the bodies still running.
+    void finish(bool help = false) noexcept {
         if (finished_) return;
         finished_ = true;
         guard_.finished_.fetch_add(1, std::memory_order_acq_rel);
-        if (!owner_ || !keep_polling) return;
+        if (!owner_ && !help) return;
 
-        const auto spin_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+        auto spin_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
         while (guard_.finished_.load(std::memory_order_acquire) < team_ && !guard_.stopped()) {
-            try {
-                guard_.cancel_requested();
-            } catch (...) {
-                guard_.capture(std::current_exception());
+            if (owner_) {
+                try {
+                    guard_.cancel_requested();
+                } catch (...) {
+                    guard_.capture(std::current_exception());
+                }
+            }
+            if (help) {
+                const detail::GuardedLevelScope guarded(level_);  // blocks may throw: run() captures it
+                if (guard_.board_.help()) {
+                    spin_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                    continue;
+                }
             }
             if (std::chrono::steady_clock::now() < spin_until) {
                 std::this_thread::yield();
@@ -259,6 +363,7 @@ private:
     int team_;
     bool owner_;
     bool finished_ = false;
+    detail::ShareBoard* prev_board_;
 };
 
 struct Schedule {
@@ -303,44 +408,37 @@ void parallel_for_safe(std::ptrdiff_t begin, std::ptrdiff_t end, const Execution
     guard.rethrow();
 }
 
-// Body: void(std::ptrdiff_t block).  For use inside the body of a guarded loop:
-// runs the blocks as OpenMP tasks, which threads of the team that have reached the
-// end of the parallel region help with, and returns when all are done.  While every
-// thread is busy, the caller simply runs its own blocks.  No nested team is created.
+// Body: void(std::ptrdiff_t block).  For use inside the body of a guarded loop: runs
+// blocks 0, ..., n_blocks - 1, with the help of threads of the team that are in
+// Worker::finish(true), and returns when all are done.  While every thread is busy, the
+// caller simply runs its own blocks.  No nested team is created.  OpenMP tasks are not
+// used on purpose: libgomp runs a taskloop on one thread once more than 64 tasks per
+// thread are queued, and threads waiting for tasks cannot poll for cancellation.
 //
 // Blocks must be independent, and may index per-thread scratch with
-// omp_get_thread_num(): a thread waiting here only runs blocks of this call.
-// The first exception, or Cancelled, is thrown in the caller.
+// omp_get_thread_num(): a thread works on one call at a time.  The first exception, or
+// Cancelled, is thrown in the caller.
 template <class Body>
 void share_blocks(std::ptrdiff_t n_blocks, bool share, Body&& body) {
-    if (!share || n_blocks < 2 || detail::omp_team_size_() < 2) {
+    detail::ShareBoard* board = detail::current_board_();
+    if (!share || n_blocks < 2 || board == nullptr) {
         for (std::ptrdiff_t block = 0; block < n_blocks; ++block) {
             cancellation_point();
             body(block);
         }
         return;
     }
-    const CancellationToken* token = detail::current_token_();
-    std::atomic<bool> stop{false};
-    std::exception_ptr error;
-    #pragma omp taskloop grainsize(1) default(shared)
-    for (std::ptrdiff_t block = 0; block < n_blocks; ++block) {
-        if (stop.load(std::memory_order_relaxed)) continue;
-        try {
-            if (token != nullptr) {
-                token->poll_if_owner();
-                if (token->requested()) {
-                    stop.store(true, std::memory_order_relaxed);
-                    continue;
-                }
-            }
-            body(block);
-        } catch (...) {
-            if (!stop.exchange(true, std::memory_order_acq_rel)) error = std::current_exception();
-        }
-    }
-    if (error) std::rethrow_exception(error);
-    if (token != nullptr && token->requested()) throw Cancelled();
+    using Fn = std::remove_reference_t<Body>;
+    detail::SharedBlocks work;
+    work.n_blocks = n_blocks;
+    work.body = const_cast<void*>(static_cast<const void*>(std::addressof(body)));
+    work.call = [](void* fn, std::ptrdiff_t block) { (*static_cast<Fn*>(fn))(block); };
+    work.token = detail::current_token_();
+    board->open(work);
+    work.run();
+    board->close(work);  // no helper touches work after this
+    if (work.error) std::rethrow_exception(work.error);
+    if (work.token != nullptr && work.token->requested()) throw Cancelled();
 }
 
 } // namespace actionet
