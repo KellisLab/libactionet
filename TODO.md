@@ -57,6 +57,7 @@
   * `runACTION` lowers `k_max` to `min(dim(S_r))`, and to the rank SPA finds. Results change only for `k_max > ncol(S_r)` (T3), where the extra levels started from rounding noise. `actionet::runACTION_internal` returns the range that was run, so R can warn as Python does. If the range is empty, R gets an error.
   * `runACTION` and `C_mergeArchetypes` honor `thread_no` in the merge regression; it used all threads. An all-pruned run is an R error instead of undefined behavior, and an archetype with a constant H row no longer switches specificity pruning off.
   * `runSimplexRegression` and `runACTION` raise an R error when the active-set solver runs out of space, which happens for entries of about 100 and above. They used to write past the buffers. R's `runACTION` normalizes by default, so only `prenormalize = FALSE` on unscaled data is affected.
+  * Opportunity (T1 when adopted): the core can L1-normalize the input itself (`ACTIONOptions::prenormalize`, off in the `runACTION` shim), in one pass that is also the only copy of the input. R could pass it and drop its `normalize.matrix` call. Check first that both give the same norms up to rounding.
   * Shims kept for R: `runACTION(cells x d, ...)` with field output over `runACTION_internal(d x cells, ACTIONOptions, ExecutionPolicy)`, and `mergeArchetypes(..., int thread_no)` over the `ExecutionPolicy` overload.
 
 ## Secondary

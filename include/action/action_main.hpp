@@ -17,6 +17,7 @@ namespace actionet {
         double spec_th = -3;            ///< Specificity threshold (z-score) for pruning.
         int min_obs = 3;                ///< Minimum observations per archetype.
         bool return_c_matrices = true;  ///< Keep C_stacked and C_merged in the result.
+        bool prenormalize = false;      ///< Run on l1NormalizeCells(S_r) instead of S_r.
     };
 
     /// @brief Result of <code>runACTION_internal()</code>, in the core's orientation.
@@ -34,11 +35,23 @@ namespace actionet {
         arma::uvec assigned_archetypes;  ///< Merged archetype of each cell, 0-based.
     };
 
+    /// @brief Each cell scaled to an L1 norm of 1, in the core's orientation.
+    ///
+    /// The norm is summed in component order and the values are divided by it, so the
+    /// result does not depend on the platform, the layout of S_r or the thread count.
+    /// Cells with norm 0 stay 0.
+    ///
+    /// @param S_r Reduced matrix, <em>cells</em> x <em>dimensions</em>, any dtype and layout.
+    /// @param pol Threads and cancellation.
+    ///
+    /// @return <em>dimensions</em> x <em>cells</em> matrix, written in one pass over S_r.
+    arma::mat l1NormalizeCells(const DenseView& S_r, const ExecutionPolicy& pol = {});
+
     /// @brief ACTION decomposition with pruning and merging.
     ///
     /// @param S_r Reduced matrix, <em>cells</em> x <em>dimensions</em>, of any dtype and
-    ///            layout. Only read. Row-major float64 is used in place; anything else is
-    ///            copied once.
+    ///            layout. Only read. Row-major float64 is used in place unless
+    ///            <code>opt.prenormalize</code> is set; anything else is copied once.
     /// @param opt Parameters.
     /// @param pol Threads and cancellation.
     ///
