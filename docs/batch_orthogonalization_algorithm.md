@@ -20,7 +20,7 @@ update the existing rank-k SVD instead ("Low-rank update (R)" below).
 | $S$ | $n \times g$ | Expression matrix (cells × genes), as passed to the reduction (possibly lazily transformed) |
 | $K$ | $n \times g$ | Kernel represented by the reduction: $K = S + B_0 A_0^\top$ |
 | $A_0, B_0$ | $g \times p$, $n \times p$ | Perturbation history (`varm[key_A]`, `obsm[key_B]`). For `reduce_kernel`, $A_0 = [a_1, 1_g]$ and $B_0 = [-s, \bar{a}_1 s - r]$ with $a_1 = \mu / \lVert\mu\rVert$, $s = S a_1$, $r = S 1_g / g$ |
-| $U\Sigma V^\top$ | rank $k$ | Reduction of $K$: `obsm[key]` $= U\Sigma$, `varm[key_U]` $= V$, `uns[key_params]["sigma"]` $= \operatorname{diag}\Sigma$ |
+| $U\Sigma V^\top$ | rank $k$ | Reduction of $K$: `obsm[key]` $= U\Sigma$, `varm[key_U]` $= V$, `uns[key_reduction_params]["sigma"]` $= \operatorname{diag}\Sigma$ |
 | $D$ | $n \times q$ | Design matrix (cells × covariates) |
 | $Z$ | $g \times r$ | Orthonormal correction basis, $r \le q$ |
 
@@ -181,7 +181,7 @@ an.correct_batch_effect(adata, batch_key="Donor", groups="auto", strata_key="Reg
 - `varm[f"{corrected_key}_U"]`: gene loadings $V'$
 - `varm[f"{corrected_key}_A"]`: gene-side history $[A_0, Z]$
 - `obsm[f"{corrected_key}_B"]`: cell-side history $[B_0, -SZ]$
-- `uns[f"{corrected_key}_params"]`: `sigma`, `correction_rank` ($r$), the solver,
+- `uns[f"{corrected_key}_reduction_params"]`: `sigma`, `correction_rank` ($r$), the solver,
   its settings and diagnostics, `layer`, and for within-group designs a
   `grouped_design` provenance record
 

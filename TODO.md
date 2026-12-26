@@ -52,6 +52,8 @@
   * IRLB on in-memory matrices runs on `SparseMatrixOperator` / `DenseMatrixOperator`, so `C_runSVDSparse` and `C_reduceKernelSparse` are multithreaded with `algorithm = 0` too (all available threads; limit with `OMP_NUM_THREADS`). Results are bitwise unchanged (96 `runSVD`, `reduceKernel` and `orthogonalizeBatchEffect` results against `a8918f7`), and 2.9x faster on 30,000 x 5,000 with 7.5M nonzeros (macOS).
   * `svdResultFromField` and `orient_SVD` (the field version of `orient_svd`) are removed. No R wrapper calls them (checked in `actionet-r/src/wr_*.cpp`).
   * IRLB and Halko check for cancellation before every product, so a `CancellationScope` (P3 item above) also covers SVD and kernel reduction.
+* `actionet-r` after bumping past P5 (ACTION, 2026-12-25):
+  * **Breaking for files written by Python:** reduction parameters, `sigma` included, are now in `uns[["<slot>_reduction_params"]]`, and `uns[["action_params"]]` holds `run_action`'s parameters. R reads and writes `<slot>_params$sigma` (`r_reduction.R`, `batch_correct.R`, `utils_anndata_adapter.R`). Adopt the new name, and fall back to the old one only if that entry contains `sigma`. Python reads files written by R through the same fallback.
 
 ## Secondary
 * Compile to Windows x86
