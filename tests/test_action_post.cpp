@@ -1,0 +1,138 @@
+// collectArchetypes and mergeArchetypes: degenerate archetypes, empty results and
+// the thread policy.
+//
+// Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_action_post
+
+#include "action/action_post.hpp"
+
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+int g_tests_run = 0;
+int g_tests_failed = 0;
+
+void report(bool ok, const std::string& name, const std::string& details = "") {
+    ++g_tests_run;
+    if (!ok) ++g_tests_failed;
+    std::fprintf(stderr, "  %s  %s\n", ok ? "PASS" : "FAIL", name.c_str());
+    if (!ok && !details.empty()) std::fprintf(stderr, "        %s\n", details.c_str());
+}
+
+bool equal(const arma::uvec& a, const arma::uvec& b) {
+    return a.n_elem == b.n_elem && arma::accu(a != b) == 0;
+}
+
+std::string join(const arma::uvec& v) {
+    std::string out;
+    for (arma::uword x : v) out += std::to_string(x) + " ";
+    return out;
+}
+
+struct Stacked {
+    arma::mat C;  // cells x archetypes
+    arma::mat H;  // archetypes x cells
+};
+
+// Ten archetypes with one common profile, and one with the opposite profile, which has no
+// positive correlations and is therefore the only non-specific one.  Every archetype is
+// supported by its own landmark cell.
+Stacked similar_archetypes_and_one_outlier() {
+    const arma::uword n_similar = 10, n_cells = 60;
+    arma::arma_rng::set_seed(4);
+    const arma::rowvec profile = arma::linspace<arma::rowvec>(0.2, 0.6, n_cells);
+    Stacked s;
+    s.H = arma::repmat(profile, n_similar + 1, 1) + 0.02 * arma::randu(n_similar + 1, n_cells);
+    s.H.row(n_similar) = 0.8 - profile;
+    s.C.zeros(n_cells, n_similar + 1);
+    for (arma::uword i = 0; i <= n_similar; ++i) s.C(s.H.row(i).index_max(), i) = 1.0;
+    return s;
+}
+
+Stacked with_constant_row(const Stacked& s) {
+    Stacked out;
+    out.H = arma::join_cols(s.H, arma::rowvec(s.H.n_cols).fill(0.5));
+    out.C = arma::join_rows(s.C, arma::vec(s.C.n_rows, arma::fill::zeros));
+    out.C(0, out.C.n_cols - 1) = 1.0;
+    return out;
+}
+
+void test_constant_row_does_not_disable_pruning() {
+    const double spec_th = -1.5;
+    Stacked s = similar_archetypes_and_one_outlier();
+    const arma::uvec expected = arma::regspace<arma::uvec>(0, 9);
+
+    const arma::uvec reference = actionet::collectArchetypes(s.C, s.H, spec_th, 1).selected_archs;
+    report(equal(reference, expected), "the outlier is pruned", "kept " + join(reference));
+
+    Stacked c = with_constant_row(s);
+    const arma::uvec kept = actionet::collectArchetypes(c.C, c.H, spec_th, 1).selected_archs;
+    report(equal(kept, expected), "a constant H row does not switch the specificity test off", "kept " + join(kept));
+}
+
+void test_equal_transitivity_prunes_nothing() {
+    // Two identical profiles: both transitivities are 0, so there is no spread to score.
+    arma::mat H = {{0.1, 0.5, 0.9}, {0.1, 0.5, 0.9}};
+    arma::mat C(3, 2, arma::fill::zeros);
+    C.row(2).ones();
+    const arma::uvec kept = actionet::collectArchetypes(C, H, 1.0, 1).selected_archs;
+    report(kept.n_elem == 2, "no archetype is non-specific without spread, at any threshold", "kept " + join(kept));
+}
+
+template <class F>
+void expect_invalid_argument(F&& f, const std::string& needle, const std::string& name) {
+    std::string what = "nothing was thrown";
+    bool ok = false;
+    try {
+        f();
+    } catch (const std::invalid_argument& e) {
+        what = e.what();
+        ok = what.find(needle) != std::string::npos;
+    }
+    report(ok, name, what);
+}
+
+void test_empty_results_throw() {
+    Stacked s = similar_archetypes_and_one_outlier();
+    expect_invalid_argument([&] { actionet::collectArchetypes(s.C, s.H, -3.0, 1000); },
+                            "all archetypes were pruned", "an all-pruned input throws");
+
+    const arma::mat S_r(4, s.C.n_rows, arma::fill::randu);
+    arma::mat no_C(s.C.n_rows, 0), no_H(0, s.C.n_rows);
+    expect_invalid_argument([&] { actionet::mergeArchetypes(S_r, no_C, no_H); }, "no archetypes",
+                            "merging nothing throws");
+    arma::mat zero_C(arma::size(s.C), arma::fill::zeros);
+    expect_invalid_argument([&] { actionet::mergeArchetypes(S_r, zero_C, s.H); }, "no archetype supported",
+                            "merging archetypes without cells throws");
+}
+
+void test_merge_policy() {
+    const Stacked s = similar_archetypes_and_one_outlier();
+    const arma::mat S_r(4, s.C.n_rows, arma::fill::randu);
+    arma::mat H1 = s.H, H4 = s.H, H_int = s.H;
+    const actionet::ResMergeArch one = actionet::mergeArchetypes(S_r, s.C, H1, actionet::policy_from_thread_no(1));
+    const actionet::ResMergeArch four = actionet::mergeArchetypes(S_r, s.C, H4, actionet::policy_from_thread_no(4));
+    const actionet::ResMergeArch shim = actionet::mergeArchetypes(S_r, s.C, H_int, 1);
+    report(arma::approx_equal(one.H_merged, four.H_merged, "absdiff", 0.0) &&
+               arma::approx_equal(one.H_merged, shim.H_merged, "absdiff", 0.0) &&
+               equal(one.assigned_archetypes, four.assigned_archetypes),
+           "1 thread, 4 threads and the int overload agree bitwise");
+    report(arma::approx_equal(arma::sum(H1, 0), arma::rowvec(H1.n_cols, arma::fill::ones), "absdiff", 1e-12),
+           "H_stacked is normalized in place");
+}
+
+} // anonymous namespace
+
+int main() {
+    std::fprintf(stderr, "Running ACTION post-processing tests\n");
+
+    test_constant_row_does_not_disable_pruning();
+    test_equal_transitivity_prunes_nothing();
+    test_empty_results_throw();
+    test_merge_policy();
+
+    std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
+    return g_tests_failed == 0 ? 0 : 1;
+}

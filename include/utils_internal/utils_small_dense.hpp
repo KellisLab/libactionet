@@ -76,6 +76,7 @@ inline void prepare_output(int n, double beta, double* y) {
     }
 }
 
+// y = alpha * op(matrix) * x + beta * y. As in BLAS, y is not read when beta is 0.
 inline void gemv(bool transpose, int rows, int cols, double alpha,
                  const double* matrix, int leading_dimension,
                  const double* x, double beta, double* y,
@@ -95,7 +96,7 @@ inline void gemv(bool transpose, int rows, int cols, double alpha,
             #pragma omp simd reduction(+:sum)
             for (int row = 0; row < rows; ++row)
                 sum += matrix_col[row] * x[row];
-            y[col] = alpha * sum + beta * y[col];
+            y[col] = (beta == 0.0) ? alpha * sum : alpha * sum + beta * y[col];
         }
         return;
     }

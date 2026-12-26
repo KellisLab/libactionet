@@ -1,6 +1,7 @@
 #include "action/action_post.hpp"
 #include "action/spa.hpp"
 #include "action/simplex_regression.hpp"
+#include "core/checks.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_stats.hpp"
 
@@ -17,6 +18,9 @@ namespace actionet {
         FLUSH;
 
         arma::mat backbone = arma::cor(arma::trans(H_stacked));
+        // A constant H row has no variance, so its correlations are NaN. One such row
+        // would make every row sum below NaN and switch the specificity test off.
+        backbone.replace(arma::datum::nan, 0.0);
         backbone.diag().zeros();
         backbone.transform([](double val) { return (val < 0 ? 0 : val); });
 
@@ -56,9 +60,12 @@ namespace actionet {
                 transitivity(k) = arma::dot(backbone.row(k), A2.row(k)) / denom;
         }
 
-        arma::vec transitivity_z = zscore(transitivity);
-        arma::uvec nonspecific_idx = arma::find(transitivity_z < spec_th);
-        pruned(nonspecific_idx).ones();
+        // Without spread there are no z-scores, and nothing is less specific than the rest.
+        arma::uvec nonspecific_idx;
+        if (arma::stddev(transitivity) > 0.0) {
+            nonspecific_idx = arma::find(zscore(transitivity) < spec_th);
+            pruned(nonspecific_idx).ones();
+        }
         stdout_printf("\tNon-specific archetypes: %d\n", (int)nonspecific_idx.n_elem);
         FLUSH;
         // Release O(T^2) buffers before per-archetype checks to reduce peak RSS.
@@ -68,7 +75,6 @@ namespace actionet {
         s.reset();
         d.reset();
         transitivity.reset();
-        transitivity_z.reset();
 
         // Find landmark cells
         // i.e., closest cells to each multi-level archetype (its projection on to the cell space)
@@ -108,6 +114,8 @@ namespace actionet {
         FLUSH;
 
         arma::uvec selected_archs = arma::find(pruned == 0);
+        throw_if(selected_archs.is_empty(),
+                 "ACTION: all archetypes were pruned; lower specificity_threshold or min_observations");
         results.selected_archs = selected_archs;
         results.C_stacked = C_stacked.cols(selected_archs);
         results.H_stacked = H_stacked.rows(selected_archs);
@@ -116,7 +124,9 @@ namespace actionet {
     }
 
     ResMergeArch
-        mergeArchetypes(const arma::mat& S_r, const arma::mat& C_stacked, arma::mat& H_stacked, int thread_no) {
+        mergeArchetypes(const arma::mat& S_r, const arma::mat& C_stacked, arma::mat& H_stacked,
+                        const ExecutionPolicy& pol) {
+        throw_if(C_stacked.n_cols == 0, "mergeArchetypes: there are no archetypes to merge");
         stdout_printf("Merging %d archetypes:\n", (int)C_stacked.n_cols);
         FLUSH;
 
@@ -136,6 +146,7 @@ namespace actionet {
         H_arch.reset(); // H_arch no longer needed; free before simplex regression
         arma::uvec candidates = SPA_out.selected_cols;
         arma::vec scores = SPA_out.column_norms;
+        throw_if(candidates.is_empty(), "mergeArchetypes: C and H have no archetype supported by a cell");
         double x1 = arma::sum(scores);
         double x2 = arma::sum(arma::square(scores));
         int arch_no = std::round((x1 * x1) / x2);
@@ -146,7 +157,7 @@ namespace actionet {
 
         arma::mat C_merged = C_stacked.cols(candidates);
         arma::mat W_r_merged = S_r * C_merged;
-        arma::mat H_merged = runSimplexRegression(W_r_merged, S_r, false);
+        arma::mat H_merged = runSimplexRegression(W_r_merged, S_r, false, pol);
         arma::uvec assigned_archetypes = arma::trans(arma::index_max(H_merged, 0));
 
         output.selected_archetypes = std::move(candidates);
@@ -155,5 +166,10 @@ namespace actionet {
         output.assigned_archetypes = std::move(assigned_archetypes);
 
         return (output);
+    }
+
+    ResMergeArch
+        mergeArchetypes(const arma::mat& S_r, const arma::mat& C_stacked, arma::mat& H_stacked, int thread_no) {
+        return mergeArchetypes(S_r, C_stacked, H_stacked, policy_from_thread_no(thread_no));
     }
 } // namespace actionet

@@ -24,6 +24,10 @@ add_executable(test_action_decomp test_action_decomp.cpp)
 target_link_libraries(test_action_decomp PRIVATE actionet)
 add_test(NAME action_decomp COMMAND test_action_decomp)
 
+add_executable(test_action_post test_action_post.cpp)
+target_link_libraries(test_action_post PRIVATE actionet)
+add_test(NAME action_post COMMAND test_action_post)
+
 add_executable(test_graph_diagonal_fill test_graph_diagonal_fill.cpp)
 target_link_libraries(test_graph_diagonal_fill PRIVATE actionet)
 add_test(NAME graph_diagonal_fill COMMAND test_graph_diagonal_fill)
