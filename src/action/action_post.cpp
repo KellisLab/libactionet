@@ -4,6 +4,7 @@
 #include "core/checks.hpp"
 #include "core/parallel.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
+#include "utils_internal/utils_small_dense.hpp"
 #include "utils_internal/utils_stats.hpp"
 
 #include <vector>
@@ -31,7 +32,7 @@ namespace actionet {
     }
 
     // Indices of the archetypes that pass every filter.
-    arma::uvec retained_archetypes(const arma::mat& C_stacked, const arma::mat& H_stacked, double spec_th,
+    arma::uvec retained_archetypes(const arma::sp_mat& C_stacked, const arma::mat& H_stacked, double spec_th,
                                    int min_obs, const ExecutionPolicy& pol) {
         size_t total_archs = H_stacked.n_rows;
         throw_if(C_stacked.n_cols != total_archs || C_stacked.n_rows != H_stacked.n_cols,
@@ -100,23 +101,22 @@ namespace actionet {
         d.reset();
         transitivity.reset();
 
-        // One pass over the cells of each archetype: how many support it, and whether one of
+        // One pass over the nonzero cells of each archetype: how many support it, and whether one of
         // them is a landmark, that is, among the closest cells to the archetype (its
         // projection on to the cell space).
-        const arma::uword n_cells = C_stacked.n_rows;
+        C_stacked.sync();
         std::vector<arma::uword> membership(total_archs);
         std::vector<unsigned char> has_landmark(total_archs);
         parallel_for_safe(0, static_cast<std::ptrdiff_t>(total_archs), pol, Schedule::Static(), [&](std::ptrdiff_t i) {
-            const double* c = C_stacked.colptr(i);
             const double* h = H_stacked.memptr() + i;
             const double h_max = H_stacked.row(i).max();
             arma::uword count = 0;
             bool landmark = false;
-            for (arma::uword j = 0; j < n_cells; ++j) {
-                if (!(c[j] > numeric_policy::simplex_coefficient_support_tolerance)) continue;
+            for (arma::uword q = C_stacked.col_ptrs[i]; q < C_stacked.col_ptrs[i + 1]; ++q) {
+                if (!(C_stacked.values[q] > numeric_policy::simplex_coefficient_support_tolerance)) continue;
                 ++count;
                 landmark = landmark ||
-                           (h_max - h[j * total_archs]) < numeric_policy::landmark_proximity_tolerance;
+                           (h_max - h[C_stacked.row_indices[q] * total_archs]) < numeric_policy::landmark_proximity_tolerance;
             }
             membership[i] = count;
             has_landmark[i] = landmark;
@@ -146,27 +146,52 @@ namespace actionet {
     }
     } // namespace
 
+    namespace {
+    arma::sp_mat select_columns(const arma::sp_mat& X, const arma::uvec& columns) {
+        X.sync();
+        arma::uvec col_ptrs(columns.n_elem + 1, arma::fill::zeros);
+        for (arma::uword i = 0; i < columns.n_elem; ++i)
+            col_ptrs[i + 1] = col_ptrs[i] + (X.col_ptrs[columns[i] + 1] - X.col_ptrs[columns[i]]);
+        arma::uvec rows(col_ptrs[columns.n_elem]);
+        arma::vec values(rows.n_elem);
+        for (arma::uword i = 0; i < columns.n_elem; ++i) {
+            const arma::uword begin = X.col_ptrs[columns[i]], count = col_ptrs[i + 1] - col_ptrs[i];
+            std::copy_n(X.row_indices + begin, count, rows.memptr() + col_ptrs[i]);
+            std::copy_n(X.values + begin, count, values.memptr() + col_ptrs[i]);
+        }
+        return arma::sp_mat(rows, col_ptrs, values, X.n_rows, columns.n_elem);
+    }
+
+    // X * C. Each column of C mixes a few columns (cells) of X.
+    arma::mat mix_columns(const arma::mat& X, const arma::sp_mat& C) {
+        C.sync();
+        arma::mat out(X.n_rows, C.n_cols, arma::fill::zeros);
+        for (arma::uword i = 0; i < C.n_cols; ++i)
+            for (arma::uword q = C.col_ptrs[i]; q < C.col_ptrs[i + 1]; ++q)
+                utils_internal::small_dense::axpy(static_cast<int>(X.n_rows), C.values[q], X.colptr(C.row_indices[q]), 1,
+                                                  out.colptr(i), 1, true);
+        return out;
+    }
+    } // namespace
+
     ResCollectArch collectArchetypes(const arma::mat& C_stacked, const arma::mat& H_stacked,
                                      double spec_th, int min_obs, const ExecutionPolicy& pol) {
         ResCollectArch results;
-        results.selected_archs = retained_archetypes(C_stacked, H_stacked, spec_th, min_obs, pol);
+        results.selected_archs = retained_archetypes(arma::sp_mat(C_stacked), H_stacked, spec_th, min_obs, pol);
         results.C_stacked = C_stacked.cols(results.selected_archs);
         results.H_stacked = H_stacked.rows(results.selected_archs);
         return results;
     }
 
-    ResCollectArch collectArchetypes(arma::mat&& C_stacked, arma::mat&& H_stacked,
-                                     double spec_th, int min_obs, const ExecutionPolicy& pol) {
-        ResCollectArch results;
+    ResCollectArchSparse collectArchetypes(const arma::sp_mat& C_stacked, arma::mat&& H_stacked,
+                                           double spec_th, int min_obs, const ExecutionPolicy& pol) {
+        ResCollectArchSparse results;
         results.selected_archs = retained_archetypes(C_stacked, H_stacked, spec_th, min_obs, pol);
-        if (results.selected_archs.n_elem == C_stacked.n_cols) {
-            results.C_stacked = std::move(C_stacked);
+        results.C_stacked = select_columns(C_stacked, results.selected_archs);
+        if (results.selected_archs.n_elem == H_stacked.n_rows) {
             results.H_stacked = std::move(H_stacked);
             return results;
         }
-        // Free each full matrix before copying the next, so at most three are alive.
-        results.C_stacked = C_stacked.cols(results.selected_archs);
-        C_stacked.reset();
         results.H_stacked = H_stacked.rows(results.selected_archs);
         H_stacked.reset();
         return results;
@@ -175,20 +200,28 @@ namespace actionet {
     ResMergeArch
         mergeArchetypes(const arma::mat& S_r, const arma::mat& C_stacked, arma::mat& H_stacked,
                         const ExecutionPolicy& pol) {
+        ResMergeArchSparse merged = mergeArchetypes(S_r, arma::sp_mat(C_stacked), H_stacked, pol);
+        ResMergeArch output;
+        output.selected_archetypes = std::move(merged.selected_archetypes);
+        output.C_merged = arma::mat(merged.C_merged);
+        output.H_merged = std::move(merged.H_merged);
+        output.assigned_archetypes = std::move(merged.assigned_archetypes);
+        return output;
+    }
+
+    ResMergeArchSparse
+        mergeArchetypes(const arma::mat& S_r, const arma::sp_mat& C_stacked, arma::mat& H_stacked,
+                        const ExecutionPolicy& pol) {
         throw_if(C_stacked.n_cols == 0, "mergeArchetypes: there are no archetypes to merge");
         stdout_printf("Merging %d archetypes:\n", (int)C_stacked.n_cols);
         FLUSH;
 
-        ResMergeArch output;
+        ResMergeArchSparse output;
 
         arma::rowvec col_sums = arma::sum(H_stacked, 0);
         col_sums.transform([](double val) { return (val > 0.0) ? val : 1.0; });
         H_stacked.each_row() /= col_sums;
-        // H_stacked is uniformly dense after column-wise L1 normalisation (every
-        // column sums to 1 with all non-negative values). Converting to sp_mat here
-        // would allocate an equally-sized sparse copy while the dense original stays
-        // live — doubling peak RSS for no algorithmic benefit. Use a plain dense matmul.
-        arma::mat H_arch = H_stacked * C_stacked;
+        arma::mat H_arch = mix_columns(H_stacked, C_stacked);
         H_arch.replace(arma::datum::nan, 0); // replace each NaN with 0
 
         ResSPA SPA_out = runSPA(H_arch, (int)H_arch.n_cols);
@@ -204,8 +237,8 @@ namespace actionet {
         stdout_printf("Archetypes in merged set: %d\n", arch_no);
         FLUSH;
 
-        arma::mat C_merged = C_stacked.cols(candidates);
-        arma::mat W_r_merged = S_r * C_merged;
+        arma::sp_mat C_merged = select_columns(C_stacked, candidates);
+        arma::mat W_r_merged = mix_columns(S_r, C_merged);
         arma::mat H_merged = runSimplexRegression(W_r_merged, S_r, false, pol);
         arma::uvec assigned_archetypes = arma::trans(arma::index_max(H_merged, 0));
 

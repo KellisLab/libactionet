@@ -112,9 +112,19 @@ namespace actionet {
             return worst;
         }
 
-        // AA of A from the archetypes in ws.W. Leaves H in ws.H and writes C to
-        // C_out (A.n_cols x ws.W.n_cols, leading dimension ldc).
-        void solve_aa(const arma::mat& A, int max_it, double tol, AAWorkspace& ws, double* C_out, arma::uword ldc,
+        void keep_nonzeros(const arma::vec& dense, SparseColumn& out) {
+            out.rows.clear();
+            out.values.clear();
+            for (arma::uword j = 0; j < dense.n_elem; j++) {
+                if (dense[j] == 0.0) continue;
+                out.rows.push_back(j);
+                out.values.push_back(dense[j]);
+            }
+        }
+
+        // AA of A from the archetypes in ws.W. Leaves H in ws.H and writes the columns of C
+        // to C_out[0], ..., C_out[k - 1].
+        void solve_aa(const arma::mat& A, int max_it, double tol, AAWorkspace& ws, SparseColumn* C_out,
                       const ExecutionPolicy& pol, bool share) {
             const CancellationScope scope(effective_token(pol));
 
@@ -128,7 +138,8 @@ namespace actionet {
             ws.b.set_size(d);
             ws.w_new.set_size(d);
             H.zeros(k, n);
-            for (arma::uword i = 0; i < k; i++) std::fill_n(C_out + i * ldc, n, 0.0);
+            ws.c.set_size(n);
+            for (arma::uword i = 0; i < k; i++) C_out[i] = SparseColumn();
 
             double old_RSS = 0;
 
@@ -153,15 +164,14 @@ namespace actionet {
                 ws.delta.zeros(d, k);
                 for (arma::uword i = 0; i < k; i++) {
                     double* w = W.colptr(i);
-                    double* c = C_out + i * ldc;
 
                     const double norm_sq = ws.HHt(i, i);
                     if (norm_sq < numeric_policy::aa_singular_squared_norm) {
                         // singular
                         const arma::uword max_res_idx = worst_cell(A, W, H, ws.w_new);
                         ws.w_new = A.col(max_res_idx);
-                        std::fill_n(c, n, 0.0);
-                        c[max_res_idx] = 1;
+                        C_out[i].rows.assign(1, max_res_idx);
+                        C_out[i].values.assign(1, 1.0);
                     } else {
                         // b = w + (current residual) h_i / |h_i|^2
                         std::copy_n(ws.RHt.colptr(i), d, ws.b.memptr());
@@ -171,14 +181,16 @@ namespace actionet {
 
                         cancellation_point();
                         activeSet_arma(A, ws.b.memptr(), numeric_policy::simplex_l2_regularization,
-                                       numeric_policy::simplex_optimality_tolerance, ws.c_solver, c,
+                                       numeric_policy::simplex_optimality_tolerance, ws.c_solver, ws.c.memptr(),
                                        &ws.screens[i]);
-                        small_dense::clamp_and_normalize_columns(c, n, 1, n);
+                        small_dense::clamp_and_normalize_columns(ws.c.memptr(), n, 1, n);
+                        keep_nonzeros(ws.c, C_out[i]);
 
-                        // w_new = A * c, where few entries of c are nonzero
+                        // w_new = A * c
                         ws.w_new.zeros();
-                        for (arma::uword j = 0; j < n; j++)
-                            if (c[j] != 0.0) small_dense::axpy(dim, c[j], A.colptr(j), 1, ws.w_new.memptr(), 1, inline_kernel);
+                        for (std::size_t q = 0; q < C_out[i].rows.size(); q++)
+                            small_dense::axpy(dim, C_out[i].values[q], A.colptr(C_out[i].rows[q]), 1, ws.w_new.memptr(), 1,
+                                              inline_kernel);
                     }
                     for (arma::uword r = 0; r < d; r++) ws.delta(r, i) = w[r] - ws.w_new[r];
                     std::copy_n(ws.w_new.memptr(), d, w);
@@ -195,7 +207,9 @@ namespace actionet {
                     break;
             }
 
-            small_dense::clamp_and_normalize_columns(C_out, n, k, ldc);
+            for (arma::uword i = 0; i < k; i++)
+                small_dense::clamp_and_normalize_columns(C_out[i].values.data(), C_out[i].values.size(), 1,
+                                                         C_out[i].values.size());
             small_dense::clamp_and_normalize_columns(H);
         }
     } // namespace
@@ -204,11 +218,10 @@ namespace actionet {
         const arma::mat& A = job.S_r_dxn;
         const arma::uword k = job.init_cols.n_elem;
         throw_if(k == 0, "run_aa_job: no initial columns");
-        throw_if(job.ldc < A.n_cols || job.ldh < k, "run_aa_job: leading dimensions (", job.ldc, ", ", job.ldh,
-                 ") are smaller than the output (", A.n_cols, " cells, k = ", k, ")");
+        throw_if(job.ldh < k, "run_aa_job: the leading dimension of H (", job.ldh, ") is smaller than k = ", k);
 
         ws.W = A.cols(job.init_cols);
-        solve_aa(A, job.max_it, job.tol, ws, job.C_out, job.ldc, pol, job.share);
+        solve_aa(A, job.max_it, job.tol, ws, job.C_out, pol, job.share);
         for (arma::uword j = 0; j < A.n_cols; j++)
             std::copy_n(ws.H.colptr(j), k, job.H_out + j * job.ldh);
     }
@@ -216,8 +229,11 @@ namespace actionet {
     arma::field<arma::mat> runAA(const arma::mat &A, const arma::mat &W0, int max_it, double tol) {
         AAWorkspace ws;
         ws.W = W0;
-        arma::mat C(A.n_cols, W0.n_cols, arma::fill::none);
-        solve_aa(A, max_it, tol, ws, C.memptr(), C.n_rows, ExecutionPolicy{}, false);
+        std::vector<SparseColumn> columns(W0.n_cols);
+        solve_aa(A, max_it, tol, ws, columns.data(), ExecutionPolicy{}, false);
+        arma::mat C(A.n_cols, W0.n_cols, arma::fill::zeros);
+        for (arma::uword i = 0; i < C.n_cols; i++)
+            for (std::size_t q = 0; q < columns[i].rows.size(); q++) C(columns[i].rows[q], i) = columns[i].values[q];
 
         arma::field<arma::mat> decomposition(2, 1);
         decomposition(0) = std::move(C);

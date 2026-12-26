@@ -73,21 +73,21 @@ void test_constant_row_does_not_disable_pruning() {
     report(equal(kept, expected), "a constant H row does not switch the specificity test off", "kept " + join(kept));
 }
 
-// Both overloads and every thread count give the same bits; the consuming one frees its input.
+// The dense and sparse overloads and every thread count give the same bits; the sparse one
+// frees H.
 void test_overloads_agree() {
     const Stacked s = with_constant_row(similar_archetypes_and_one_outlier());
     for (double spec_th : {-1.5, -100.0}) {  // prunes the outlier, prunes nothing
         const actionet::ResCollectArch expected = actionet::collectArchetypes(s.C, s.H, spec_th, 1);
         for (int threads : {1, 4}) {
             Stacked m = s;
-            const actionet::ResCollectArch got = actionet::collectArchetypes(
-                std::move(m.C), std::move(m.H), spec_th, 1, actionet::policy_from_thread_no(threads));
+            const actionet::ResCollectArchSparse got = actionet::collectArchetypes(
+                arma::sp_mat(m.C), std::move(m.H), spec_th, 1, actionet::policy_from_thread_no(threads));
             report(equal(got.selected_archs, expected.selected_archs) &&
-                       arma::approx_equal(got.C_stacked, expected.C_stacked, "absdiff", 0.0) &&
-                       arma::approx_equal(got.H_stacked, expected.H_stacked, "absdiff", 0.0) && m.C.is_empty() &&
-                       m.H.is_empty(),
-                   "the consuming overload agrees and frees its input: kept " +
-                       std::to_string(got.selected_archs.n_elem) + ", " + std::to_string(threads) + " threads");
+                       arma::approx_equal(arma::mat(got.C_stacked), expected.C_stacked, "absdiff", 0.0) &&
+                       arma::approx_equal(got.H_stacked, expected.H_stacked, "absdiff", 0.0) && m.H.is_empty(),
+                   "the sparse overload agrees and frees H: kept " + std::to_string(got.selected_archs.n_elem) + ", " +
+                       std::to_string(threads) + " threads");
         }
     }
     Stacked bad = s;

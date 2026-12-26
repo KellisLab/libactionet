@@ -34,6 +34,23 @@ namespace actionet {
         std::vector<size_t> col_offset;
     };
 
+    /// @brief <code>ResACTION</code> with a sparse C, as <code>runACTION_internal()</code> uses it.
+    ///
+    /// C has about 12 nonzero cells per archetype, so the dense matrix is as large as H and
+    /// nearly all zeros.
+    struct ACTIONLevels {
+        arma::field<arma::uvec> selected_cols;
+        arma::sp_mat C_stacked; // n_cells x T
+        arma::mat H_stacked;    // T x n_cells
+        int k_min = 0;
+        int k_max = 0;
+        std::vector<size_t> col_offset;
+    };
+
+    /// @brief <code>decompACTION()</code> without the dense C matrix.
+    ACTIONLevels
+        decomposeLevels(const arma::mat& S_r, int k_min, int k_max, int max_it, double tol, const ExecutionPolicy& pol);
+
     /// @brief Run ACTION decomposition across a k-range without post-processing.
     ///
     /// @param S_r Reduced input matrix (<em>k</em> × <em>cells</em>).  This is the internal

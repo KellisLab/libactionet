@@ -60,14 +60,15 @@ namespace actionet {
                                   : in_place       ? alias_const(view)
                                                    : materialize(view, pol);
 
-        ResACTION trace = decompACTION(S_r_dxn, opt.k_min, opt.k_max, opt.max_it, opt.tol, pol);
+        // C stays sparse until the end: dense, it would be as large as H.
+        ACTIONLevels trace = decomposeLevels(S_r_dxn, opt.k_min, opt.k_max, opt.max_it, opt.tol, pol);
         cancellation_point();
 
-        ResCollectArch pruned = collectArchetypes(std::move(trace.C_stacked), std::move(trace.H_stacked),
-                                                  opt.spec_th, opt.min_obs, pol);
+        ResCollectArchSparse pruned = collectArchetypes(trace.C_stacked, std::move(trace.H_stacked), opt.spec_th,
+                                                        opt.min_obs, pol);
         cancellation_point();
 
-        ResMergeArch merged = mergeArchetypes(S_r_dxn, pruned.C_stacked, pruned.H_stacked, pol);
+        ResMergeArchSparse merged = mergeArchetypes(S_r_dxn, pruned.C_stacked, pruned.H_stacked, pol);
 
         ACTIONResult out;
         out.k_min = trace.k_min;
@@ -75,8 +76,8 @@ namespace actionet {
         out.H_stacked = std::move(pruned.H_stacked);
         out.H_merged = std::move(merged.H_merged);
         if (opt.return_c_matrices) {
-            out.C_stacked = std::move(pruned.C_stacked);
-            out.C_merged = std::move(merged.C_merged);
+            out.C_stacked = arma::mat(pruned.C_stacked);
+            out.C_merged = arma::mat(merged.C_merged);
         }
         out.assigned_archetypes = std::move(merged.assigned_archetypes);
         return out;

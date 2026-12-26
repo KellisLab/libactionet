@@ -56,10 +56,17 @@ namespace actionet {
         collectArchetypes(const arma::mat& C_stacked, const arma::mat& H_stacked, double spec_th = -3,
                           int min_obs = 3, const ExecutionPolicy& pol = {});
 
-    /// @brief The same, consuming its inputs: each full matrix is freed as soon as its
-    /// retained part is copied, and moved if nothing is pruned.
-    ResCollectArch
-        collectArchetypes(arma::mat&& C_stacked, arma::mat&& H_stacked, double spec_th = -3,
+    /// @brief <code>ResCollectArch</code> with a sparse C.
+    struct ResCollectArchSparse {
+        arma::uvec selected_archs;
+        arma::sp_mat C_stacked;
+        arma::mat H_stacked;
+    };
+
+    /// @brief The same for a sparse C, consuming H: it is freed once its retained rows are
+    /// copied, and moved if nothing is pruned.
+    ResCollectArchSparse
+        collectArchetypes(const arma::sp_mat& C_stacked, arma::mat&& H_stacked, double spec_th = -3,
                           int min_obs = 3, const ExecutionPolicy& pol = {});
 
     /// @brief Identify and merge redundant archetypes into a representative subset.
@@ -75,6 +82,19 @@ namespace actionet {
     /// @throws std::invalid_argument if there are no archetypes to merge.
     ResMergeArch
         mergeArchetypes(const arma::mat& S_r, const arma::mat& C_stacked, arma::mat& H_stacked,
+                        const ExecutionPolicy& pol);
+
+    /// @brief <code>ResMergeArch</code> with a sparse C.
+    struct ResMergeArchSparse {
+        arma::uvec selected_archetypes;
+        arma::sp_mat C_merged;
+        arma::mat H_merged;
+        arma::uvec assigned_archetypes;
+    };
+
+    /// @brief The same for a sparse C.
+    ResMergeArchSparse
+        mergeArchetypes(const arma::mat& S_r, const arma::sp_mat& C_stacked, arma::mat& H_stacked,
                         const ExecutionPolicy& pol);
 
     /// @brief The same with a thread count (0 = auto). Kept for <code>actionet-r</code>.

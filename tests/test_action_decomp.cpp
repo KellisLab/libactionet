@@ -8,11 +8,12 @@
 #include "action/spa.hpp"
 #include "utils_internal/utils_parallel.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <utility>
+#include <vector>
 
 namespace {
 
@@ -164,7 +165,7 @@ void test_levels_match_standalone() {
 // whatever an earlier job left in the workspace.
 void test_aa_job() {
     const arma::mat S_r = reduced_input(9, 120, 77);
-    const arma::uword n = S_r.n_cols, ldc = n + 5, ldh = 17;
+    const arma::uword n = S_r.n_cols, ldh = 17;
     const double fill = -7.0;
     actionet::AAWorkspace ws;
     bool results_ok = true, padding_ok = true;
@@ -172,25 +173,29 @@ void test_aa_job() {
         const arma::uvec init = actionet::runSPA(S_r, k).selected_cols;
         const arma::field<arma::mat> expected = actionet::runAA(S_r, S_r.cols(init), 25, 1e-16);
 
-        arma::mat C(ldc, k, arma::fill::value(fill)), H(ldh, n, arma::fill::value(fill));
-        actionet::run_aa_job({S_r, init, 25, 1e-16, C.memptr(), ldc, H.memptr(), ldh}, ws);
-        results_ok &= bitwise_equal(C.head_rows(n), expected(0)) && bitwise_equal(H.head_rows(k), expected(1));
-        padding_ok &= arma::all(arma::vectorise(C.tail_rows(ldc - n)) == fill) &&
-                      arma::all(arma::vectorise(H.tail_rows(ldh - k)) == fill);
+        // Stale output columns must be replaced.
+        std::vector<actionet::SparseColumn> columns(k, actionet::SparseColumn{{0, 119}, {9.0, 9.0}});
+        arma::mat C(n, k, arma::fill::zeros), H(ldh, n, arma::fill::value(fill));
+        actionet::run_aa_job({S_r, init, 25, 1e-16, columns.data(), H.memptr(), ldh}, ws);
+        for (int i = 0; i < k; ++i) {
+            results_ok &= std::is_sorted(columns[i].rows.begin(), columns[i].rows.end()) && columns[i].rows.size() <= 10;
+            for (std::size_t q = 0; q < columns[i].rows.size(); ++q) C(columns[i].rows[q], i) = columns[i].values[q];
+        }
+        results_ok &= bitwise_equal(C, expected(0)) && bitwise_equal(H.head_rows(k), expected(1));
+        padding_ok &= arma::all(arma::vectorise(H.tail_rows(ldh - k)) == fill);
     }
     report(results_ok, "run_aa_job equals runAA with padded output and a reused workspace");
     report(padding_ok, "run_aa_job leaves the padding untouched");
 
-    arma::mat C(n, 3), H(3, n);
-    int rejected = 0;
-    for (const auto& ld : {std::pair<arma::uword, arma::uword>{n - 1, 3}, {n, 2}}) {
-        try {
-            actionet::run_aa_job({S_r, arma::uvec{0, 1, 2}, 5, 1e-16, C.memptr(), ld.first, H.memptr(), ld.second}, ws);
-        } catch (const std::invalid_argument&) {
-            ++rejected;
-        }
+    std::vector<actionet::SparseColumn> columns(3);
+    arma::mat H(3, n);
+    bool rejected = false;
+    try {
+        actionet::run_aa_job({S_r, arma::uvec{0, 1, 2}, 5, 1e-16, columns.data(), H.memptr(), 2}, ws);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
     }
-    report(rejected == 2, "run_aa_job rejects leading dimensions smaller than the output");
+    report(rejected, "run_aa_job rejects a leading dimension of H below k");
 }
 
 // Enough cells for idle threads to help with the running levels: more threads than levels,

@@ -151,8 +151,8 @@ that a CUDA backend can build on:
   count.
 - `run_aa_job(AAJob, AAWorkspace, ExecutionPolicy)` in `include/action/aa.hpp` (P5) solves one level
   of an ACTION decomposition: k archetypes from k starting cells. Jobs share the reduced matrix, are
-  otherwise independent, and write C and H through pointers with leading dimensions, so a batched or
-  device implementation can replace this one function. ACTION is not in the v1 scope, which is
+  otherwise independent, and return C as a few nonzeros per archetype and H through a pointer with a
+  leading dimension, so a batched or device implementation can replace this one function. ACTION is not in the v1 scope, which is
   SVD-first; this is a candidate for later.
 - `MatrixOperator` stays the CPU host interface. Per the principle above, the
   CUDA backend is a sibling interface with device-resident buffers, not a
