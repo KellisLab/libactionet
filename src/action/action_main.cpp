@@ -2,11 +2,18 @@
 #include "action/action_decomp.hpp"
 #include "action/action_post.hpp"
 #include "core/parallel.hpp"
+#include "core/views_arma.hpp"
 
 namespace actionet {
-    ACTIONResult runACTION_internal(const arma::mat& S_r_dxn, const ACTIONOptions& opt, const ExecutionPolicy& pol) {
+    ACTIONResult runACTION_internal(const DenseView& S_r, const ACTIONOptions& opt, const ExecutionPolicy& pol) {
         // cancellation_point() reads the thread's token; pol may carry an explicit one.
         const CancellationScope scope(effective_token(pol));
+
+        // The pipeline is column-oriented: dimensions x cells, which is the transpose of S_r
+        // and, for row-major S_r, the same buffer.
+        const DenseView view = S_r.t();
+        const bool in_place = view.dtype == DType::F64 && view.f_contiguous();
+        const arma::mat S_r_dxn = in_place ? alias_const(view) : materialize(view, pol);
 
         ResACTION trace = decompACTION(S_r_dxn, opt.k_min, opt.k_max, opt.max_it, opt.tol, pol);
         cancellation_point();
@@ -41,7 +48,7 @@ namespace actionet {
         opt.min_obs = min_obs;
         opt.return_c_matrices = return_c_matrices;
 
-        ACTIONResult res = runACTION_internal(S_r.t(), opt, policy_from_thread_no(thread_no));
+        ACTIONResult res = runACTION_internal(view_of(S_r), opt, policy_from_thread_no(thread_no));
 
         arma::field<arma::mat> out(5);
         out(0) = res.H_stacked.t();

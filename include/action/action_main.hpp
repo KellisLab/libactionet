@@ -4,6 +4,7 @@
 
 #include "libactionet_config.hpp"
 #include "core/execution_policy.hpp"
+#include "core/views.hpp"
 
 // Exported
 namespace actionet {
@@ -35,15 +36,15 @@ namespace actionet {
 
     /// @brief ACTION decomposition with pruning and merging.
     ///
-    /// @param S_r_dxn Reduced matrix, <em>dimensions</em> x <em>cells</em>. Only read, so it
-    ///                may alias a front-end's buffer.
+    /// @param S_r Reduced matrix, <em>cells</em> x <em>dimensions</em>, of any dtype and
+    ///            layout. Only read. Row-major float64 is used in place; anything else is
+    ///            copied once.
     /// @param opt Parameters.
     /// @param pol Threads and cancellation.
     ///
     /// @throws std::invalid_argument if the clamped k-range is empty or every archetype is
     ///         pruned.
-    ACTIONResult runACTION_internal(const arma::mat& S_r_dxn, const ACTIONOptions& opt,
-                                    const ExecutionPolicy& pol = {});
+    ACTIONResult runACTION_internal(const DenseView& S_r, const ACTIONOptions& opt, const ExecutionPolicy& pol = {});
 
     /// @brief ACTION for cells x dimensions input, with field output. Kept for
     /// <code>actionet-r</code>; it transposes the input and both H matrices.

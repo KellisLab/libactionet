@@ -82,6 +82,16 @@ struct DenseView {
     bool c_contiguous() const noexcept {
         return size() == 0 || ((cols == 1 || cs == 1) && (rows == 1 || rs == cols));
     }
+
+    // The transpose, over the same buffer.
+    DenseView t() const noexcept {
+        DenseView v = *this;
+        v.rows = cols;
+        v.cols = rows;
+        v.rs = cs;
+        v.cs = rs;
+        return v;
+    }
 };
 
 template <class T>
