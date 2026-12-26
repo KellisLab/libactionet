@@ -6,6 +6,7 @@
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
+#include <cmath>
 #include <limits>
 #include <omp.h>
 
@@ -126,6 +127,8 @@ namespace actionet {
         // to C_out[0], ..., C_out[k - 1].
         void solve_aa(const arma::mat& A, int max_it, double tol, AAWorkspace& ws, SparseColumn* C_out,
                       const ExecutionPolicy& pol, bool share) {
+            throw_if(max_it < 1, "Archetypal analysis: the maximum number of iterations must be at least 1, got ", max_it);
+            throw_if(std::isnan(tol), "Archetypal analysis: the tolerance is NaN");
             const CancellationScope scope(effective_token(pol));
 
             const arma::uword n = A.n_cols;
