@@ -45,9 +45,11 @@ namespace actionet {
     struct AAWorkspace {
         arma::mat W;                    // dimensions x k: the archetypes
         arma::mat H;                    // k x cells
-        arma::mat R;                    // dimensions x cells: the residual S_r - W H
-        arma::vec h;                    // cells: one row of H, contiguous
-        arma::vec b, w_new, delta;      // dimensions
+        arma::mat RHt, HHt;             // R H' (dimensions x k) and H H' (k x k), R = S_r - W H
+        arma::cube RHt_blocks, HHt_blocks;  // their partial sums over blocks of cells
+        arma::vec RSS_blocks;           // the same for |R|^2
+        arma::mat delta;                // dimensions x k: how far each archetype moved this iteration
+        arma::vec b, w_new;             // dimensions
         SimplexWorkspace simplex;
         std::vector<GradientScreen> screens;  // one per archetype
     };

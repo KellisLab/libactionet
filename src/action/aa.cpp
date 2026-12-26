@@ -13,6 +13,68 @@ namespace actionet {
     namespace numeric_policy = utils_internal::action_numeric_policy;
 
     namespace {
+        // Cells per partial sum of the cross products. Fixed, so that the order of the
+        // additions, and with it the result, does not depend on who computes the blocks.
+        constexpr arma::uword kCellsPerBlock = 4096;
+
+        // With R = A - W H: ws.RHt = R * H', ws.HHt = H * H', and |R|^2. One pass over the cells;
+        // R exists only one column at a time.
+        double cross_products(const arma::mat& A, const arma::mat& W, const arma::mat& H, AAWorkspace& ws) {
+            const arma::uword n = A.n_cols, k = H.n_rows;
+            const int dim = static_cast<int>(A.n_rows);
+            const arma::uword n_blocks = (n + kCellsPerBlock - 1) / kCellsPerBlock;
+            ws.RHt_blocks.zeros(A.n_rows, k, n_blocks);
+            ws.HHt_blocks.zeros(k, k, n_blocks);
+            ws.RSS_blocks.zeros(n_blocks);
+            for (arma::uword block = 0; block < n_blocks; block++) {
+                arma::mat& RHt = ws.RHt_blocks.slice(block);
+                arma::mat& HHt = ws.HHt_blocks.slice(block);
+                arma::vec r(A.n_rows, arma::fill::none);
+                const arma::uword end = std::min(n, (block + 1) * kCellsPerBlock);
+                for (arma::uword j = block * kCellsPerBlock; j < end; j++) {
+                    // Most of a cell's weights are 0.
+                    const double* h = H.colptr(j);
+                    std::copy_n(A.colptr(j), A.n_rows, r.memptr());
+                    for (arma::uword i = 0; i < k; i++)
+                        if (h[i] != 0.0) small_dense::axpy(dim, -h[i], W.colptr(i), 1, r.memptr(), 1, true);
+                    for (arma::uword i = 0; i < k; i++) {
+                        if (h[i] == 0.0) continue;
+                        small_dense::axpy(dim, h[i], r.memptr(), 1, RHt.colptr(i), 1, true);
+                        small_dense::axpy(static_cast<int>(i) + 1, h[i], h, 1, HHt.colptr(i), 1, true);
+                    }
+                    ws.RSS_blocks[block] += small_dense::dot(dim, r.memptr(), 1, r.memptr(), 1, true);
+                }
+            }
+            ws.RHt.zeros(A.n_rows, k);
+            ws.HHt.zeros(k, k);
+            double RSS_sq = 0.0;
+            for (arma::uword block = 0; block < n_blocks; block++) {
+                ws.RHt += ws.RHt_blocks.slice(block);
+                ws.HHt += ws.HHt_blocks.slice(block);
+                RSS_sq += ws.RSS_blocks[block];
+            }
+            ws.HHt = arma::symmatu(ws.HHt);
+            return RSS_sq;
+        }
+
+        // The cell with the largest residual |a_j - W h_j|.
+        arma::uword worst_cell(const arma::mat& A, const arma::mat& W, const arma::mat& H, arma::vec& r) {
+            const int dim = static_cast<int>(A.n_rows);
+            arma::uword worst = 0;
+            double worst_sq = -1.0;
+            for (arma::uword j = 0; j < A.n_cols; j++) {
+                std::copy_n(A.colptr(j), A.n_rows, r.memptr());
+                for (arma::uword i = 0; i < W.n_cols; i++)
+                    small_dense::axpy(dim, -H(i, j), W.colptr(i), 1, r.memptr(), 1, true);
+                const double residual_sq = small_dense::dot(dim, r.memptr(), 1, r.memptr(), 1, true);
+                if (residual_sq > worst_sq) {
+                    worst_sq = residual_sq;
+                    worst = j;
+                }
+            }
+            return worst;
+        }
+
         // AA of A from the archetypes in ws.W. Leaves H in ws.H and writes C to
         // C_out (A.n_cols x ws.W.n_cols, leading dimension ldc).
         void solve_aa(const arma::mat& A, int max_it, double tol, AAWorkspace& ws, double* C_out, arma::uword ldc,
@@ -22,17 +84,12 @@ namespace actionet {
             const arma::uword n = A.n_cols;
             const arma::uword d = A.n_rows;
             const arma::uword k = ws.W.n_cols; // AA components
-            const int sample_no = static_cast<int>(n);
             const int dim = static_cast<int>(d);
 
             arma::mat& W = ws.W;
             arma::mat& H = ws.H;
-            arma::mat& R = ws.R;
-            arma::vec& h = ws.h;
-            ws.h.set_size(n);
             ws.b.set_size(d);
             ws.w_new.set_size(d);
-            ws.delta.set_size(d);
             H.zeros(k, n);
             for (arma::uword i = 0; i < k; i++) std::fill_n(C_out + i * ldc, n, 0.0);
 
@@ -54,29 +111,27 @@ namespace actionet {
                 cancellation_point();
                 runSimplexRegression(W, A, true, pol, ws.simplex, H);
 
-                small_dense::residual_product(A, W, H, R);
+                // H is fixed while the archetypes move one by one, by -delta_i. The residual is then
+                // R + sum_l delta_l h_l', and is needed only through its products with the rows of H.
+                double RSS_sq = cross_products(A, W, H, ws);
+                ws.delta.zeros(d, k);
                 for (arma::uword i = 0; i < k; i++) {
                     double* w = W.colptr(i);
                     double* c = C_out + i * ldc;
 
-                    // The kernels need row i of H contiguous: a strided sum is vectorized
-                    // differently, which changes its rounding.
-                    const double* H_values = H.memptr() + i;
-                    for (arma::uword j = 0; j < n; j++) h[j] = H_values[j * k];
-
-                    double norm_sq = small_dense::dot(sample_no, h.memptr(), 1, h.memptr(), 1, true);
+                    const double norm_sq = ws.HHt(i, i);
                     if (norm_sq < numeric_policy::aa_singular_squared_norm) {
                         // singular
-                        const arma::uword max_res_idx =
-                            arma::index_max(arma::rowvec(arma::sum(arma::square(R), 0)));
-                        W.col(i) = A.col(max_res_idx);
+                        const arma::uword max_res_idx = worst_cell(A, W, H, ws.w_new);
+                        ws.w_new = A.col(max_res_idx);
                         std::fill_n(c, n, 0.0);
                         c[max_res_idx] = 1;
                     } else {
-                        std::copy_n(w, d, ws.b.memptr());
-                        small_dense::gemv(
-                            false, dim, sample_no, 1.0 / norm_sq, R.memptr(), dim,
-                            h.memptr(), 1.0, ws.b.memptr(), inline_kernel);
+                        // b = w + (current residual) h_i / |h_i|^2
+                        std::copy_n(ws.RHt.colptr(i), d, ws.b.memptr());
+                        small_dense::gemv(false, dim, static_cast<int>(i), 1.0, ws.delta.memptr(), dim,
+                                          ws.HHt.colptr(i), 1.0, ws.b.memptr(), true);
+                        for (arma::uword r = 0; r < d; r++) ws.b[r] = w[r] + ws.b[r] / norm_sq;
 
                         cancellation_point();
                         activeSet_arma(A, ws.b.memptr(), numeric_policy::simplex_l2_regularization,
@@ -88,17 +143,12 @@ namespace actionet {
                         ws.w_new.zeros();
                         for (arma::uword j = 0; j < n; j++)
                             if (c[j] != 0.0) small_dense::axpy(dim, c[j], A.colptr(j), 1, ws.w_new.memptr(), 1, inline_kernel);
-                        for (arma::uword r = 0; r < d; r++) ws.delta[r] = w[r] - ws.w_new[r];
-
-                        // Rank-1 update: R += delta*h
-                        small_dense::rank_one_update(
-                            dim, sample_no, 1.0, ws.delta.memptr(), h.memptr(),
-                            R.memptr(), dim, inline_kernel);
-
-                        std::copy_n(ws.w_new.memptr(), d, w);
                     }
+                    for (arma::uword r = 0; r < d; r++) ws.delta(r, i) = w[r] - ws.w_new[r];
+                    std::copy_n(ws.w_new.memptr(), d, w);
                 }
-                double RSS = small_dense::frobenius_norm(R);
+                RSS_sq += 2.0 * arma::accu(ws.delta % ws.RHt) + arma::accu((ws.delta.t() * ws.delta) % ws.HHt);
+                double RSS = std::sqrt(std::max(0.0, RSS_sq));
                 double delta_RSS = std::abs(RSS - old_RSS) / A_norm;
                 old_RSS = RSS;
 
