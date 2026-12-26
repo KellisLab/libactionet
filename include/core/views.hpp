@@ -176,6 +176,23 @@ inline void validate(const SparseView& v, const char* name) {
              dtype_name(v.value_t));
 }
 
+// f(indptr, indices), typed by the view's index dtype (int32, int64 or uint64, the
+// same for both arrays).
+template <class F>
+decltype(auto) with_indices(const SparseView& v, const char* who, F&& f) {
+    throw_if(v.indptr_t != v.index_t, who, ": indptr (", dtype_name(v.indptr_t), ") and indices (",
+             dtype_name(v.index_t), ") must share one dtype");
+    switch (v.index_t) {
+        case DType::I32: return f(static_cast<const int32_t*>(v.indptr), static_cast<const int32_t*>(v.indices));
+        case DType::I64: return f(static_cast<const int64_t*>(v.indptr), static_cast<const int64_t*>(v.indices));
+        case DType::U64: break;
+        default: throw_if(true, who, ": index dtype must be int32, int64 or uint64, got ", dtype_name(v.index_t));
+    }
+    // Armadillo's 64-bit index type, which is a different type from uint64_t on Linux.
+    using U64 = unsigned long long;
+    return f(static_cast<const U64*>(v.indptr), static_cast<const U64*>(v.indices));
+}
+
 } // namespace actionet
 
 #endif //ACTIONET_CORE_VIEWS_HPP
