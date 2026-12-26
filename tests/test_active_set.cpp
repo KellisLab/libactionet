@@ -8,6 +8,7 @@
 #include "utils_internal/utils_small_dense.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -40,10 +41,11 @@ bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
 ActiveSetWorkspace poisoned_workspace() {
     ActiveSetWorkspace ws;
     ws.reserve(200, 700);
+    ws.Gplus.resize(700);
     ws.MRed.resize(200 * 201);
     ws.MTMRed.resize(700 * 201);
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    for (std::vector<double>* v : {&ws.c, &ws.Gplus, &ws.Mx, &ws.MRedPRed, &ws.A, &ws.xRed, &ws.gRed, &ws.GinvA,
+    for (std::vector<double>* v : {&ws.Gplus, &ws.r, &ws.A, &ws.xRed, &ws.gRed, &ws.GinvA,
                                    &ws.Ginvg, &ws.PRed, &ws.UB, &ws.UAiB, &ws.GRedinv, &ws.MRed, &ws.MTMRed}) {
         std::fill(v->begin(), v->end(), nan);
     }
@@ -133,6 +135,44 @@ void test_failure_leaves_workspace_usable() {
     }
 }
 
+// A series of slowly changing targets, as one archetype sees across AA iterations: solves with
+// a screen equal solves without one, and most full scans are skipped.
+void test_screen_does_not_change_results() {
+    for (const arma::uword p : {1100, 6000}) {
+        const arma::uword m = 12;
+        arma::arma_rng::set_seed(p);
+        const arma::mat M = arma::normalise(arma::randn(m, p) + 0.5, 1, 0);
+        arma::vec norms = arma::sqrt(arma::sum(arma::square(M), 0).t());
+        const arma::vec start = 1.5 * M.col(3) + 0.05 * arma::randn(m), end = 1.5 * M.col(3) + 0.05 * arma::randn(m);
+
+        actionet::GradientScreen screen;
+        screen.reset(norms.max());
+        ActiveSetWorkspace ws;
+        arma::vec x(p), expected(p);
+        bool same = true;
+        for (int it = 0; it < 60; ++it) {
+            const double weight = std::pow(0.8, it);
+            const arma::vec b = weight * start + (1 - weight) * end;
+            actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, x.memptr(), &screen);
+            actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, expected.memptr());
+            same &= bitwise_equal(x, expected);
+        }
+        const std::string counts = std::to_string(screen.n_scans) + " scans, " + std::to_string(screen.n_skipped) + " skipped";
+        report(same, "p = " + std::to_string(p) + ": a screened solve equals an unscreened one");
+        report(screen.n_skipped > 2 * screen.n_scans, "p = " + std::to_string(p) + ": most scans are skipped (" + counts + ")");
+
+        // Unrelated targets: the screen is useless, and still harmless.
+        same = true;
+        for (int it = 0; it < 20; ++it) {
+            const arma::vec b = arma::randn(m);
+            actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, x.memptr(), &screen);
+            actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, expected.memptr());
+            same &= bitwise_equal(x, expected);
+        }
+        report(same, "p = " + std::to_string(p) + ": the same for unrelated targets");
+    }
+}
+
 // Above the inline limit, normalizing column by column in place equals Armadillo's
 // whole-matrix expressions.
 void test_normalize_large_columns() {
@@ -153,6 +193,7 @@ int main() {
     test_poisoned_workspace();
     test_regression_overloads();
     test_failure_leaves_workspace_usable();
+    test_screen_does_not_change_results();
     test_normalize_large_columns();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);

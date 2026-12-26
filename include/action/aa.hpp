@@ -6,6 +6,8 @@
 #include "core/execution_policy.hpp"
 #include "utils_internal/utils_active_set.hpp"
 
+#include <vector>
+
 // Exported
 namespace actionet {
     /// @brief Run archetypal analysis (AA).
@@ -47,6 +49,7 @@ namespace actionet {
         arma::vec h;                    // cells: one row of H, contiguous
         arma::vec b, w_new, delta;      // dimensions
         SimplexWorkspace simplex;
+        std::vector<GradientScreen> screens;  // one per archetype
     };
 
     /// @brief Solve one job.

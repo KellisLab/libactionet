@@ -3,6 +3,7 @@
 #include "action/simplex_regression.hpp"
 #include "core/checks.hpp"
 #include "core/parallel.hpp"
+#include "utils_internal/utils_active_set.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
@@ -41,6 +42,14 @@ namespace actionet {
             const double A_norm = small_dense::frobenius_norm(A);
             const bool inline_kernel = small_dense::use_inline_kernel(d, n);
 
+            // Each archetype's C problem changes little between iterations.
+            double max_cell_norm_sq = 0;
+            for (arma::uword j = 0; j < n; j++)
+                max_cell_norm_sq = std::max(max_cell_norm_sq, small_dense::dot(dim, A.colptr(j), 1, A.colptr(j), 1, true));
+            if (ws.screens.size() < k) ws.screens.resize(k);
+            for (arma::uword i = 0; i < k; i++) ws.screens[i].reset(std::sqrt(max_cell_norm_sq));
+            if (ws.simplex.solvers.empty()) ws.simplex.solvers.resize(1);
+
             for (int it = 0; it < max_it; it++) {
                 cancellation_point();
                 runSimplexRegression(W, A, true, pol, ws.simplex, H);
@@ -69,12 +78,16 @@ namespace actionet {
                             false, dim, sample_no, 1.0 / norm_sq, R.memptr(), dim,
                             h.memptr(), 1.0, ws.b.memptr(), inline_kernel);
 
-                        arma::mat C_column(c, n, 1, /*copy_aux_mem=*/false, /*strict=*/true);
-                        runSimplexRegression(A, ws.b, false, pol, ws.simplex, C_column);
+                        cancellation_point();
+                        activeSet_arma(A, ws.b.memptr(), numeric_policy::simplex_l2_regularization,
+                                       numeric_policy::simplex_optimality_tolerance, ws.simplex.solvers[0], c,
+                                       &ws.screens[i]);
+                        small_dense::clamp_and_normalize_columns(c, n, 1, n);
 
-                        small_dense::gemv(
-                            false, dim, sample_no, 1.0, A.memptr(), dim,
-                            c, 0.0, ws.w_new.memptr(), inline_kernel);
+                        // w_new = A * c, where few entries of c are nonzero
+                        ws.w_new.zeros();
+                        for (arma::uword j = 0; j < n; j++)
+                            if (c[j] != 0.0) small_dense::axpy(dim, c[j], A.colptr(j), 1, ws.w_new.memptr(), 1, inline_kernel);
                         for (arma::uword r = 0; r < d; r++) ws.delta[r] = w[r] - ws.w_new[r];
 
                         // Rank-1 update: R += delta*h
