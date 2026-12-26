@@ -5,6 +5,8 @@
 #include "core/parallel.hpp"
 #include "utils_internal/utils_parallel.hpp"
 
+#include <optional>
+
 namespace actionet {
     namespace {
         constexpr arma::uword kMinCellsToShare = 4096;
@@ -63,11 +65,13 @@ namespace actionet {
         for (int k = k_min; k <= k_max; k++)
             col_offset[k] = (k == k_min) ? 0 : col_offset[k - 1] + (size_t)(k - 1);
 
-        stdout_printf("Running ACTION (%d threads):\n", level_pol.n_threads);
-        stdout_printf("\tIterating from k = %d ... %d\n", k_min, k_max);
-        FLUSH;
-
-        ProgressMonitor progress(k_tot);
+        std::optional<ProgressMonitor> progress;
+        if (pol.verbose) {
+            stdout_printf("Running ACTION (%d threads):\n", level_pol.n_threads);
+            stdout_printf("\tIterating from k = %d ... %d\n", k_min, k_max);
+            FLUSH;
+            progress.emplace(k_tot);
+        }
 
         // Levels are independent, so the order does not change results. Cost grows
         // with k: hand out the largest levels first so they do not finish last.
@@ -81,7 +85,7 @@ namespace actionet {
             AAWorkspace ws;
             run_aa_job(job, ws, level_pol);
 
-            progress.increment();
+            if (progress) progress->increment();
         };
 
         ParallelGuard guard(level_pol);
@@ -97,9 +101,11 @@ namespace actionet {
         guard.rethrow();
         trace.C_stacked = to_sp_mat(C_columns, S_r.n_cols);
 
-        progress.stop();
-        stdout_printf("\r\tCompleted: %d/%d (100.0%%)  \n", k_tot, k_tot);
-        FLUSH;
+        if (progress) {
+            progress->stop();
+            stdout_printf("\r\tCompleted: %d/%d (100.0%%)  \n", k_tot, k_tot);
+            FLUSH;
+        }
 
         return trace;
     }

@@ -59,8 +59,10 @@ namespace actionet {
         throw_if(std::isnan(spec_th), "collectArchetypes: specificity_threshold must not be NaN");
         throw_if(min_obs < 0, "collectArchetypes: min_observations must be non-negative, got ", min_obs);
 
-        stdout_printf("Pruning %d archetypes:\n", (int)total_archs);
-        FLUSH;
+        if (pol.verbose) {
+            stdout_printf("Pruning %d archetypes:\n", (int)total_archs);
+            FLUSH;
+        }
 
         arma::mat backbone = row_correlations(H_stacked);
         // A constant H row has no variance, so its correlations are NaN. One such row
@@ -111,8 +113,10 @@ namespace actionet {
             nonspecific_idx = arma::find(zscore(transitivity) < spec_th);
             pruned(nonspecific_idx).ones();
         }
-        stdout_printf("\tNon-specific archetypes: %d\n", (int)nonspecific_idx.n_elem);
-        FLUSH;
+        if (pol.verbose) {
+            stdout_printf("\tNon-specific archetypes: %d\n", (int)nonspecific_idx.n_elem);
+            FLUSH;
+        }
         // Release O(T^2) buffers before per-archetype checks to reduce peak RSS.
         A2.reset();
         A_bin.reset();
@@ -155,9 +159,11 @@ namespace actionet {
             }
         }
 
-        stdout_printf("\tUnreproducible archetypes: %d\n", bad_archs);
-        stdout_printf("\tTrivial archetypes: %d\n", trivial_archs);
-        FLUSH;
+        if (pol.verbose) {
+            stdout_printf("\tUnreproducible archetypes: %d\n", bad_archs);
+            stdout_printf("\tTrivial archetypes: %d\n", trivial_archs);
+            FLUSH;
+        }
 
         arma::uvec selected_archs = arma::find(pruned == 0);
         throw_if(selected_archs.is_empty(),
@@ -244,8 +250,10 @@ namespace actionet {
         throw_if(H_stacked.n_rows != C_stacked.n_cols || H_stacked.n_cols != C_stacked.n_rows,
                  "mergeArchetypes: C is ", C_stacked.n_rows, " x ", C_stacked.n_cols, " and H is ",
                  H_stacked.n_rows, " x ", H_stacked.n_cols, "; expected cells x archetypes and archetypes x cells");
-        stdout_printf("Merging %d archetypes:\n", (int)C_stacked.n_cols);
-        FLUSH;
+        if (pol.verbose) {
+            stdout_printf("Merging %d archetypes:\n", (int)C_stacked.n_cols);
+            FLUSH;
+        }
 
         ResMergeArchSparse output;
 
@@ -273,8 +281,10 @@ namespace actionet {
         int arch_no = std::clamp<int>(static_cast<int>(std::llround(ratio)), 1, static_cast<int>(candidates.n_elem));
         candidates = candidates(arma::span(0, arch_no - 1));
 
-        stdout_printf("Archetypes in merged set: %d\n", arch_no);
-        FLUSH;
+        if (pol.verbose) {
+            stdout_printf("Archetypes in merged set: %d\n", arch_no);
+            FLUSH;
+        }
 
         arma::sp_mat C_merged = select_columns(C_stacked, candidates);
         arma::mat W_r_merged = mix_columns(S_r, C_merged);

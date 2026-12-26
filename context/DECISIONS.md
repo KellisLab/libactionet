@@ -573,8 +573,8 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
   overload was removed.
 - Done in P5: `collectArchetypes` takes const inputs, and the header of
   `mergeArchetypes` documents that it normalizes `H_stacked` in place.
-- Candidates left for the module phases: `computeNetworkDiffusion` (`X0`
-  read-only, P6), `normalizeMatrix`, `scaleMatrix`, `zscore`, `robust_zscore` and `tzscoret`
+- Done in P6: `computeNetworkDiffusion` takes const scores.
+- Candidates left for the module phases: `normalizeMatrix`, `scaleMatrix`, `zscore`, `robust_zscore` and `tzscoret`
   (in place, undocumented).
 
 **Rationale:**
@@ -586,6 +586,28 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 
 - `../../../plans/core_cleanup/P3_shared_cpp_seams.md` (P3.7, Results)
 - `../../../tests/test_const_inputs.py`
+
+---
+
+## Network (P6, 2026-12-26)
+
+**Decision:**
+
+- `build_network` has one index and one query loop (`NeighborSearch`), which calls back once per cell with
+  its candidates in order of distance. `assembleGraph` (`network/neighbor_graph.hpp`) turns the kept
+  neighbors into the graph. An accelerated search would replace the first and keep the second.
+- Edges are joined by binary search in sorted rows, without a global edge list or sort. For l2 and ip,
+  k\*nn and knn still scale similarities differently (by cell and by neighbor), as before.
+- The `jsd` distance uses one logarithm per element and values stored with each cell, and is chosen at
+  runtime among SSE2, AVX2 and AVX-512 on x86-64. Results differ in the last bits between versions.
+- A deterministic policy inserts cells into the index on one thread.
+- Diffusion does not copy the graph: `PreparedGraph` holds a view and two scaling vectors. Scores are
+  stored by cell. Sums over cells are formed over fixed blocks, so results do not depend on the thread count.
+- Coreness runs on the graph itself and skips neighbors with another label.
+- hnswlib carries two local patches (`include/extern/hnswlib/VENDORED_PATCHES.md`).
+
+**Rationale and evidence:** `../../../context/DECISIONS.md` ("Network construction parameters"),
+`../../../plans/core_cleanup/P6_network_downstream.md`.
 
 ---
 

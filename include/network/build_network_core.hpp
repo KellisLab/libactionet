@@ -71,8 +71,9 @@ namespace actionet {
     ///   so no float32 copy of the matrix is made. Values must be finite as float32
     ///   (std::invalid_argument otherwise).
     /// @param params Algorithm parameters; `params.thread_no` is ignored.
-    /// @param pol Threads and cancellation. With more than one thread, the HNSW index and hence the
-    ///   graph depend on the timing of the threads.
+    /// @param pol Threads, cancellation and messages. With more than one thread, the HNSW index and
+    ///   hence the graph depend on the timing of the threads. With `pol.deterministic`, cells are
+    ///   inserted on one thread, and the graph is the same for every thread count.
     CSRGraph buildNetworkCore(const DenseView& X, const BuildNetworkParams& params, const ExecutionPolicy& pol);
 
     /// @brief Core kNN graph builder.  Layout-neutral hot path.

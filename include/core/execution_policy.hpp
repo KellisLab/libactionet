@@ -21,6 +21,7 @@ struct ExecutionPolicy {
     uint64_t seed = 0;
     size_t memory_budget_bytes = 0;  // 0 = kernel default
     const CancellationToken* cancel = nullptr;  // explicit token; wins over the thread-local bridge
+    bool verbose = true;             // progress messages on stdout, in functions that print any
 
     // Threads for a new parallel region: 1 below any OpenMP region or inside an
     // OuterParallelRegionScope, otherwise n_threads resolved against cap

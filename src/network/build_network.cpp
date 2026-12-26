@@ -58,6 +58,12 @@ struct PhaseTimer {
     }
 };
 
+inline void say(const ExecutionPolicy& pol, const char* message) {
+    if (!pol.verbose) return;
+    stdout_printf("%s", message);
+    FLUSH;
+}
+
 inline arma::uword checked_arma_uword(std::uint64_t value, const char* name) {
     if (value > static_cast<std::uint64_t>(std::numeric_limits<arma::uword>::max())) {
         throw std::runtime_error(
@@ -283,19 +289,16 @@ actionet::CSRGraph build_graph(const DenseView& X, const actionet::BuildNetworkP
 
     actionet::NeighborRows rows(n, pol.resolved_threads(static_cast<int64_t>(n)));
     {
-        stdout_printf("\tBuilding index ... ");
-        FLUSH;
+        say(pol, "\tBuilding index ... ");
         actionet::NeighborSearch search(p.distance_metric, n, dim, hnsw_dim, h.M, h.ef_construction, h.ef);
         {
             PhaseTimer _t("index");
             search.insert(reader, pol);
         }
-        stdout_printf("done\n");
-        FLUSH;
+        say(pol, "done\n");
 
-        stdout_printf(p.algorithm == "knn" ? "\tConstructing kNN edges ... "
-                                           : "\tConstructing adaptive-nearest neighbor graph ... ");
-        FLUSH;
+        say(pol, p.algorithm == "knn" ? "\tConstructing kNN edges ... "
+                                      : "\tConstructing adaptive-nearest neighbor graph ... ");
         PhaseTimer _t("query");
         search.for_each_query(reader, query_k, pol, [&](std::size_t cell, const actionet::Candidates& nearest,
                                                         int thread) {
@@ -306,24 +309,23 @@ actionet::CSRGraph build_graph(const DenseView& X, const actionet::BuildNetworkP
             }
             rows.set(cell, row, thread);
         });
-        stdout_printf("done\n");
-        FLUSH;
+        say(pol, "done\n");
     }  // frees the index before the graph is assembled
 
-    stdout_printf("\tFinalizing network ... ");
-    FLUSH;
+    say(pol, "\tFinalizing network ... ");
     PhaseTimer _t("assemble");
     actionet::CSRGraph g = actionet::assembleGraph(std::move(rows), similarity, p.mutual_edges_only, pol);
-    stdout_printf("done\n");
-    FLUSH;
+    say(pol, "done\n");
     return g;
 }
 
 actionet::CSRGraph buildNetworkCore_KstarNN(const DenseView& X, const actionet::BuildNetworkParams& p,
                                             const ResolvedHnswParams& h, const ExecutionPolicy& pol) {
-    stdout_printf("Building adaptive network (density = %.2f, M = %zu, ef_construction = %zu, ef = %zu)\n",
-                  p.density, h.M, h.ef_construction, h.ef);
-    FLUSH;
+    if (pol.verbose) {
+        stdout_printf("Building adaptive network (density = %.2f, M = %zu, ef_construction = %zu, ef = %zu)\n",
+                      p.density, h.M, h.ef_construction, h.ef);
+        FLUSH;
+    }
     if (!(p.density > 0.0)) throw std::runtime_error("density must be positive for k*nn");
 
     const auto n = static_cast<std::size_t>(X.rows);
@@ -339,9 +341,11 @@ actionet::CSRGraph buildNetworkCore_KstarNN(const DenseView& X, const actionet::
 
 actionet::CSRGraph buildNetworkCore_KNN(const DenseView& X, const actionet::BuildNetworkParams& p,
                                         const ResolvedHnswParams& h, const ExecutionPolicy& pol) {
-    stdout_printf("Building fixed-degree network (k = %d, M = %zu, ef_construction = %zu, ef = %zu)\n",
-                  p.k, h.M, h.ef_construction, h.ef);
-    FLUSH;
+    if (pol.verbose) {
+        stdout_printf("Building fixed-degree network (k = %d, M = %zu, ef_construction = %zu, ef = %zu)\n",
+                      p.k, h.M, h.ef_construction, h.ef);
+        FLUSH;
+    }
 
     const auto n = static_cast<std::size_t>(X.rows);
     if (n < 2 || p.k == 0) return make_empty_graph(n);

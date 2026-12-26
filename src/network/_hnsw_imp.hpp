@@ -40,11 +40,12 @@ public:
         index_->setEf(ef);
     }
 
-    // Inserts every row.  On several threads, the index depends on their timing.
+    // Inserts every row.  On several threads, the index depends on their timing, so a
+    // deterministic policy uses one.
     template <class Reader>
     void insert(const Reader& reader, const ExecutionPolicy& pol) {
         const auto n = static_cast<long long>(n_cells_);
-        const int n_threads = pol.resolved_threads(n);
+        const int n_threads = pol.deterministic ? 1 : pol.resolved_threads(n);
         ParallelGuard guard(pol);
         #pragma omp parallel num_threads(n_threads)
         {

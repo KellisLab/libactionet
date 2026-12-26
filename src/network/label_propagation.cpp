@@ -50,8 +50,10 @@ namespace actionet {
         int it;
         for (it = 0; it < iters; it++) {
             cancellation_point();
-            stdout_printf("\rLPA iteration %d/%d", it, iters);
-            FLUSH;
+            if (pol.verbose) {
+                stdout_printf("\rLPA iteration %d/%d", it, iters);
+                FLUSH;
+            }
 
             arma::vec vals = arma::unique(updated_labels);
             arma::uvec idx = arma::find(0 <= vals);
@@ -71,8 +73,10 @@ namespace actionet {
             // revert-back the vertices that need to be fixed
             updated_labels(fixed_labels) = labels(fixed_labels);
         }
-        stdout_printf("\rLPA iteration %d/%d\n", it, iters);
-        FLUSH;
+        if (pol.verbose) {
+            stdout_printf("\rLPA iteration %d/%d\n", it, iters);
+            FLUSH;
+        }
 
         return (updated_labels);
     }

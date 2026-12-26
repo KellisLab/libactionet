@@ -4,13 +4,15 @@
 #include "colorspace.h"
 
 namespace actionet {
-    arma::mat computeNodeColors(const arma::mat& coordinates, int thread_no) {
+    arma::mat computeNodeColors(const arma::mat& coordinates, int thread_no, bool verbose) {
         if (coordinates.n_cols < 3) {
             throw std::invalid_argument("Invalid matrix size (coordinates.n_cols < 3)");
         }
 
-        stdout_printf("Computing node colors ... ");
-        FLUSH;
+        if (verbose) {
+            stdout_printf("Computing node colors ... ");
+            FLUSH;
+        }
 
         int threads_use = get_num_threads(0, thread_no);
         arma::mat U;
@@ -36,8 +38,10 @@ namespace actionet {
             rgb_cols(i, 1) = std::min(1.0, std::max(0.0, g_channel));
             rgb_cols(i, 2) = std::min(1.0, std::max(0.0, b_channel));
         }
-        stdout_printf("done\n");
-        FLUSH;
+        if (verbose) {
+            stdout_printf("done\n");
+            FLUSH;
+        }
 
         return (rgb_cols);
     }

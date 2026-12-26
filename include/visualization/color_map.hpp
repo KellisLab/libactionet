@@ -8,8 +8,9 @@ namespace actionet {
     ///
     /// @param coordinates Embedding coordinates (cells x 3).
     /// @param thread_no Number of threads (0 = auto).
+    /// @param verbose Print progress messages.
     /// @return RGB colors (cells x 3, range [0,1]).
-    arma::mat computeNodeColors(const arma::mat& coordinates, int thread_no);
+    arma::mat computeNodeColors(const arma::mat& coordinates, int thread_no, bool verbose = true);
 } // actionet
 
 #endif //ACTIONET_COLOR_MAP_HPP
