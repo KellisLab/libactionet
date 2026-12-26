@@ -255,6 +255,20 @@ This document records **deliberate architectural and operational decisions** for
   strided sum is vectorized differently and rounds differently.
 - Results are bitwise unchanged.
 
+**Landed since (2026-12-26): lazy gradient and `GradientScreen`.**
+
+- `activeSet_arma` keeps the residual `M x - b` and computes gradients at the active
+  columns for a step, and at all columns only for the optimality test.
+- `GradientScreen` (one per archetype) skips that scan when it can prove its result:
+  after a scan at `r0`, columns outside a short list have gradient at least `threshold`,
+  so at `r` they have at least `threshold - max|M_j| |r - r0|`. The bound allows for
+  rounding, and a screened solve is bitwise equal to an unscreened one.
+- T1 for `runAA`, `runACTION`, `mergeArchetypes` and
+  `runSimplexRegression(computeXtX = false)`: the gradient is computed directly
+  instead of being accumulated.
+- Measurements and the rejected warm start: `../../../context/DECISIONS.md`, under the
+  same title.
+
 **Related:**
 
 - `../../../plans/openblas_threading_and_odr_findings.md`

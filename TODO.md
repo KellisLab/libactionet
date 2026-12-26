@@ -59,6 +59,7 @@
   * `runSimplexRegression` and `runACTION` raise an R error when the active-set solver runs out of space, which happens for entries of about 100 and above. They used to write past the buffers. R's `runACTION` normalizes by default, so only `prenormalize = FALSE` on unscaled data is affected.
   * Opportunity (T1 when adopted): the core can L1-normalize the input itself (`ACTIONOptions::prenormalize`, off in the `runACTION` shim), in one pass that is also the only copy of the input. R could pass it and drop its `normalize.matrix` call. Check first that both give the same norms up to rounding.
   * Verified in R (2026-12-26, Linux, R 4.6.1): `actionet-r` `bfaf1e8` builds against P5 with no warnings, testthat passes (94 expectations), and reductions, corrections, `runACTION`, networks, layouts and feature stats are identical to the pre-P5 core.
+  * After P5.B1 (2026-12-26): `runACTION`, `runAA`, `mergeArchetypes` and `runSimplexRegression(computeXtX = false)` change in the last digits (T1: same assignments, C and H within about 1e-12), and `runACTION` takes about half the time. Not yet rebuilt in R.
   * Shims kept for R: `runACTION(cells x d, ...)` with field output over `runACTION_internal(d x cells, ACTIONOptions, ExecutionPolicy)`, and `mergeArchetypes(..., int thread_no)` over the `ExecutionPolicy` overload.
 
 ## Secondary
