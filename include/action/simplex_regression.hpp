@@ -28,6 +28,16 @@ namespace actionet {
     arma::mat runSimplexRegression(const arma::mat& A, const arma::mat& B, bool computeXtX,
                                    const ExecutionPolicy& pol);
 
+    struct SimplexWorkspace;  // utils_internal/utils_active_set.hpp
+
+    /// @brief The same with reused scratch and output.
+    ///
+    /// @param ws Scratch, grown as needed. Not for concurrent calls.
+    /// @param X Solution, resized to A.n_cols x B.n_cols and overwritten. Its memory is
+    ///          reused when the size already matches, so it may alias a column block.
+    void runSimplexRegression(const arma::mat& A, const arma::mat& B, bool computeXtX, const ExecutionPolicy& pol,
+                              SimplexWorkspace& ws, arma::mat& X);
+
     /// @brief The same with all available threads.
     arma::mat runSimplexRegression(const arma::mat& A, const arma::mat& B, bool computeXtX = false);
 } // namespace actionet

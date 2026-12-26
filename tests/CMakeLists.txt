@@ -24,6 +24,14 @@ add_executable(test_action_decomp test_action_decomp.cpp)
 target_link_libraries(test_action_decomp PRIVATE actionet)
 add_test(NAME action_decomp COMMAND test_action_decomp)
 
+# Includes internal headers (see test_index_overflow).
+add_executable(test_active_set test_active_set.cpp)
+target_link_libraries(test_active_set PRIVATE actionet)
+target_include_directories(test_active_set
+    PRIVATE
+        $<TARGET_PROPERTY:actionet,INCLUDE_DIRECTORIES>)
+add_test(NAME active_set COMMAND test_active_set)
+
 add_executable(test_action_post test_action_post.cpp)
 target_link_libraries(test_action_post PRIVATE actionet)
 add_test(NAME action_post COMMAND test_action_post)

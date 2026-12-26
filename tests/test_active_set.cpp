@@ -1,0 +1,147 @@
+// Active-set solvers and runSimplexRegression with reused workspaces: a solve reads nothing
+// an earlier one left behind, and results do not depend on the overload or thread count.
+//
+// Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_active_set
+
+#include "action/simplex_regression.hpp"
+#include "utils_internal/utils_active_set.hpp"
+#include "utils_internal/utils_small_dense.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+using actionet::ActiveSetWorkspace;
+namespace policy = actionet::utils_internal::action_numeric_policy;
+
+constexpr double kLambda = policy::simplex_l2_regularization;
+constexpr double kEpsilon = policy::simplex_optimality_tolerance;
+
+int g_tests_run = 0;
+int g_tests_failed = 0;
+
+void report(bool ok, const std::string& name) {
+    ++g_tests_run;
+    if (!ok) ++g_tests_failed;
+    std::fprintf(stderr, "  %s  %s\n", ok ? "PASS" : "FAIL", name.c_str());
+}
+
+bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
+    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
+           std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
+}
+
+// Oversized for every problem below, with every value poisoned.
+ActiveSetWorkspace poisoned_workspace() {
+    ActiveSetWorkspace ws;
+    ws.reserve(200, 700);
+    ws.MRed.resize(200 * 201);
+    ws.MTMRed.resize(700 * 201);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (std::vector<double>* v : {&ws.c, &ws.Gplus, &ws.Mx, &ws.MRedPRed, &ws.A, &ws.xRed, &ws.gRed, &ws.GinvA,
+                                   &ws.Ginvg, &ws.PRed, &ws.UB, &ws.UAiB, &ws.GRedinv, &ws.MRed, &ws.MTMRed}) {
+        std::fill(v->begin(), v->end(), nan);
+    }
+    std::fill(ws.NASet.begin(), ws.NASet.end(), 1 << 20);
+    std::fill(ws.NAMask.begin(), ws.NAMask.end(), static_cast<unsigned char>(255));
+    return ws;
+}
+
+struct Problem {
+    arma::mat A;  // unit-norm-ish design
+    arma::mat B;  // targets: mixtures of columns of A plus noise, so several columns are active
+};
+
+Problem make_problem(arma::uword rows, arma::uword cols, arma::uword targets) {
+    arma::arma_rng::set_seed(rows * 1000 + cols);
+    Problem p;
+    p.A = arma::normalise(arma::randn(rows, cols), 2, 0);
+    const arma::mat weights = arma::normalise(arma::pow(arma::randu(cols, targets), 8), 1, 0);
+    p.B = p.A * weights + 0.05 * arma::randn(rows, targets);
+    return p;
+}
+
+void test_poisoned_workspace() {
+    // Skinny, wide and square designs, and one above the inline-kernel limit (BLAS paths).
+    const arma::uword shapes[][2] = {{12, 7}, {8, 600}, {20, 20}, {130, 140}, {3, 40}};
+    ActiveSetWorkspace reused = poisoned_workspace();
+    int max_active = 0;
+    for (const auto& shape : shapes) {
+        const Problem p = make_problem(shape[0], shape[1], 25);
+        const arma::mat G = actionet::utils_internal::small_dense::gram(p.A, kLambda * kLambda);
+        bool plain_ok = true, gram_ok = true;
+        for (arma::uword i = 0; i < p.B.n_cols; ++i) {
+            const arma::vec b = p.B.col(i);
+            arma::vec x(p.A.n_cols);
+            x.fill(arma::datum::nan);
+            ActiveSetWorkspace poisoned = poisoned_workspace();
+            for (ActiveSetWorkspace* ws : {&poisoned, &reused}) {
+                actionet::activeSet_arma(p.A, b.memptr(), kLambda, kEpsilon, *ws, x.memptr());
+                plain_ok &= bitwise_equal(x, actionet::activeSet_arma(p.A, b, kLambda, kEpsilon));
+                actionet::activeSetS_arma(p.A, b.memptr(), G, kLambda, kEpsilon, *ws, x.memptr());
+                gram_ok &= bitwise_equal(x, actionet::activeSetS_arma(p.A, b, G, kLambda, kEpsilon));
+            }
+            max_active = std::max(max_active, static_cast<int>(arma::accu(x > 1e-6)));
+        }
+        const std::string name = std::to_string(shape[0]) + " x " + std::to_string(shape[1]);
+        report(plain_ok, name + ": activeSet_arma ignores the workspace's old contents");
+        report(gram_ok, name + ": activeSetS_arma ignores the workspace's old contents");
+    }
+    report(max_active >= 5, "the problems have several active columns (" + std::to_string(max_active) + ")");
+}
+
+void test_regression_overloads() {
+    const Problem p = make_problem(10, 15, 300);
+    for (bool gram : {false, true}) {
+        const std::string kind = gram ? "Gram" : "no Gram";
+        const arma::mat expected = actionet::runSimplexRegression(p.A, p.B, gram);
+        actionet::SimplexWorkspace ws;
+        ws.solvers.push_back(poisoned_workspace());
+        for (int threads : {1, 4}) {
+            const actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(threads);
+            report(bitwise_equal(actionet::runSimplexRegression(p.A, p.B, gram, pol), expected),
+                   kind + ": policy overload, " + std::to_string(threads) + " threads");
+            arma::mat X(15, 300, arma::fill::value(arma::datum::nan));
+            const double* memory = X.memptr();
+            actionet::runSimplexRegression(p.A, p.B, gram, pol, ws, X);
+            report(bitwise_equal(X, expected) && X.memptr() == memory,
+                   kind + ": workspace overload writes in place, " + std::to_string(threads) + " threads");
+        }
+    }
+}
+
+void test_failure_leaves_workspace_usable() {
+    const Problem p = make_problem(3, 60, 50);
+    for (int threads : {1, 4}) {
+        const actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(threads);
+        actionet::SimplexWorkspace ws;
+        arma::mat X;
+        bool threw = false;
+        try {
+            actionet::runSimplexRegression(1e4 * p.A, 1e3 * p.B, false, pol, ws, X);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        actionet::runSimplexRegression(p.A, p.B, false, pol, ws, X);
+        report(threw && bitwise_equal(X, actionet::runSimplexRegression(p.A, p.B, false)),
+               "a full active set throws and the workspace stays usable, " + std::to_string(threads) + " threads");
+    }
+}
+
+} // anonymous namespace
+
+int main() {
+    std::fprintf(stderr, "Running active-set workspace tests\n");
+
+    test_poisoned_workspace();
+    test_regression_overloads();
+    test_failure_leaves_workspace_usable();
+
+    std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
+    return g_tests_failed == 0 ? 0 : 1;
+}
