@@ -441,6 +441,21 @@ void share_blocks(std::ptrdiff_t n_blocks, bool share, Body&& body) {
     if (work.token != nullptr && work.token->requested()) throw Cancelled();
 }
 
+// Body: void(std::ptrdiff_t block).  Runs blocks 0, ..., n_blocks - 1 on a new team, or, where
+// pol resolves to one thread (inside a parallel region), through share_blocks().  Either way,
+// body may index per-thread scratch with omp_get_thread_num(), and cancellation_point() works.
+template <class Body>
+void for_each_block(std::ptrdiff_t n_blocks, const ExecutionPolicy& pol, bool share, Body&& body) {
+    ExecutionPolicy block_pol = pol;
+    block_pol.n_threads = pol.resolved_threads(static_cast<int>(n_blocks));
+    if (block_pol.n_threads > 1) {
+        parallel_for_safe(0, n_blocks, block_pol, Schedule::Static(), body);
+    } else {
+        const CancellationScope scope(effective_token(pol));
+        share_blocks(n_blocks, share, body);
+    }
+}
+
 } // namespace actionet
 
 #endif //ACTIONET_CORE_PARALLEL_HPP

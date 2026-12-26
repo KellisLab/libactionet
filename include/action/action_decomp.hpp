@@ -60,13 +60,16 @@ namespace actionet {
     /// @param k_max Maximum number of archetypes. -1 selects the largest possible value, the
     ///              smaller dimension of <code>S_r</code>; larger values are lowered to it.
     ///              Past the rank of <code>S_r</code>, SPA would select from rounding noise.
-    /// @param max_it Maximum number of iterations for AA.
-    /// @param tol Convergence tolerance for AA.
-    /// @param pol Threads (one level per thread at a time) and cancellation.
+    /// @param max_it Maximum number of iterations for AA, at least 1.
+    /// @param tol Convergence tolerance for AA. Below machine epsilon AA never stops early
+    ///            (see <code>runAA()</code>).
+    /// @param pol Threads and cancellation. Each level runs on one thread, and threads
+    ///            without a level help with the running ones on 4096 cells or more.
     ///
     /// @return <code>ResACTION</code> with SPA selections, pre-stacked C/H matrices, and the
     ///         clamped k-range with its per-k block offsets.
-    /// @throws std::invalid_argument if the clamped k-range is empty.
+    /// @throws std::invalid_argument if the clamped k-range is empty, max_it is below 1 or
+    ///         tol is NaN.
     ResACTION
         decompACTION(const arma::mat& S_r, int k_min, int k_max, int max_it, double tol, const ExecutionPolicy& pol);
 

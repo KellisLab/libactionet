@@ -12,9 +12,9 @@ namespace actionet {
     struct ACTIONOptions {
         int k_min = 2;                  ///< Minimum number of archetypes; values below 2 are raised to 2.
         int k_max = 30;                 ///< Maximum number of archetypes, or -1. Clamped as in decompACTION().
-        int max_it = 100;               ///< Maximum number of iterations for AA.
-        double tol = 1e-6;              ///< Convergence tolerance for AA.
-        double spec_th = -3;            ///< Specificity threshold (z-score) for pruning.
+        int max_it = 100;               ///< Maximum number of iterations for AA, at least 1.
+        double tol = 1e-6;              ///< Convergence tolerance for AA; see runAA().
+        double spec_th = -3;            ///< Archetypes with a specificity z-score below this are dropped.
         int min_obs = 3;                ///< Minimum observations per archetype.
         bool return_c_matrices = true;  ///< Keep C_stacked and C_merged in the result.
         bool prenormalize = false;      ///< Run on l1NormalizeCells(S_r) instead of S_r.
@@ -55,8 +55,8 @@ namespace actionet {
     /// @param opt Parameters.
     /// @param pol Threads and cancellation.
     ///
-    /// @throws std::invalid_argument if the clamped k-range is empty or every archetype is
-    ///         pruned.
+    /// @throws std::invalid_argument if the clamped k-range is empty, every archetype is
+    ///         pruned, max_it is below 1 or tol is NaN.
     ACTIONResult runACTION_internal(const DenseView& S_r, const ACTIONOptions& opt, const ExecutionPolicy& pol = {});
 
     /// @brief ACTION for cells x dimensions input, with field output. Kept for
@@ -66,9 +66,9 @@ namespace actionet {
     /// @param k_min Minimum number of archetypes (>= 2).
     /// @param k_max Maximum number of archetypes. Values above <code>S_r.n_cols</code> or
     ///              <code>S_r.n_rows</code> are lowered to the smaller of the two.
-    /// @param max_it Maximum number of iterations for AA.
-    /// @param tol Convergence tolerance for AA.
-    /// @param spec_th Specificity threshold (z-score) for pruning.
+    /// @param max_it Maximum number of iterations for AA, at least 1.
+    /// @param tol Convergence tolerance for AA; see <code>runAA()</code>.
+    /// @param spec_th Archetypes with a specificity z-score below this are dropped.
     /// @param min_obs Minimum observations per archetype.
     /// @param thread_no Number of CPU threads (0 = auto).
     /// @param return_c_matrices Whether to retain and return C_stacked/C_merged

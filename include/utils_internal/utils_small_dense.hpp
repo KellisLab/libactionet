@@ -161,25 +161,6 @@ inline arma::mat gram(const arma::mat& matrix, double element_offset = 0.0) {
     return result;
 }
 
-// residual = data - left * right, reusing residual's memory when its size matches.
-inline void residual_product(const arma::mat& data, const arma::mat& left,
-                             const arma::mat& right, arma::mat& residual) {
-    if (!use_inline_kernel(left.n_rows, left.n_cols) &&
-        !use_inline_kernel(right.n_rows, right.n_cols)) {
-        residual = data - left * right;
-        return;
-    }
-
-    residual = data;
-    const int rows = static_cast<int>(data.n_rows);
-    for (arma::uword col = 0; col < data.n_cols; ++col) {
-        double* output = residual.colptr(col);
-        for (arma::uword inner = 0; inner < left.n_cols; ++inner)
-            axpy(rows, -right(inner, col), left.colptr(inner), 1,
-                 output, 1, true);
-    }
-}
-
 inline double frobenius_norm(const arma::mat& matrix) {
     if (!use_inline_kernel(matrix.n_rows, matrix.n_cols))
         return arma::norm(matrix, "fro");
@@ -193,9 +174,9 @@ inline double frobenius_norm(const arma::mat& matrix) {
 }
 
 // Clamps to [0, 1] and scales each column to sum to 1; zero columns stay zero.
+// For a block of a matrix, pass the kernel of the whole matrix: the kernels round differently.
 inline void clamp_and_normalize_columns(double* matrix, arma::uword rows, arma::uword cols,
-                                        arma::uword leading_dimension) {
-    const bool inline_kernel = use_inline_kernel(rows, cols);
+                                        arma::uword leading_dimension, bool inline_kernel) {
     for (arma::uword col = 0; col < cols; ++col) {
         double* values = matrix + col * leading_dimension;
         if (!inline_kernel) {
@@ -212,6 +193,11 @@ inline void clamp_and_normalize_columns(double* matrix, arma::uword rows, arma::
         if (column_norm > 0.0)
             scale(static_cast<int>(rows), 1.0 / column_norm, values, 1, true);
     }
+}
+
+inline void clamp_and_normalize_columns(double* matrix, arma::uword rows, arma::uword cols,
+                                        arma::uword leading_dimension) {
+    clamp_and_normalize_columns(matrix, rows, cols, leading_dimension, use_inline_kernel(rows, cols));
 }
 
 inline void clamp_and_normalize_columns(arma::mat& matrix) {

@@ -1,13 +1,14 @@
 // Solves the standard Archetypal Analysis (AA) problem
 #include "action/aa.hpp"
+#include "action/simplex_regression.hpp"
 #include "core/checks.hpp"
 #include "core/parallel.hpp"
 #include "utils_internal/utils_active_set.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
+#include <cmath>
 #include <limits>
-#include <omp.h>
 
 namespace actionet {
 
@@ -18,40 +19,6 @@ namespace actionet {
         // Cells per partial sum of the cross products. Fixed, so that the order of the
         // additions, and with it the result, does not depend on who computes the blocks.
         constexpr arma::uword kCellsPerBlock = 4096;
-        constexpr arma::uword kCellsPerRegressionBlock = 1024;
-
-        // Blocks on a new team, or inside a parallel region on this thread and, with share,
-        // on idle threads of its team.
-        template <class Body>
-        void for_each_block(arma::uword n_blocks, const ExecutionPolicy& pol, bool share, Body&& body) {
-            const auto n = static_cast<std::ptrdiff_t>(n_blocks);
-            if (pol.resolved_threads(static_cast<int>(n_blocks)) > 1) {
-                ExecutionPolicy block_pol = pol;
-                block_pol.n_threads = pol.resolved_threads(static_cast<int>(n_blocks));
-                parallel_for_safe(0, n, block_pol, Schedule::Static(), body);
-            } else {
-                share_blocks(n, share, body);
-            }
-        }
-
-        // H = argmin |A - W H| over the simplex, one column (cell) at a time.
-        // Same as runSimplexRegression(W, A, true, ...).
-        void update_H(const arma::mat& A, const arma::mat& W, arma::mat& H, AAWorkspace& ws,
-                      const ExecutionPolicy& pol, bool share) {
-            constexpr double lambda2 = numeric_policy::simplex_l2_regularization;
-            const arma::mat G = small_dense::gram(W, lambda2 * lambda2);
-            const arma::uword n = A.n_cols, k = W.n_cols;
-            const auto n_threads = static_cast<std::size_t>(std::max(omp_get_num_threads(), pol.resolved_threads()));
-            if (ws.simplex.solvers.size() < n_threads) ws.simplex.solvers.resize(n_threads);
-            for_each_block((n + kCellsPerRegressionBlock - 1) / kCellsPerRegressionBlock, pol, share, [&](std::ptrdiff_t block) {
-                ActiveSetWorkspace& solver = ws.simplex.solvers[omp_get_thread_num()];
-                const arma::uword begin = block * kCellsPerRegressionBlock;
-                const arma::uword end = std::min(n, begin + kCellsPerRegressionBlock);
-                for (arma::uword j = begin; j < end; j++)
-                    activeSetS_arma(W, A.colptr(j), G, lambda2, numeric_policy::simplex_optimality_tolerance, solver, H.colptr(j));
-                small_dense::clamp_and_normalize_columns(H.colptr(begin), k, end - begin, k);
-            });
-        }
 
         // With R = A - W H: ws.RHt = R * H', ws.HHt = H * H', and |R|^2. One pass over the cells;
         // R exists only one column at a time.
@@ -126,6 +93,8 @@ namespace actionet {
         // to C_out[0], ..., C_out[k - 1].
         void solve_aa(const arma::mat& A, int max_it, double tol, AAWorkspace& ws, SparseColumn* C_out,
                       const ExecutionPolicy& pol, bool share) {
+            throw_if(max_it < 1, "Archetypal analysis: the maximum number of iterations must be at least 1, got ", max_it);
+            throw_if(std::isnan(tol), "Archetypal analysis: the tolerance is NaN");
             const CancellationScope scope(effective_token(pol));
 
             const arma::uword n = A.n_cols;
@@ -156,7 +125,7 @@ namespace actionet {
 
             for (int it = 0; it < max_it; it++) {
                 cancellation_point();
-                update_H(A, W, H, ws, pol, share);
+                runSimplexRegression(W, A, /*computeXtX=*/true, pol, ws.simplex, H, share);
 
                 // H is fixed while the archetypes move one by one, by -delta_i. The residual is then
                 // R + sum_l delta_l h_l', and is needed only through its products with the rows of H.

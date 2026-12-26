@@ -35,8 +35,9 @@ namespace actionet {
     /// @param ws Scratch, grown as needed. Not for concurrent calls.
     /// @param X Solution, resized to A.n_cols x B.n_cols and overwritten. Its memory is
     ///          reused when the size already matches, so it may alias a column block.
+    /// @param share Inside a parallel region: let idle threads help (share_blocks()).
     void runSimplexRegression(const arma::mat& A, const arma::mat& B, bool computeXtX, const ExecutionPolicy& pol,
-                              SimplexWorkspace& ws, arma::mat& X);
+                              SimplexWorkspace& ws, arma::mat& X, bool share = false);
 
     /// @brief The same with all available threads.
     arma::mat runSimplexRegression(const arma::mat& A, const arma::mat& B, bool computeXtX = false);

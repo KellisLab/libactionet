@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -198,6 +200,29 @@ void test_aa_job() {
     report(rejected, "run_aa_job rejects a leading dimension of H below k");
 }
 
+// Without an iteration the output would be all zeros, and a NaN tolerance never stops early.
+void test_bad_settings_throw() {
+    const arma::mat S_r = reduced_input(6, 40, 3);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::pair<int, double> settings[] = {{0, 1e-6}, {-1, 1e-6}, {5, nan}};
+    int rejected = 0;
+    for (const auto& [max_it, tol] : settings) {
+        try {
+            actionet::runAA(S_r, S_r.head_cols(3), max_it, tol);
+        } catch (const std::invalid_argument&) {
+            ++rejected;
+        }
+        for (int threads : {1, 4}) {  // from inside the k-loop
+            try {
+                actionet::decompACTION(S_r, 2, 5, max_it, tol, threads);
+            } catch (const std::invalid_argument&) {
+                ++rejected;
+            }
+        }
+    }
+    report(rejected == 9, "max_it < 1 and a NaN tolerance throw", std::to_string(rejected) + " of 9 calls threw");
+}
+
 // Enough cells for idle threads to help with the running levels: more threads than levels,
 // fewer, and one must give the same bits.
 void test_shared_levels() {
@@ -219,6 +244,7 @@ int main() {
     test_clamp_to_rank();
     test_levels_match_standalone();
     test_aa_job();
+    test_bad_settings_throw();
     test_shared_levels();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);

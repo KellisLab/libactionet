@@ -46,9 +46,10 @@ namespace actionet {
     ///
     /// @param C_stacked Pre-stacked C matrix from <code>decompACTION()</code> (n_cells x T).
     /// @param H_stacked Pre-stacked H matrix from <code>decompACTION()</code> (T x n_cells).
-    /// @param spec_th Specificity threshold (z-score).
+    /// @param spec_th Archetypes with a specificity z-score below this are dropped.
     /// @param min_obs Minimum observations per archetype.
-    /// @param pol Threads and cancellation. The result does not depend on the thread count.
+    /// @param pol Threads and cancellation. The result does not depend on the thread count,
+    ///            which does not limit the correlations: they use the BLAS library's threads.
     ///
     /// @return <code>ResCollectArch</code> with pruned C/H and selected indices.
     /// @throws std::invalid_argument if no archetype is left.

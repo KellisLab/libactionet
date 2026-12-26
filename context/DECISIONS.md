@@ -251,9 +251,9 @@ This document records **deliberate architectural and operational decisions** for
 - `run_aa_job(AAJob, AAWorkspace, ExecutionPolicy)` solves one level and writes
   into the stacked C and H. It is the function a batched or device implementation
   would replace.
-- Row i of H is copied to a contiguous buffer before the kernels read it. A
-  strided sum is vectorized differently and rounds differently.
 - Results are bitwise unchanged.
+- Until the next change removed the stored residual, row i of H was copied to a
+  contiguous buffer first, because a strided sum rounds differently.
 
 **Landed since (2026-12-26): lazy gradient and `GradientScreen`.**
 
@@ -277,7 +277,11 @@ This document records **deliberate architectural and operational decisions** for
 - It does not use OpenMP tasks. The first version did: libgomp runs a `taskloop` on one
   thread once more than 64 tasks per thread are queued, so large inputs were not shared,
   and an owner waiting at the region's barrier could not poll for Ctrl-C.
-- A tolerance below machine epsilon stops AA only when `delta` is exactly 0.
+- A tolerance below machine epsilon stops AA only when `delta` is exactly 0. `max_it`
+  below 1 and a NaN tolerance throw `std::invalid_argument`.
+- The H update is `runSimplexRegression`, which works in blocks of at most 1024 columns
+  through `for_each_block`: a new team, or `share_blocks` inside a parallel region. The
+  block size does not affect results.
 - `row_correlations` replaces `arma::cor` in `collectArchetypes`.
 - C is sparse inside ACTION: `AAJob` returns `SparseColumn`s, and `decomposeLevels` and the
   sparse overloads of `collectArchetypes` and `mergeArchetypes` use `arma::sp_mat`. The
@@ -334,8 +338,8 @@ This document records **deliberate architectural and operational decisions** for
   `std::invalid_argument`.
 - `collectArchetypes` replaces NaN correlations (constant H rows) by 0, skips the
   specificity test when transitivity has no spread, and throws
-  `std::invalid_argument` when nothing is left. The overload for rvalues frees
-  each full matrix as soon as its retained part is copied.
+  `std::invalid_argument` when nothing is left. The overload for a sparse C takes
+  H by rvalue and frees it as soon as its retained rows are copied.
 - `mergeArchetypes` normalizes `H_stacked` in place. This is documented and kept,
   because `runACTION` returns that matrix.
 - The active-set solvers throw `std::invalid_argument` when the active set is
@@ -350,8 +354,9 @@ This document records **deliberate architectural and operational decisions** for
 **Rationale:** see the Python record, `../../../context/DECISIONS.md`, under the
 same title.
 
-**Effect:** T3 for `k_max` above the reduction dimension, in R too. Otherwise
-`runACTION` is bitwise unchanged for valid input.
+**Effect:** T3 for `k_max` above the reduction dimension, in R too. Otherwise these
+changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-12-26
+("BLAS policy", above) are T1.
 
 **Related:** `tests/test_action_decomp.cpp`, `tests/test_action_post.cpp`,
 `tests/test_active_set.cpp`; R follow-ups in `TODO.md`.
@@ -566,10 +571,10 @@ same title.
 - `normalizeGraph` mutates `G` in place by design, as its header documents.
 - The changes are const-only; non-const R arguments still bind, and no
   overload was removed.
-- Candidates left for the module phases: `collectArchetypes` (read-only
-  inputs, P5), `mergeArchetypes` (normalizes `H_stacked` in place,
-  undocumented, P5), `computeNetworkDiffusion` (`X0` read-only, P6),
-  `normalizeMatrix`, `scaleMatrix`, `zscore`, `robust_zscore` and `tzscoret`
+- Done in P5: `collectArchetypes` takes const inputs, and the header of
+  `mergeArchetypes` documents that it normalizes `H_stacked` in place.
+- Candidates left for the module phases: `computeNetworkDiffusion` (`X0`
+  read-only, P6), `normalizeMatrix`, `scaleMatrix`, `zscore`, `robust_zscore` and `tzscoret`
   (in place, undocumented).
 
 **Rationale:**

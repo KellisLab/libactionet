@@ -14,12 +14,15 @@ namespace actionet {
     ///
     /// @param A Input matrix (<em>vars</em> x <em>obs</em>).
     /// @param W0 Initial archetype matrix with <em>k</em> columns.
-    /// @param max_it Maximum number of iterations.
-    /// @param tol Convergence tolerance.
+    /// @param max_it Maximum number of iterations, at least 1.
+    /// @param tol Stop when the residual norm changes by less than this fraction of |A|.
+    ///            Below machine epsilon it never stops early: the result is that of max_it
+    ///            iterations.
     ///
     /// @return Field with 2 elements: {C, H}.
     /// - C: <code>arma::mat</code> (<b>A.n_cols</b> x <em>k</em>).
     /// - H: <code>arma::mat</code> (<em>k</em> x <b>A.n_cols</b>).
+    /// @throws std::invalid_argument if max_it is below 1 or tol is NaN.
     arma::field<arma::mat> runAA(const arma::mat& A, const arma::mat& W0, int max_it = 100, double tol = 1e-6);
 
     /// @brief The nonzero entries of one column of C, rows increasing. An archetype is a
@@ -38,8 +41,8 @@ namespace actionet {
     struct AAJob {
         const arma::mat& S_r_dxn;  ///< Reduced matrix, dimensions x cells.
         arma::uvec init_cols;      ///< The k cells whose columns start the archetypes.
-        int max_it;                ///< Maximum number of iterations.
-        double tol;                ///< Convergence tolerance.
+        int max_it;                ///< Maximum number of iterations, as in runAA().
+        double tol;                ///< Convergence tolerance, as in runAA().
         SparseColumn* C_out;       ///< k columns over the cells.
         double* H_out;             ///< k x cells, column-major.
         arma::uword ldh;           ///< Leading dimension of H_out, at least k.
