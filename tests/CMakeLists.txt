@@ -44,6 +44,10 @@ add_executable(test_hnsw_insert test_hnsw_insert.cpp)
 target_link_libraries(test_hnsw_insert PRIVATE actionet)
 add_test(NAME hnsw_insert COMMAND test_hnsw_insert)
 
+add_executable(test_neighbor_graph test_neighbor_graph.cpp)
+target_link_libraries(test_neighbor_graph PRIVATE actionet)
+add_test(NAME neighbor_graph COMMAND test_neighbor_graph)
+
 add_executable(test_parallel_safe test_parallel_safe.cpp)
 target_link_libraries(test_parallel_safe PRIVATE actionet)
 add_test(NAME parallel_safe COMMAND test_parallel_safe)

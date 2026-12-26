@@ -12,6 +12,8 @@
 #define ACTIONET_BUILD_NETWORK_CORE_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
+#include "core/views.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -62,6 +64,16 @@ namespace actionet {
         bool        mutual_edges_only = true;
         int         k                = 10;     ///< Used only for algorithm="knn"
     };
+
+    /// @brief Core kNN graph builder on a view.
+    ///
+    /// @param X Input (n_points x dim), float32 or float64, any strides. Rows are read one at a time,
+    ///   so no float32 copy of the matrix is made. Values must be finite as float32
+    ///   (std::invalid_argument otherwise).
+    /// @param params Algorithm parameters; `params.thread_no` is ignored.
+    /// @param pol Threads and cancellation. With more than one thread, the HNSW index and hence the
+    ///   graph depend on the timing of the threads.
+    CSRGraph buildNetworkCore(const DenseView& X, const BuildNetworkParams& params, const ExecutionPolicy& pol);
 
     /// @brief Core kNN graph builder.  Layout-neutral hot path.
     ///
