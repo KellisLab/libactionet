@@ -133,6 +133,18 @@ void test_failure_leaves_workspace_usable() {
     }
 }
 
+// Above the inline limit, normalizing column by column in place equals Armadillo's
+// whole-matrix expressions.
+void test_normalize_large_columns() {
+    arma::arma_rng::set_seed(5);
+    arma::mat M = arma::randn(135, 140);
+    M.col(3).fill(-1.0);
+    arma::mat expected = arma::clamp(M, 0.0, 1.0);
+    expected = arma::normalise(expected, 1);
+    actionet::utils_internal::small_dense::clamp_and_normalize_columns(M);
+    report(bitwise_equal(M, expected), "clamp_and_normalize_columns equals clamp and normalise");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -141,6 +153,7 @@ int main() {
     test_poisoned_workspace();
     test_regression_overloads();
     test_failure_leaves_workspace_usable();
+    test_normalize_large_columns();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

@@ -161,13 +161,16 @@ inline arma::mat gram(const arma::mat& matrix, double element_offset = 0.0) {
     return result;
 }
 
-inline arma::mat residual_product(const arma::mat& data, const arma::mat& left,
-                                  const arma::mat& right) {
+// residual = data - left * right, reusing residual's memory when its size matches.
+inline void residual_product(const arma::mat& data, const arma::mat& left,
+                             const arma::mat& right, arma::mat& residual) {
     if (!use_inline_kernel(left.n_rows, left.n_cols) &&
-        !use_inline_kernel(right.n_rows, right.n_cols))
-        return data - left * right;
+        !use_inline_kernel(right.n_rows, right.n_cols)) {
+        residual = data - left * right;
+        return;
+    }
 
-    arma::mat residual = data;
+    residual = data;
     const int rows = static_cast<int>(data.n_rows);
     for (arma::uword col = 0; col < data.n_cols; ++col) {
         double* output = residual.colptr(col);
@@ -175,7 +178,6 @@ inline arma::mat residual_product(const arma::mat& data, const arma::mat& left,
             axpy(rows, -right(inner, col), left.colptr(inner), 1,
                  output, 1, true);
     }
-    return residual;
 }
 
 inline double frobenius_norm(const arma::mat& matrix) {
@@ -190,25 +192,30 @@ inline double frobenius_norm(const arma::mat& matrix) {
     return std::sqrt(squared_norm);
 }
 
-inline void clamp_and_normalize_columns(arma::mat& matrix, double lower = 0.0,
-                                        double upper = 1.0) {
-    if (!use_inline_kernel(matrix.n_rows, matrix.n_cols)) {
-        matrix = arma::clamp(matrix, lower, upper);
-        matrix = arma::normalise(matrix, 1);
-        return;
-    }
-
-    for (arma::uword col = 0; col < matrix.n_cols; ++col) {
-        double* values = matrix.colptr(col);
+// Clamps to [0, 1] and scales each column to sum to 1; zero columns stay zero.
+inline void clamp_and_normalize_columns(double* matrix, arma::uword rows, arma::uword cols,
+                                        arma::uword leading_dimension) {
+    const bool inline_kernel = use_inline_kernel(rows, cols);
+    for (arma::uword col = 0; col < cols; ++col) {
+        double* values = matrix + col * leading_dimension;
+        if (!inline_kernel) {
+            arma::vec column(values, rows, /*copy_aux_mem=*/false, /*strict=*/true);
+            column = arma::clamp(column, 0.0, 1.0);
+            column = arma::normalise(column, 1);
+            continue;
+        }
         double column_norm = 0.0;
-        for (arma::uword row = 0; row < matrix.n_rows; ++row) {
-            values[row] = std::clamp(values[row], lower, upper);
+        for (arma::uword row = 0; row < rows; ++row) {
+            values[row] = std::clamp(values[row], 0.0, 1.0);
             column_norm += std::abs(values[row]);
         }
         if (column_norm > 0.0)
-            scale(static_cast<int>(matrix.n_rows), 1.0 / column_norm,
-                  values, 1, true);
+            scale(static_cast<int>(rows), 1.0 / column_norm, values, 1, true);
     }
+}
+
+inline void clamp_and_normalize_columns(arma::mat& matrix) {
+    clamp_and_normalize_columns(matrix.memptr(), matrix.n_rows, matrix.n_cols, matrix.n_rows);
 }
 
 } // namespace actionet::utils_internal::small_dense

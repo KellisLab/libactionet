@@ -3,6 +3,8 @@
 #define ACTIONET_AA_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
+#include "utils_internal/utils_active_set.hpp"
 
 // Exported
 namespace actionet {
@@ -17,6 +19,40 @@ namespace actionet {
     /// - C: <code>arma::mat</code> (<b>A.n_cols</b> x <em>k</em>).
     /// - H: <code>arma::mat</code> (<em>k</em> x <b>A.n_cols</b>).
     arma::field<arma::mat> runAA(const arma::mat& A, const arma::mat& W0, int max_it = 100, double tol = 1e-6);
+
+    /// @brief One AA problem of an ACTION decomposition: k archetypes started from k cells,
+    /// with caller-owned output.
+    ///
+    /// This is the unit a batched or device implementation would replace: jobs share
+    /// S_r_dxn, are otherwise independent, and touch their output only through these
+    /// pointers. C_out is scratch until the job returns; H_out is written once, at the end.
+    struct AAJob {
+        const arma::mat& S_r_dxn;  ///< Reduced matrix, dimensions x cells.
+        arma::uvec init_cols;      ///< The k cells whose columns start the archetypes.
+        int max_it;                ///< Maximum number of iterations.
+        double tol;                ///< Convergence tolerance.
+        double* C_out;             ///< Cells x k, column-major.
+        arma::uword ldc;           ///< Leading dimension of C_out, at least the number of cells.
+        double* H_out;             ///< k x cells, column-major.
+        arma::uword ldh;           ///< Leading dimension of H_out, at least k.
+    };
+
+    /// @brief Buffers of an AA run, sized at its start and reused by every iteration.
+    ///
+    /// They keep their memory between runs with the same shape. Not for concurrent use.
+    struct AAWorkspace {
+        arma::mat W;                    // dimensions x k: the archetypes
+        arma::mat H;                    // k x cells
+        arma::mat R;                    // dimensions x cells: the residual S_r - W H
+        arma::vec h;                    // cells: one row of H, contiguous
+        arma::vec b, w_new, delta;      // dimensions
+        SimplexWorkspace simplex;
+    };
+
+    /// @brief Solve one job.
+    ///
+    /// @param pol Threads of the H regression (1 inside a parallel region) and cancellation.
+    void run_aa_job(const AAJob& job, AAWorkspace& ws, const ExecutionPolicy& pol = {});
 } // namespace actionet
 
 #endif //ACTIONET_AA_HPP

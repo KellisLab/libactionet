@@ -30,9 +30,10 @@ namespace actionet {
         level_pol.n_threads = pol.resolved_threads(k_tot);
 
         // T = sum(k_min..k_max) — known analytically; allocate stacked buffers once.
+        // Each level writes every element of its slice, so they start uninitialized.
         size_t T = (size_t)(k_tot) * (k_min + k_max) / 2;
-        trace.C_stacked = arma::mat(S_r.n_cols, T);
-        trace.H_stacked = arma::mat(T, S_r.n_cols);
+        trace.C_stacked = arma::mat(S_r.n_cols, T, arma::fill::none);
+        trace.H_stacked = arma::mat(T, S_r.n_cols, arma::fill::none);
 
         // Pre-compute per-k column offsets so each OMP thread can write its slice
         // without coordination. col_offset[k] is the first column index in the
@@ -54,13 +55,11 @@ namespace actionet {
             const int k = k_max - static_cast<int>(kk);
             OuterParallelRegionScope outer_parallel_scope;
             trace.selected_cols[k] = spa.selected_cols.head(k);
-            arma::mat W = S_r.cols(trace.selected_cols[k]);
-
-            arma::field<arma::mat> AA_res = runAA(S_r, W, max_it, tol);
-
-            size_t off = col_offset[k];
-            trace.C_stacked.cols(off, off + k - 1) = AA_res(0);
-            trace.H_stacked.rows(off, off + k - 1) = AA_res(1);
+            const size_t off = col_offset[k];
+            const AAJob job{S_r, trace.selected_cols[k], max_it, tol, trace.C_stacked.colptr(off),
+                            trace.C_stacked.n_rows, trace.H_stacked.memptr() + off, trace.H_stacked.n_rows};
+            AAWorkspace ws;
+            run_aa_job(job, ws, level_pol);
 
             progress.increment();
         });
