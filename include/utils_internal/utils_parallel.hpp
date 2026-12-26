@@ -75,10 +75,6 @@ public:
             monitor_thread.join();
         }
     }
-
-    int get_count() const {
-        return counter.load();
-    }
 };
 
 } // namespace actionet

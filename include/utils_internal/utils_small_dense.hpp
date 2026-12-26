@@ -161,25 +161,6 @@ inline arma::mat gram(const arma::mat& matrix, double element_offset = 0.0) {
     return result;
 }
 
-// residual = data - left * right, reusing residual's memory when its size matches.
-inline void residual_product(const arma::mat& data, const arma::mat& left,
-                             const arma::mat& right, arma::mat& residual) {
-    if (!use_inline_kernel(left.n_rows, left.n_cols) &&
-        !use_inline_kernel(right.n_rows, right.n_cols)) {
-        residual = data - left * right;
-        return;
-    }
-
-    residual = data;
-    const int rows = static_cast<int>(data.n_rows);
-    for (arma::uword col = 0; col < data.n_cols; ++col) {
-        double* output = residual.colptr(col);
-        for (arma::uword inner = 0; inner < left.n_cols; ++inner)
-            axpy(rows, -right(inner, col), left.colptr(inner), 1,
-                 output, 1, true);
-    }
-}
-
 inline double frobenius_norm(const arma::mat& matrix) {
     if (!use_inline_kernel(matrix.n_rows, matrix.n_cols))
         return arma::norm(matrix, "fro");
