@@ -2,6 +2,7 @@
 #define ACTIONET_CORE_THREADS_HPP
 
 #include <algorithm>
+#include <cstdint>
 #include <thread>
 
 #if defined(_OPENMP)
@@ -38,14 +39,15 @@ inline int omp_level_() noexcept {
 #endif
 }
 
-// Legacy thread_no semantics: 0 = all available, 1 = serial, >1 = cap.  Never
-// more than max_threads (0 = no cap) or get_max_threads().
-inline unsigned int capped_threads_(unsigned int max_threads, unsigned int thread_no) {
+// Legacy thread_no semantics: <=0 = all available, 1 = serial, >1 = cap.  Never
+// more than max_threads (<=0 = no cap) or get_max_threads().
+inline unsigned int capped_threads_(int64_t max_threads, int thread_no) {
     const unsigned int hw = actionet::get_max_threads();
-    max_threads = (max_threads > 0) ? std::min(max_threads, hw) : hw;
+    const unsigned int cap =
+        (max_threads > 0 && max_threads < static_cast<int64_t>(hw)) ? static_cast<unsigned int>(max_threads) : hw;
 
-    if (thread_no <= 0) return max_threads;
-    if (thread_no > 1) return std::min(thread_no, max_threads);
+    if (thread_no <= 0) return cap;
+    if (thread_no > 1) return std::min(static_cast<unsigned int>(thread_no), cap);
     return 1;
 }
 

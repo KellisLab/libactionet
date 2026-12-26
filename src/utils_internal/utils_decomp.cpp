@@ -54,6 +54,9 @@ bool orthonormalize(arma::mat& Y) {
     if (Y.n_cols > Y.n_rows) {
         throw std::invalid_argument("orthonormalize: more columns than rows");
     }
+    if (!Y.is_finite()) {
+        throw std::runtime_error("orthonormalize: input contains NaN or Inf");
+    }
     if (Y.n_cols == 0) {
         return false;
     }

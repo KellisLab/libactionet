@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -15,7 +16,10 @@ namespace actionet {
 
 // Legacy thread_no resolution; new code uses ExecutionPolicy (core/execution_policy.hpp).
 inline unsigned get_num_threads(unsigned int max_threads = 0, const unsigned int thread_no = 0) {
-    return detail::capped_threads_(max_threads, thread_no);
+    const int requested = thread_no > static_cast<unsigned int>(std::numeric_limits<int>::max())
+                              ? std::numeric_limits<int>::max()
+                              : static_cast<int>(thread_no);
+    return detail::capped_threads_(static_cast<int64_t>(max_threads), requested);
 }
 
 // Nested-OMP guard: returns 1 below any OpenMP region or inside an
@@ -56,8 +60,11 @@ public:
         monitor_thread = std::thread(&ProgressMonitor::monitor_loop, this);
     }
 
-    ~ProgressMonitor() {
-        stop();
+    ~ProgressMonitor() noexcept {
+        try {
+            stop();
+        } catch (...) {
+        }
     }
 
     void increment() {

@@ -43,8 +43,9 @@ void irlb_convtests(int Bsz, int n, double tol, double svtol, double Smax,
     if (*k < n + Len_res)
         *k = n + Len_res;
 
-    if (*k > Bsz - 3)
-        *k = Bsz - 3;
+    const int max_k = std::max(n, Bsz - 3);
+    if (*k > max_k)
+        *k = max_k;
 
     if (*k < 1)
         *k = 1;
@@ -111,7 +112,9 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
     // The bound follows the largest entry of B, a lower bound of the largest singular value, so
     // small-scale input doesn't break down at every step. It stays at 3e-13 for larger input.
     double b_max = 0;
-    const auto is_breakdown = [&b_max](double norm) { return norm < 3e-13 * std::min(1.0, b_max); };
+    const auto is_breakdown = [&b_max](double norm) {
+        return norm == 0.0 || norm < 3e-13 * std::min(1.0, b_max);
+    };
 
     // The basis cannot be wider than the smaller dimension.
     const int work = static_cast<int>(
@@ -202,9 +205,19 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
             irlb_orthog(W, W + j * m_stride, T, m, j, 1);
 
         S = cblas_dnrm2(m, W + j * m_stride, inc);
-        SS = 1.0 / S;
-        cblas_dscal(m, SS, W + j * m_stride, inc);
         b_max = std::max(b_max, S);
+        if (is_breakdown(S)) {
+            fill_standard_normal(W + j * m_stride, m, engine);
+            if (j > 0)
+                irlb_orthog(W, W + j * m_stride, T, m, j, 1);
+            S = cblas_dnrm2(m, W + j * m_stride, inc);
+            SS = 1.0 / S;
+            cblas_dscal(m, SS, W + j * m_stride, inc);
+            S = 0;
+        } else {
+            SS = 1.0 / S;
+            cblas_dscal(m, SS, W + j * m_stride, inc);
+        }
 
         /* The Lanczos process */
         while (j < work) {
@@ -270,16 +283,17 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
 
         R_F = cblas_dnrm2(n, F, inc);
         const double residual_norm = R_F;
-        R = 1.0 / R_F;
-        cblas_dscal(n, R, F, inc);
-
-        if (is_breakdown(R_F))
+        if (is_breakdown(R_F)) {
             R_F = 0;
+        } else {
+            R = 1.0 / R_F;
+            cblas_dscal(n, R, F, inc);
+        }
 
         for (jj = 0; jj < j; ++jj) {
             if (BS[jj] > Smax)
                 Smax = BS[jj];
-            svratio[jj] = std::fabs(svratio[jj] - BS[jj]) / BS[jj];
+            svratio[jj] = BS[jj] > 0.0 ? std::fabs(svratio[jj] - BS[jj]) / BS[jj] : 0.0;
         }
 
         for (kk = 0; kk < j; ++kk)
@@ -357,7 +371,9 @@ SVDResult svdIRLB(const arma::mat& A, int dim, int iters, int seed, bool verbose
 }
 
 SVDResult svdIRLB(const arma::sp_mat& A, int dim, int iters, int seed, bool verbose) {
-    return svdIRLB(as_operator(A), dim, iters, seed, verbose);
+    SparseMatrixOperator op(A);
+    op.cache_transpose();
+    return svdIRLB(op, dim, iters, seed, verbose);
 }
 
 } // namespace actionet

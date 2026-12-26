@@ -1,10 +1,5 @@
 ## Primary
-* Remove dead GPL-licensed vendored files under `include/extern/` — nothing in the compiled libactionet build includes them, and their upstream licenses (GPL-3 / GPL-2+) are incompatible with the current MIT license of libactionet:
-  * `include/extern/uwot/rng.h` (GPL-3, upstream uwot)
-  * `include/extern/uwot/rparallel.h` (GPL-3, upstream uwot)
-  * `include/extern/uwot/smooth_knn.h` (BSD-2, but `#include`s the GPL-2+ `RcppPerpendicular.h`)
-  * `include/extern/RcppPerpendicular.h` (GPL-2+)
-  * Also consider deleting `_EXCLUDE/extern/asa241.cc` (LGPL, already quarantined) for the same reason.
+* Replace remaining GPL-3 `include/extern/uwot/` and `include/extern/umappp/` layout headers before public MIT release (tracked in `plans/core_cleanup/PL_umap_layout.md`; dead unused GPL/LGPL headers `uwot/rng.h`, `uwot/rparallel.h`, `uwot/smooth_knn.h`, `RcppPerpendicular.h`, and `_EXCLUDE/extern/asa241.cc` were removed in `880be74`).
 * Legacy arma::field vs typed structs
   * dual return system across frontends
   * inconsistent return types
@@ -162,7 +157,6 @@
 * Reduce memory footprint
   * Eliminated unnecessary matrix copies across decomposition and annotation
   * Chebyshev diffusion with pointer rotation to avoid matrix moves
-  * Removed excess graph copies in diffusion
   * Memory corruption fixes
 * Optimized kNN implementation
   * New graph builder with improved k*nn

@@ -1,11 +1,15 @@
 // Successive projection algorithm (SPA)
 #include "action/spa.hpp"
+#include "core/checks.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 
 namespace actionet {
     namespace numeric_policy = utils_internal::action_numeric_policy;
 
     ResSPA runSPA(const arma::mat& A, int k) {
+        throw_if(k < 1, "runSPA: k must be at least 1, got ", k);
+        throw_if(A.n_rows == 0 || A.n_cols == 0,
+                 "runSPA: input matrix must be non-empty, got ", A.n_rows, " x ", A.n_cols);
         ResSPA res;
 
         int n = A.n_cols;

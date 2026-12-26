@@ -73,6 +73,14 @@ void test_constant_row_does_not_disable_pruning() {
     Stacked c = with_constant_row(s);
     const arma::uvec kept = actionet::collectArchetypes(c.C, c.H, spec_th, 1).selected_archs;
     report(equal(kept, expected), "a constant H row does not switch the specificity test off", "kept " + join(kept));
+
+    Stacked non_dyadic = s;
+    non_dyadic.H = arma::join_cols(s.H, arma::rowvec(s.H.n_cols).fill(1.0 / 3.0));
+    non_dyadic.C = arma::join_rows(s.C, arma::vec(s.C.n_rows, arma::fill::zeros));
+    non_dyadic.C(0, non_dyadic.C.n_cols - 1) = 1.0;
+    const arma::uvec kept_third = actionet::collectArchetypes(non_dyadic.C, non_dyadic.H, spec_th, 1).selected_archs;
+    report(equal(kept_third, expected), "a non-dyadic constant H row (1/3) is also uncorrelated",
+           "kept " + join(kept_third));
 }
 
 // The dense and sparse overloads and every thread count give the same bits; the sparse one
@@ -137,6 +145,18 @@ void test_empty_results_throw() {
     arma::mat zero_C(arma::size(s.C), arma::fill::zeros);
     expect_invalid_argument([&] { actionet::mergeArchetypes(S_r, zero_C, s.H); }, "no archetype supported",
                             "merging archetypes without cells throws");
+
+    expect_invalid_argument([&] { actionet::collectArchetypes(s.C, s.H, arma::datum::nan, 1); }, "NaN",
+                            "collectArchetypes rejects NaN specificity_threshold");
+    expect_invalid_argument([&] { actionet::collectArchetypes(s.C, s.H, -3.0, -1); }, "non-negative",
+                            "collectArchetypes rejects negative min_observations");
+    arma::mat H_transposed = s.H.t();
+    expect_invalid_argument([&] { actionet::mergeArchetypes(S_r, s.C, H_transposed); }, "expected cells x archetypes",
+                            "mergeArchetypes rejects transposed H_stacked");
+    arma::mat H_tiny = s.H;
+    arma::mat C_tiny = s.C * 1e-60;
+    const actionet::ResMergeArch tiny_out = actionet::mergeArchetypes(S_r, C_tiny, H_tiny, 1);
+    report(!tiny_out.selected_archetypes.is_empty(), "mergeArchetypes handles sub-1e-100 score squares without NaN");
 }
 
 void test_merge_policy() {

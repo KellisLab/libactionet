@@ -141,18 +141,30 @@ namespace {
     // zeroed cell gives 5e-3, and another log base, target sum or raw counts at least 0.15.
     constexpr double kHistoryRelTol = 1e-3;
 
-    arma::vec history_weights_(const arma::mat& B) {
-        arma::vec w(B.n_cols);
+    arma::vec history_weights_(const arma::mat& B, const arma::mat& C_prior, const arma::vec& sigma) {
+        double ref_scale = sigma.is_empty() ? 0.0 : sigma.max();
         for (arma::uword j = 0; j < B.n_cols; ++j) {
-            const double norm = arma::norm(B.col(j), 2);
-            // Unequal weights, so that errors in two parallel columns cannot cancel.
-            w(j) = norm > 0.0 ? 1.0 / (norm * static_cast<double>(j + 1)) : 0.0;
+            const double c_norm = arma::norm(C_prior.col(j), 2);
+            if (c_norm > 0.0) {
+                ref_scale = std::max(ref_scale, arma::norm(B.col(j), 2) / c_norm);
+            }
+        }
+        arma::vec w(B.n_cols, arma::fill::zeros);
+        for (arma::uword j = 0; j < B.n_cols; ++j) {
+            const double c_norm = arma::norm(C_prior.col(j), 2);
+            if (c_norm <= 0.0) continue;
+            // Floor near-zero columns of B (e.g. row- or doubly-centered input) against the
+            // operator scale so 1e-16 roundoff is not amplified by 1e15, and exact-zero B
+            // columns still probe C_prior.  Unequal weights keep parallel errors from cancelling.
+            const double denom = std::max(arma::norm(B.col(j), 2), 1e-2 * ref_scale * c_norm);
+            w(j) = denom > 0.0 ? 1.0 / (denom * static_cast<double>(j + 1)) : 0.0;
         }
         return w;
     }
 
     void check_history_(const arma::vec& expected, const arma::vec& stored) {
-        const double error = arma::norm(expected - stored, 2);
+        const double denom = std::max(1.0, arma::norm(stored, 2));
+        const double error = arma::norm(expected - stored, 2) / denom;
         if (error <= kHistoryRelTol) {
             return;
         }
@@ -171,19 +183,24 @@ namespace {
                                                          const char* label,
                                                          int svd_alg, int max_it, int seed) {
         const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, label);
-        if (Z.n_cols == 0) {
-            actionet::KernelReductionResult unchanged = reduction;
-            unchanged.svd_diagnostics = {};
-            return unchanged;
-        }
-
         const arma::mat C_prior = actionet::historyFilter(reduction.A);
         const arma::uword p = C_prior.n_cols;
         const arma::uword q = Z.n_cols;
 
         actionet::cancellation_point();
+        const arma::vec w = history_weights_(reduction.B, C_prior, reduction.sigma);
+        if (q == 0) {
+            if (p > 0) {
+                arma::vec expected(S.rows());
+                S.matvec(C_prior * w, expected);
+                check_history_(expected, reduction.B * w);
+            }
+            actionet::KernelReductionResult unchanged = reduction;
+            unchanged.svd_diagnostics = {};
+            return unchanged;
+        }
+
         // One pass: S Z, plus S times a combination of the stored history to check it.
-        const arma::vec w = history_weights_(reduction.B);
         arma::mat B_new;
         if (p > 0) {
             arma::mat projected;

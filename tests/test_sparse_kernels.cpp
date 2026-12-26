@@ -476,6 +476,30 @@ void test_errors() {
            "group_sum: out-of-range label, bad axis and label count throw");
     const arma::mat none = kn::group_sum(A, arma::Col<arma::sword>(40, arma::fill::value(-1)), 0, 0);
     report(none.n_rows == 30 && none.n_cols == 0, "group_sum with n_levels = 0 and all labels negative is empty");
+
+    // Corrupt indptr / indices on views marked canonical must throw std::invalid_argument, never OOB.
+    Csx<int32_t> dec = c;
+    dec.indptr[5] = dec.indptr[6] + 1;
+    Csx<int32_t> neg_idx = c;
+    neg_idx.indices[0] = -1;
+    Csx<int32_t> hi_idx = c;
+    hi_idx.indices[0] = 30;
+    const arma::mat Xt = random_dense(40, 3, 8);
+    Csx<int32_t> unsorted = c;
+    for (size_t q = 0; q < 40; ++q) {
+        if (unsorted.indptr[q + 1] - unsorted.indptr[q] >= 2) {
+            std::swap(unsorted.indices[unsorted.indptr[q]], unsorted.indices[unsorted.indptr[q] + 1]);
+            break;
+        }
+    }
+    report(throws_invalid_argument([&] { kn::spmm(dec.view(Vals::F64), X, Y); }) &&
+               throws_invalid_argument([&] { kn::spmm(neg_idx.view(Vals::F64), X, Y); }) &&
+               throws_invalid_argument([&] { kn::spmm(hi_idx.view(Vals::F64), X, Y); }) &&
+               throws_invalid_argument([&] { kn::spmm_t(neg_idx.view(Vals::F64), Xt, Y); }) &&
+               throws_invalid_argument([&] { kn::spmm_t(hi_idx.view(Vals::F64), Xt, Y); }) &&
+               throws_invalid_argument([&] { kn::spmm_t(unsorted.view(Vals::F64), Xt, Y); }) &&
+               throws_invalid_argument([&] { kn::row_sums(hi_idx.view(Vals::F64)); }),
+           "corrupt indptr/indices and falsely-canonical unsorted slices throw std::invalid_argument");
 }
 
 // ---- Operators -----------------------------------------------------------------

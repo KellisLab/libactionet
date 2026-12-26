@@ -24,12 +24,11 @@ struct ExecutionPolicy {
 
     // Threads for a new parallel region: 1 below any OpenMP region or inside an
     // OuterParallelRegionScope, otherwise n_threads resolved against cap
-    // (0 = no cap) and get_max_threads().  Equals
+    // (<=0 = no cap) and get_max_threads().  Equals
     // get_num_threads_nested_safe(cap, n_threads).
-    int resolved_threads(int cap = 0) const {
+    int resolved_threads(int64_t cap = 0) const {
         if (detail::nested_serial_()) return 1;
-        return static_cast<int>(detail::capped_threads_(static_cast<unsigned int>(cap),
-                                                        static_cast<unsigned int>(n_threads)));
+        return static_cast<int>(detail::capped_threads_(cap, n_threads));
     }
 };
 

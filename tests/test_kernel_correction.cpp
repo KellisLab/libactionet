@@ -203,6 +203,21 @@ void test_history_check(const Data& d) {
     const actionet::SparseMatrixOperator rounded(single);
     const KernelReductionResult ok = actionet::orthogonalizeBasal_Operator(rounded, r, d.basal, actionet::ALG_IRLB);
     report(ok.A.n_cols == 3, "float32 rounding passes the history check");
+
+    // A rank-0 correction on a mismatched matrix still fails the history check.
+    const KernelReductionResult batch = actionet::orthogonalizeBatchEffect_Operator(sparse, r, d.design, actionet::ALG_IRLB);
+    check_throws([&] { actionet::orthogonalizeBatchEffect_Operator(other, batch, d.design, actionet::ALG_IRLB); },
+                 "rank-0 correction on another matrix still throws");
+
+    // Row-centered dense input (B(:, 1) ~ 1e-16 roundoff) passes on the same matrix and throws on another.
+    arma::mat row_centered = d.dense;
+    row_centered.each_col() -= arma::mean(row_centered, 1);
+    const actionet::DenseMatrixOperator rc_op(row_centered);
+    const KernelReductionResult rc_red = actionet::reduceKernel_Operator(rc_op, kK, actionet::ALG_IRLB, 0, 0, false);
+    const KernelReductionResult rc_batch = actionet::orthogonalizeBatchEffect_Operator(rc_op, rc_red, d.design, actionet::ALG_IRLB);
+    check_direct(row_centered, rc_batch, false, "row-centered batch");
+    check_throws([&] { actionet::orthogonalizeBatchEffect_Operator(other, rc_red, d.design, actionet::ALG_IRLB); },
+                 "row-centered reduction rejects another matrix");
 }
 
 // ---- Field-returning entry points (R) ------------------------------------------------------

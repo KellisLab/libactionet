@@ -104,14 +104,21 @@ struct DenseRhs {
     template <int B, class A_t>
     void outer_block(const A_t& A, int64_t p0, int64_t p1, int64_t c, double* y, int64_t ldy) const {
         double acc[B] = {};
+        const auto inner = static_cast<uint64_t>(A.n_inner);
         for (int64_t p = p0; p < p1; ++p) {
+            const int64_t idx = A.index(p);
+            throw_if(static_cast<uint64_t>(idx) >= inner,
+                     "sparse kernel: index ", idx, " out of range [0, ", A.n_inner, ")");
             if (p + kEntriesAhead < p1) {
-                const double* ahead = xt + A.index(p + kEntriesAhead) * k + c;
-                prefetch(ahead);
-                if (B > 8) prefetch(ahead + 8);
+                const int64_t ahead_idx = A.index(p + kEntriesAhead);
+                if (static_cast<uint64_t>(ahead_idx) < inner) {
+                    const double* ahead = xt + ahead_idx * k + c;
+                    prefetch(ahead);
+                    if (B > 8) prefetch(ahead + 8);
+                }
             }
             const double a = A.val(p);
-            const double* xr = xt + A.index(p) * k + c;
+            const double* xr = xt + idx * k + c;
             for (int t = 0; t < B; ++t) acc[t] += a * xr[t];
         }
         for (int t = 0; t < B; ++t) y[(c + t) * ldy] = acc[t];
@@ -133,11 +140,14 @@ struct DenseRhs {
     template <class A_t>
     void slice(const A_t& A, int64_t q, int64_t& p, int64_t end, int64_t o0, int64_t o1, double* tile) const {
         const double* xr = xt + q * k;
+        int64_t prev = o0;
         if (k == 1) {
             const double x = xr[0];
             for (; p < end; ++p) {
                 const int64_t o = A.index(p);
                 if (o >= o1) break;
+                throw_if(o < prev, "sparse kernel: negative or unsorted index ", o, " in slice ", q);
+                prev = o;
                 tile[o - o0] += A.val(p) * x;
             }
             return;
@@ -145,6 +155,8 @@ struct DenseRhs {
         for (; p < end; ++p) {
             const int64_t o = A.index(p);
             if (o >= o1) break;
+            throw_if(o < prev, "sparse kernel: negative or unsorted index ", o, " in slice ", q);
+            prev = o;
             const double a = A.val(p);
             double* acc = tile + (o - o0) * k;
             for (int64_t c = 0; c < k; ++c) acc[c] += a * xr[c];
@@ -163,8 +175,12 @@ struct GroupRhs {
     template <class A_t>
     void outer(const A_t& A, int64_t o, double* y, int64_t ldy, double* acc) const {
         std::fill(acc, acc + n_levels, 0.0);
+        const auto inner = static_cast<uint64_t>(A.n_inner);
         for (int64_t p = A.begin(o); p < A.end(o); ++p) {
-            const arma::sword g = labels[A.index(p)];
+            const int64_t idx = A.index(p);
+            throw_if(static_cast<uint64_t>(idx) >= inner,
+                     "sparse kernel: index ", idx, " out of range [0, ", A.n_inner, ")");
+            const arma::sword g = labels[idx];
             if (g >= 0) acc[g] += A.val(p);
         }
         for (int64_t g = 0; g < n_levels; ++g) y[g * ldy] = acc[g];
@@ -173,9 +189,12 @@ struct GroupRhs {
     template <class A_t>
     void slice(const A_t& A, int64_t q, int64_t& p, int64_t end, int64_t o0, int64_t o1, double* tile) const {
         const arma::sword g = labels[q];
+        int64_t prev = o0;
         for (; p < end; ++p) {
             const int64_t o = A.index(p);
             if (o >= o1) break;
+            throw_if(o < prev, "sparse kernel: negative or unsorted index ", o, " in slice ", q);
+            prev = o;
             if (g >= 0) tile[(o - o0) * n_levels + g] += A.val(p);
         }
     }
@@ -191,7 +210,11 @@ struct SumRhs {
     template <class A_t>
     void outer(const A_t& A, int64_t o, double* y, int64_t, double*) const {
         double acc = 0.0;
+        const auto inner = static_cast<uint64_t>(A.n_inner);
         for (int64_t p = A.begin(o); p < A.end(o); ++p) {
+            const int64_t idx = A.index(p);
+            throw_if(static_cast<uint64_t>(idx) >= inner,
+                     "sparse kernel: index ", idx, " out of range [0, ", A.n_inner, ")");
             const double a = A.val(p);
             if constexpr (Square) {
                 acc += a * a;
@@ -203,10 +226,13 @@ struct SumRhs {
     }
 
     template <class A_t>
-    void slice(const A_t& A, int64_t, int64_t& p, int64_t end, int64_t o0, int64_t o1, double* tile) const {
+    void slice(const A_t& A, int64_t q, int64_t& p, int64_t end, int64_t o0, int64_t o1, double* tile) const {
+        int64_t prev = o0;
         for (; p < end; ++p) {
             const int64_t o = A.index(p);
             if (o >= o1) break;
+            throw_if(o < prev, "sparse kernel: negative or unsorted index ", o, " in slice ", q);
+            prev = o;
             const double a = A.val(p);
             if constexpr (Square) {
                 tile[o - o0] += a * a;
@@ -282,7 +308,12 @@ std::vector<int64_t> inner_bounds(const A_t& A, int64_t n_chunks) {
 
     std::vector<double> weight(static_cast<size_t>(n_bins), 0.0);
     for (int64_t q = 0; q < n_q; q += stride) {
-        for (int64_t p = A.begin(q); p < A.end(q); ++p) weight[A.index(p) / bin_len] += static_cast<double>(stride);
+        for (int64_t p = A.begin(q); p < A.end(q); ++p) {
+            const int64_t idx = A.index(p);
+            throw_if(static_cast<uint64_t>(idx) >= static_cast<uint64_t>(n_out),
+                     "sparse kernel: index ", idx, " out of range [0, ", n_out, ")");
+            weight[idx / bin_len] += static_cast<double>(stride);
+        }
     }
     double total = 0.0;
     for (int64_t b = 0; b < n_bins; ++b) {
@@ -398,6 +429,9 @@ void inner_gather(const A_t& A, const Rhs& rhs, double* Y, int64_t ldy, const Ex
                 const int64_t end = A.end(q);
                 if (p == end) continue;
                 rhs.slice(A, q, p, end, o0, o1, buf);
+                if (o1 == n_out && p != end) {
+                    throw_if(true, "sparse kernel: index ", A.index(p), " out of range [0, ", n_out, ")");
+                }
                 if (!direct) cur[q] = p;
             }
             if (!direct) store_tile(buf, o1 - o0, w, Y + o0, ldy);
@@ -555,10 +589,18 @@ arma::vec sums(const SparseView& A, bool over_cols, bool square, const Execution
 template <class I>
 void check_indptr_ends(const SparseView& A, const char* who) {
     const I* indptr = static_cast<const I*>(A.indptr);
+    const int64_t n_outer = A.outer();
     const auto first = static_cast<int64_t>(indptr[0]);
-    const auto last = static_cast<int64_t>(indptr[A.outer()]);
+    const auto last = static_cast<int64_t>(indptr[n_outer]);
     throw_if(first != 0 || last != A.nnz, who, ": indptr must run from 0 to nnz = ", A.nnz, ", got ", first, " to ",
              last);
+    int64_t prev = first;
+    for (int64_t q = 1; q <= n_outer; ++q) {
+        const auto cur = static_cast<int64_t>(indptr[q]);
+        throw_if(cur < prev, who, ": indptr must be non-decreasing (slice ", q - 1, " runs from ", prev, " to ", cur,
+                 ")");
+        prev = cur;
+    }
 }
 
 } // namespace

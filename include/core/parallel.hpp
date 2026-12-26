@@ -102,6 +102,28 @@ private:
     int prev_;
 };
 
+// True inside a ParallelGuard created where unwinding is unsafe (inside a raw
+// OpenMP region), so nested Policy/CancellationScope layers cannot re-arm
+// cancellation and throw Cancelled out into the raw OpenMP block.
+inline bool& cancel_suppressed_() noexcept {
+    static thread_local bool suppressed = false;
+    return suppressed;
+}
+
+class CancelSuppressedScope {
+public:
+    explicit CancelSuppressedScope(bool suppress) noexcept : prev_(cancel_suppressed_()) {
+        cancel_suppressed_() = prev_ || suppress;
+    }
+    ~CancelSuppressedScope() { cancel_suppressed_() = prev_; }
+
+    CancelSuppressedScope(const CancelSuppressedScope&) = delete;
+    CancelSuppressedScope& operator=(const CancelSuppressedScope&) = delete;
+
+private:
+    bool prev_;
+};
+
 // One share_blocks() call.  Lives on the caller's stack.
 struct SharedBlocks {
     std::ptrdiff_t n_blocks = 0;
@@ -114,7 +136,10 @@ struct SharedBlocks {
     std::exception_ptr error;  // written by the thread that sets stop
 
     std::ptrdiff_t remaining() const noexcept {
-        return stop.load(std::memory_order_relaxed) ? 0 : n_blocks - next.load(std::memory_order_relaxed);
+        if (stop.load(std::memory_order_relaxed)) return 0;
+        if (token != nullptr && token->requested()) return 0;
+        const std::ptrdiff_t left = n_blocks - next.load(std::memory_order_relaxed);
+        return left > 0 ? left : 0;
     }
 
     // Takes blocks until none are left, on the caller and on every helper.
@@ -123,7 +148,10 @@ struct SharedBlocks {
             try {
                 if (token != nullptr) {
                     token->poll_if_owner();
-                    if (token->requested()) return;
+                    if (token->requested()) {
+                        stop.store(true, std::memory_order_relaxed);
+                        return;
+                    }
                 }
                 const std::ptrdiff_t block = next.fetch_add(1, std::memory_order_relaxed);
                 if (block >= n_blocks) return;
@@ -151,7 +179,18 @@ public:
             works_.erase(std::find(works_.begin(), works_.end(), &work));
             n_open_.store(static_cast<int>(works_.size()), std::memory_order_release);
         }
-        while (work.helpers.load(std::memory_order_acquire) > 0) std::this_thread::yield();
+        while (work.helpers.load(std::memory_order_acquire) > 0) {
+            if (work.token != nullptr) {
+                try {
+                    work.token->poll_if_owner();
+                    if (work.token->requested()) work.stop.store(true, std::memory_order_relaxed);
+                } catch (...) {
+                    work.token->request();
+                    work.stop.store(true, std::memory_order_relaxed);
+                }
+            }
+            std::this_thread::yield();
+        }
     }
 
     // Helps the call with the most blocks left.  False if there was nothing to do.
@@ -162,8 +201,9 @@ public:
             const std::lock_guard<std::mutex> lock(mutex_);
             std::ptrdiff_t most = 0;
             for (SharedBlocks* w : works_) {
-                if (w->remaining() > most) {
-                    most = w->remaining();
+                const std::ptrdiff_t rem = w->remaining();
+                if (rem > most) {
+                    most = rem;
                     work = w;
                 }
             }
@@ -209,6 +249,7 @@ private:
 inline const CancellationToken* current_cancellation_token() noexcept { return detail::current_token_(); }
 
 inline const CancellationToken* effective_token(const ExecutionPolicy& pol) noexcept {
+    if (detail::cancel_suppressed_()) return nullptr;
     return pol.cancel ? pol.cancel : current_cancellation_token();
 }
 
@@ -216,6 +257,7 @@ inline const CancellationToken* effective_token(const ExecutionPolicy& pol) noex
 // where unwinding is safe: outside any OpenMP region, or directly in a
 // ParallelGuard body at the guard's level.  Elsewhere it never throws.
 inline void cancellation_point() {
+    if (detail::cancel_suppressed_()) return;
     const CancellationToken* token = detail::current_token_();
     if (token == nullptr) return;
     if (!detail::can_unwind_()) {
@@ -250,7 +292,8 @@ inline void cancellation_point() {
 class ParallelGuard {
 public:
     explicit ParallelGuard(const ExecutionPolicy& pol) noexcept
-        : token_(detail::can_unwind_() ? effective_token(pol) : nullptr) {}
+        : suppress_cancel_(!detail::can_unwind_() || detail::cancel_suppressed_()),
+          token_(suppress_cancel_ ? nullptr : effective_token(pol)) {}
 
     ParallelGuard(const ParallelGuard&) = delete;
     ParallelGuard& operator=(const ParallelGuard&) = delete;
@@ -281,6 +324,7 @@ private:
         return true;
     }
 
+    bool suppress_cancel_;
     const CancellationToken* token_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> has_error_{false};
@@ -294,7 +338,7 @@ private:
 class ParallelGuard::Worker {
 public:
     explicit Worker(ParallelGuard& guard) noexcept
-        : guard_(guard), scope_(guard.token_), level_(detail::omp_level_()),
+        : guard_(guard), suppress_scope_(guard.suppress_cancel_), scope_(guard.token_), level_(detail::omp_level_()),
           team_(detail::omp_team_size_()), owner_(guard.token_ != nullptr && guard.token_->polls_here()),
           prev_board_(detail::current_board_()) {
         detail::current_board_() = team_ > 1 ? &guard.board_ : nullptr;
@@ -358,6 +402,7 @@ public:
 
 private:
     ParallelGuard& guard_;
+    detail::CancelSuppressedScope suppress_scope_;
     CancellationScope scope_;
     int level_;
     int team_;
@@ -383,8 +428,10 @@ void parallel_for_safe(std::ptrdiff_t begin, std::ptrdiff_t end, const Execution
                        Schedule sched, Body&& body) {
     ParallelGuard guard(pol);
     const int n_threads = pol.resolved_threads();
+    (void)n_threads;
     if (sched.kind == Schedule::Kind::Dynamic) {
         const int chunk = std::max(sched.chunk, 1);
+        (void)chunk;
         #pragma omp parallel num_threads(n_threads)
         {
             ParallelGuard::Worker w(guard);
@@ -420,7 +467,8 @@ void parallel_for_safe(std::ptrdiff_t begin, std::ptrdiff_t end, const Execution
 // Cancelled, is thrown in the caller.
 template <class Body>
 void share_blocks(std::ptrdiff_t n_blocks, bool share, Body&& body) {
-    detail::ShareBoard* board = detail::current_board_();
+    detail::ShareBoard* board =
+        detail::omp_level_() == detail::guarded_level_() ? detail::current_board_() : nullptr;
     if (!share || n_blocks < 2 || board == nullptr) {
         for (std::ptrdiff_t block = 0; block < n_blocks; ++block) {
             cancellation_point();
@@ -433,7 +481,7 @@ void share_blocks(std::ptrdiff_t n_blocks, bool share, Body&& body) {
     work.n_blocks = n_blocks;
     work.body = const_cast<void*>(static_cast<const void*>(std::addressof(body)));
     work.call = [](void* fn, std::ptrdiff_t block) { (*static_cast<Fn*>(fn))(block); };
-    work.token = detail::current_token_();
+    work.token = detail::cancel_suppressed_() ? nullptr : detail::current_token_();
     board->open(work);
     work.run();
     board->close(work);  // no helper touches work after this
@@ -446,8 +494,9 @@ void share_blocks(std::ptrdiff_t n_blocks, bool share, Body&& body) {
 // body may index per-thread scratch with omp_get_thread_num(), and cancellation_point() works.
 template <class Body>
 void for_each_block(std::ptrdiff_t n_blocks, const ExecutionPolicy& pol, bool share, Body&& body) {
+    if (n_blocks <= 0) return;
     ExecutionPolicy block_pol = pol;
-    block_pol.n_threads = pol.resolved_threads(static_cast<int>(n_blocks));
+    block_pol.n_threads = pol.resolved_threads(static_cast<int64_t>(n_blocks));
     if (block_pol.n_threads > 1) {
         parallel_for_safe(0, n_blocks, block_pol, Schedule::Static(), body);
     } else {

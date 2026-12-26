@@ -36,7 +36,7 @@ namespace actionet {
         const arma::mat G = computeXtX ? small_dense::gram(A, lambda2 * lambda2) : arma::mat();
 
         // Blocks run on a new team, or on this thread's team. Both number their threads from 0.
-        const int n_threads = pol.resolved_threads(static_cast<int>(n));
+        const int n_threads = pol.resolved_threads(static_cast<int64_t>(n));
         const auto n_solvers = static_cast<std::size_t>(std::max(n_threads, omp_get_num_threads()));
         if (ws.solvers.size() < n_solvers) ws.solvers.resize(n_solvers);
 

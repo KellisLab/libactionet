@@ -95,6 +95,11 @@ namespace actionet {
                       const ExecutionPolicy& pol, bool share) {
             throw_if(max_it < 1, "Archetypal analysis: the maximum number of iterations must be at least 1, got ", max_it);
             throw_if(std::isnan(tol), "Archetypal analysis: the tolerance is NaN");
+            throw_if(A.n_rows == 0 || A.n_cols == 0,
+                     "Archetypal analysis: data matrix must be non-empty, got ", A.n_rows, " x ", A.n_cols);
+            throw_if(ws.W.n_cols == 0 || ws.W.n_rows != A.n_rows,
+                     "Archetypal analysis: W0 is ", ws.W.n_rows, " x ", ws.W.n_cols,
+                     ", expected ", A.n_rows, " rows and at least 1 column");
             const CancellationScope scope(effective_token(pol));
 
             const arma::uword n = A.n_cols;
@@ -166,7 +171,7 @@ namespace actionet {
                 }
                 RSS_sq += 2.0 * arma::accu(ws.delta % ws.RHt) + arma::accu((ws.delta.t() * ws.delta) % ws.HHt);
                 double RSS = std::sqrt(std::max(0.0, RSS_sq));
-                double delta_RSS = std::abs(RSS - old_RSS) / A_norm;
+                double delta_RSS = A_norm > 0.0 ? std::abs(RSS - old_RSS) / A_norm : 0.0;
                 old_RSS = RSS;
 
                 // Relative changes are resolved to about epsilon. A smaller tolerance could only be

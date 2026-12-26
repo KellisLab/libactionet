@@ -548,6 +548,47 @@ void test_share_blocks() {
         report(cancelled && ms < 1000, "shared blocks are cancelled on " + std::to_string(threads) + " threads",
                "after " + std::to_string(ms) + " ms");
     }
+
+    // Inside a raw OpenMP region, ParallelGuard suppresses cancellation even when nested
+    // for_each_block calls receive an explicit pol.cancel token (must not std::terminate).
+    {
+        CancellationToken cancelled_token;
+        cancelled_token.request();
+        ExecutionPolicy cancellable;
+        cancellable.n_threads = 2;
+        cancellable.cancel = &cancelled_token;
+        std::atomic<int> ran{0};
+        #pragma omp parallel num_threads(2)
+        {
+            #pragma omp single
+            {
+                ParallelGuard guard(cancellable);
+                #pragma omp parallel num_threads(1)
+                {
+                    ParallelGuard::Worker w(guard);
+                    w.run([&] {
+                        actionet::for_each_block(4, cancellable, true, [&](std::ptrdiff_t) { ++ran; });
+                    });
+                    w.finish(true);
+                }
+                guard.rethrow();
+            }
+        }
+        report(ran.load() == 4, "for_each_block inside raw OpenMP suppresses pol.cancel without terminating",
+               "ran " + std::to_string(ran.load()));
+    }
+
+    // for_each_block(0, ...) is a no-op, and 64-bit caps / negative n_threads resolve safely.
+    {
+        std::atomic<int> calls{0};
+        actionet::for_each_block(0, ExecutionPolicy{}, true, [&](std::ptrdiff_t) { ++calls; });
+        ExecutionPolicy neg;
+        neg.n_threads = -1;
+        const int64_t huge_cap = (int64_t{1} << 33) + 1;
+        report(calls.load() == 0 && neg.resolved_threads() == static_cast<int>(actionet::get_max_threads()) &&
+                   ExecutionPolicy{}.resolved_threads(huge_cap) == static_cast<int>(actionet::get_max_threads()),
+               "for_each_block(0) is a no-op and 64-bit/negative thread caps resolve safely");
+    }
 }
 
 void test_throw_if() {

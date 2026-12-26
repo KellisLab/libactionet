@@ -505,6 +505,16 @@ void test_right_filtered_operator() {
         }
     }
     report(rejected == 2, "RightFilteredOperator rejects mismatched A and C");
+
+    arma::mat nonfinite = arma::eye<arma::mat>(8, 3);
+    nonfinite(2, 1) = arma::datum::nan;
+    bool threw_nan = false;
+    try {
+        actionet::orthonormalize(nonfinite);
+    } catch (const std::runtime_error&) {
+        threw_nan = true;
+    }
+    report(threw_nan, "orthonormalize rejects NaN input");
 }
 
 } // anonymous namespace

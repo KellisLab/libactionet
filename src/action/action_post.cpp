@@ -7,6 +7,9 @@
 #include "utils_internal/utils_small_dense.hpp"
 #include "utils_internal/utils_stats.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <vector>
 
 namespace actionet {
@@ -15,7 +18,8 @@ namespace actionet {
     namespace {
     // cor(X') without a centered copy of X: the covariance is summed over blocks of columns.
     // The blocks are fixed, so the result does not depend on the thread count. Constant rows
-    // give NaN, as in arma::cor.
+    // give NaN, as in arma::cor (including non-dyadic constants such as 1/3 whose row mean
+    // differs from the stored entry by 1 ulp).
     arma::mat row_correlations(const arma::mat& X) {
         constexpr arma::uword kColumnsPerBlock = 4096;
         const arma::vec mean = arma::mean(X, 1);
@@ -27,7 +31,16 @@ namespace actionet {
             centered.each_col() -= mean;
             cov += centered * centered.t();
         }
-        const arma::vec sd = arma::sqrt(cov.diag());
+        arma::vec sd = arma::sqrt(cov.diag());
+        const double noise_scale =
+            8.0 * std::numeric_limits<double>::epsilon() * std::sqrt(static_cast<double>(X.n_cols));
+        for (arma::uword r = 0; r < X.n_rows; ++r) {
+            if (sd(r) <= noise_scale * std::abs(mean(r)) || X.row(r).min() == X.row(r).max()) {
+                cov.row(r).zeros();
+                cov.col(r).zeros();
+                sd(r) = 0.0;
+            }
+        }
         return cov / (sd * sd.t());
     }
 
@@ -38,9 +51,13 @@ namespace actionet {
         const CancellationScope scope(effective_token(pol));
 
         size_t total_archs = H_stacked.n_rows;
+        throw_if(total_archs == 0 || H_stacked.n_cols == 0,
+                 "collectArchetypes: H_stacked must be non-empty, got ", H_stacked.n_rows, " x ", H_stacked.n_cols);
         throw_if(C_stacked.n_cols != total_archs || C_stacked.n_rows != H_stacked.n_cols,
                  "collectArchetypes: C is ", C_stacked.n_rows, " x ", C_stacked.n_cols, " and H is ",
                  H_stacked.n_rows, " x ", H_stacked.n_cols, "; expected cells x archetypes and archetypes x cells");
+        throw_if(std::isnan(spec_th), "collectArchetypes: specificity_threshold must not be NaN");
+        throw_if(min_obs < 0, "collectArchetypes: min_observations must be non-negative, got ", min_obs);
 
         stdout_printf("Pruning %d archetypes:\n", (int)total_archs);
         FLUSH;
@@ -167,12 +184,16 @@ namespace actionet {
 
     // X * C. Each column of C mixes a few columns (cells) of X.
     arma::mat mix_columns(const arma::mat& X, const arma::sp_mat& C) {
+        throw_if(X.n_cols != C.n_rows, "mix_columns: X has ", X.n_cols, " columns and C has ", C.n_rows, " rows");
         C.sync();
         arma::mat out(X.n_rows, C.n_cols, arma::fill::zeros);
         for (arma::uword i = 0; i < C.n_cols; ++i)
-            for (arma::uword q = C.col_ptrs[i]; q < C.col_ptrs[i + 1]; ++q)
+            for (arma::uword q = C.col_ptrs[i]; q < C.col_ptrs[i + 1]; ++q) {
+                throw_if(C.row_indices[q] >= X.n_cols, "mix_columns: row index ", C.row_indices[q],
+                         " out of range [0, ", X.n_cols, ")");
                 utils_internal::small_dense::axpy(static_cast<int>(X.n_rows), C.values[q], X.colptr(C.row_indices[q]), 1,
                                                   out.colptr(i), 1, true);
+            }
         return out;
     }
     } // namespace
@@ -216,6 +237,13 @@ namespace actionet {
         mergeArchetypes(const arma::mat& S_r, const arma::sp_mat& C_stacked, arma::mat& H_stacked,
                         const ExecutionPolicy& pol) {
         throw_if(C_stacked.n_cols == 0, "mergeArchetypes: there are no archetypes to merge");
+        throw_if(S_r.n_rows == 0 || S_r.n_cols == 0,
+                 "mergeArchetypes: S_r must be non-empty, got ", S_r.n_rows, " x ", S_r.n_cols);
+        throw_if(C_stacked.n_rows != S_r.n_cols,
+                 "mergeArchetypes: C has ", C_stacked.n_rows, " rows (cells), expected ", S_r.n_cols);
+        throw_if(H_stacked.n_rows != C_stacked.n_cols || H_stacked.n_cols != C_stacked.n_rows,
+                 "mergeArchetypes: C is ", C_stacked.n_rows, " x ", C_stacked.n_cols, " and H is ",
+                 H_stacked.n_rows, " x ", H_stacked.n_cols, "; expected cells x archetypes and archetypes x cells");
         stdout_printf("Merging %d archetypes:\n", (int)C_stacked.n_cols);
         FLUSH;
 
@@ -231,10 +259,18 @@ namespace actionet {
         H_arch.reset(); // H_arch no longer needed; free before simplex regression
         arma::uvec candidates = SPA_out.selected_cols;
         arma::vec scores = SPA_out.column_norms;
-        throw_if(candidates.is_empty(), "mergeArchetypes: C and H have no archetype supported by a cell");
+        throw_if(candidates.is_empty() || !(arma::max(scores) > 0.0),
+                 "mergeArchetypes: C and H have no archetype supported by a cell");
         double x1 = arma::sum(scores);
         double x2 = arma::sum(arma::square(scores));
-        int arch_no = std::round((x1 * x1) / x2);
+        double ratio = (x1 * x1) / x2;
+        if (x2 == 0.0 || !std::isfinite(ratio)) {
+            const arma::vec scaled = scores / arma::max(scores);
+            const double s1 = arma::sum(scaled);
+            const double s2 = arma::sum(arma::square(scaled));
+            ratio = (s1 * s1) / s2;
+        }
+        int arch_no = std::clamp<int>(static_cast<int>(std::llround(ratio)), 1, static_cast<int>(candidates.n_elem));
         candidates = candidates(arma::span(0, arch_no - 1));
 
         stdout_printf("Archetypes in merged set: %d\n", arch_no);

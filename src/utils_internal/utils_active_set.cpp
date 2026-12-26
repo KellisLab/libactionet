@@ -88,6 +88,10 @@ void GradientScreen::confirm() {
 }
 
 void GradientScreen::store(const double *r, double r_norm, int m, const std::vector<double> &gradients, int p) {
+    if (!std::isfinite(r_norm)) return;
+    for (int i = 0; i < p; ++i) {
+        if (!std::isfinite(gradients[i])) return;
+    }
     ++n_scans;
     Reference *slot = nullptr;
     if (references_.size() < kMaxReferences) {
@@ -335,7 +339,7 @@ void activeSet_arma(const arma::mat &M, const double *b, double lambda2, double 
             }
 
             // delete one constraint or not?
-            if (indexMin != -1) {
+            if (indexMin != -1 && na > 1) {
                 // give true 0
                 // x[NASet[indexMin]] = double();
                 // delete one constraint
@@ -559,7 +563,7 @@ void activeSetS_arma(const arma::mat &M, const double *b, const arma::mat &G, do
                               1.0, pr_Gplus, inline_kernel);
 
             // delete one constraint or not?
-            if (indexMin != -1) {
+            if (indexMin != -1 && na > 1) {
                 // give true 0
                 // x[NASet[indexMin]] = double();
                 // delete one constraint

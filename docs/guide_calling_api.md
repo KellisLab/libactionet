@@ -158,7 +158,7 @@ Application compares thresholds against stored nonzeros only and does not materi
 
 ## Python Bindings (actionet-python)
 
-Bindings are exposed in `src/actionet/wp_tools.cpp`:
+Bindings are exposed in `src/actionet/bindings/wp_tools.cpp`:
 
 - `fit_guides_gmm_sparse`
 - `fit_guides_gmm_backed_operator`

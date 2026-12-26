@@ -291,7 +291,7 @@ This document records **deliberate architectural and operational decisions** for
 
 **Related:**
 
-- `../../../plans/openblas_threading_and_odr_findings.md`
+- `plans/openblas_threading_and_odr_findings.md` in `actionet-python` (removed in `d34d9d6`; see git history)
 - `../../../tests/benchmark_action_blas_backends.py`
 
 ---
@@ -326,7 +326,7 @@ This document records **deliberate architectural and operational decisions** for
 
 **Related:**
 
-- `../../../plans/openblas_threading_fix_handoff.md`
+- `plans/openblas_threading_fix_handoff.md` in `actionet-python` (removed in `d34d9d6`; see git history)
 - `../../../tests/test_action_small_dense_kernels.py`
 
 ### `k_max` limit, pruning and input normalization (2026-12-25)
