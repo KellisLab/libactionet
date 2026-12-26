@@ -109,7 +109,10 @@ void GradientScreen::store(const double *r, double r_norm, int m, const std::vec
     const std::size_t rank = static_cast<std::size_t>(static_cast<double>(wanted) / p * sample_.size());
     std::nth_element(sample_.begin(), sample_.begin() + rank, sample_.end());
     slot->threshold = sample_[rank];
+    const auto kept = std::count_if(gradients.begin(), gradients.begin() + p,
+                                    [&](double g) { return g < slot->threshold; });
     slot->columns.clear();
+    slot->columns.reserve(static_cast<std::size_t>(kept)); // exact: these lists are most of the screen's memory
     for (int i = 0; i < p; ++i)
         if (gradients[i] < slot->threshold) slot->columns.push_back(i);
 }

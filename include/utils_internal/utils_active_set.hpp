@@ -48,7 +48,7 @@ public:
     static constexpr int kMinColumns = 1024;           ///< Below this, scans are cheap and are not screened.
     static constexpr std::size_t kMaxReferences = 32;  ///< A cold-started solve makes about 20 tests.
     static constexpr int kColumnsPerCandidate = 32;    ///< Keeps p / 32 columns per reference ...
-    static constexpr int kMaxCandidates = 4096;        ///< ... up to this many.
+    static constexpr int kMaxCandidates = 2048;        ///< ... up to this many (8 KB).
 
     struct Reference {
         std::vector<double> r;     // residual r0 of a full scan
