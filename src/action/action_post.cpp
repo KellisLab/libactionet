@@ -12,6 +12,24 @@ namespace actionet {
     namespace numeric_policy = utils_internal::action_numeric_policy;
 
     namespace {
+    // cor(X') without a centered copy of X: the covariance is summed over blocks of columns.
+    // The blocks are fixed, so the result does not depend on the thread count. Constant rows
+    // give NaN, as in arma::cor.
+    arma::mat row_correlations(const arma::mat& X) {
+        constexpr arma::uword kColumnsPerBlock = 4096;
+        const arma::vec mean = arma::mean(X, 1);
+        arma::mat cov(X.n_rows, X.n_rows, arma::fill::zeros);
+        arma::mat centered;
+        for (arma::uword begin = 0; begin < X.n_cols; begin += kColumnsPerBlock) {
+            cancellation_point();
+            centered = X.cols(begin, std::min(X.n_cols, begin + kColumnsPerBlock) - 1);
+            centered.each_col() -= mean;
+            cov += centered * centered.t();
+        }
+        const arma::vec sd = arma::sqrt(cov.diag());
+        return cov / (sd * sd.t());
+    }
+
     // Indices of the archetypes that pass every filter.
     arma::uvec retained_archetypes(const arma::mat& C_stacked, const arma::mat& H_stacked, double spec_th,
                                    int min_obs, const ExecutionPolicy& pol) {
@@ -23,7 +41,7 @@ namespace actionet {
         stdout_printf("Pruning %d archetypes:\n", (int)total_archs);
         FLUSH;
 
-        arma::mat backbone = arma::cor(arma::trans(H_stacked));
+        arma::mat backbone = row_correlations(H_stacked);
         // A constant H row has no variance, so its correlations are NaN. One such row
         // would make every row sum below NaN and switch the specificity test off.
         backbone.replace(arma::datum::nan, 0.0);
