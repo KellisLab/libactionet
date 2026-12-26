@@ -420,6 +420,76 @@ void test_explicit_token_wins() {
     report(cancelled && ran.load() == 0, "a token requested before the region skips every iteration");
 }
 
+// The pattern of decompACTION: `jobs` guarded iterations on a team of `threads`, each handing
+// out `blocks` shared blocks.
+template <class Block>
+void run_shared(int threads, int jobs, std::ptrdiff_t blocks, const ExecutionPolicy& pol, Block&& block) {
+    ParallelGuard guard(pol);
+    #pragma omp parallel num_threads(threads)
+    {
+        ParallelGuard::Worker worker(guard);
+        #pragma omp for nowait schedule(dynamic, 1)
+        for (int job = 0; job < jobs; ++job) {
+            worker.run([&] { actionet::share_blocks(blocks, true, [&](std::ptrdiff_t b) { block(job, b); }); });
+        }
+        worker.finish(/*keep_polling=*/false);
+    }
+    guard.rethrow();
+}
+
+void test_share_blocks() {
+    const ExecutionPolicy pol;
+    for (int threads : {1, 4, 8}) {
+        const int jobs = 3;
+        const std::ptrdiff_t blocks = 200;
+        std::vector<std::atomic<int>> runs(jobs * blocks);
+        std::vector<std::atomic<int>> used(threads);
+        run_shared(threads, jobs, blocks, pol, [&](int job, std::ptrdiff_t b) {
+            ++runs[job * blocks + b];
+            ++used[omp_get_thread_num()];
+            spin_for(std::chrono::microseconds(100));
+        });
+        const bool once = std::all_of(runs.begin(), runs.end(), [](const std::atomic<int>& r) { return r == 1; });
+        const auto n_used = std::count_if(used.begin(), used.end(), [](const std::atomic<int>& u) { return u > 0; });
+        report(once, "share_blocks runs every block once on " + std::to_string(threads) + " threads");
+        report(n_used > std::min(threads, jobs) || threads == 1,
+               "threads without a job help (" + std::to_string(n_used) + " of " + std::to_string(threads) + " worked)");
+    }
+
+    for (int threads : {1, 6}) {
+        std::string what;
+        std::atomic<int> started{0};
+        try {
+            run_shared(threads, 2, 2000, pol, [&](int job, std::ptrdiff_t b) {
+                ++started;
+                if (job == 1 && b == 5) throw std::invalid_argument("block 5");
+                spin_for(std::chrono::microseconds(20));
+            });
+        } catch (const std::invalid_argument& e) {
+            what = e.what();
+        }
+        report(what == "block 5", "an exception in a shared block is rethrown after the region, " +
+                                      std::to_string(threads) + " threads", what);
+    }
+
+    // Cancelled by the owner's poll while all the work is in shared blocks.
+    for (int threads : {1, 2, 8}) {
+        const auto start = Clock::now();
+        CancellationToken token([&] { return ms_between(start, Clock::now()) > 100; }, milliseconds(20));
+        ExecutionPolicy cancellable;
+        cancellable.cancel = &token;
+        bool cancelled = false;
+        try {
+            run_shared(threads, 1, 1 << 20, cancellable, [&](int, std::ptrdiff_t) { spin_for(std::chrono::microseconds(200)); });
+        } catch (const Cancelled&) {
+            cancelled = true;
+        }
+        const long long ms = ms_between(start, Clock::now());
+        report(cancelled && ms < 1000, "shared blocks are cancelled on " + std::to_string(threads) + " threads",
+               "after " + std::to_string(ms) + " ms");
+    }
+}
+
 void test_throw_if() {
     std::string what;
     try {
@@ -452,6 +522,7 @@ int main() {
     test_scope_nesting();
     test_no_stale_state();
     test_explicit_token_wins();
+    test_share_blocks();
     test_throw_if();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);

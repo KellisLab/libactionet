@@ -193,6 +193,18 @@ void test_aa_job() {
     report(rejected == 2, "run_aa_job rejects leading dimensions smaller than the output");
 }
 
+// Enough cells for idle threads to help with the running levels: more threads than levels,
+// fewer, and one must give the same bits.
+void test_shared_levels() {
+    const arma::mat S_r = reduced_input(8, 9000, 5);
+    const actionet::ResACTION serial = actionet::decompACTION(S_r, 2, 5, 8, 1e-100, 1);
+    for (int threads : {2, 3, 16}) {
+        const actionet::ResACTION shared = actionet::decompACTION(S_r, 2, 5, 8, 1e-100, threads);
+        report(bitwise_equal(serial.C_stacked, shared.C_stacked) && bitwise_equal(serial.H_stacked, shared.H_stacked),
+               "4 levels on " + std::to_string(threads) + " threads equal 1 thread bitwise");
+    }
+}
+
 } // anonymous namespace
 
 int main() {
@@ -202,6 +214,7 @@ int main() {
     test_clamp_to_rank();
     test_levels_match_standalone();
     test_aa_job();
+    test_shared_levels();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
