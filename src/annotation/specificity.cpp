@@ -3,7 +3,8 @@
 #include "io/backed_h5ad/backed_sparse_matrix_operator.hpp"
 #include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
 #endif
-#include "utils_internal/utils_matrix.hpp"
+#include "core/views_arma.hpp"
+#include "kernels/sparse_kernels.hpp"
 #include "utils_internal/utils_parallel.hpp"
 #include <algorithm>
 #include <cmath>
@@ -201,7 +202,7 @@ static void getProbsObs_sparse(const arma::sp_mat& S, const arma::mat& Ht, int t
     row_factor.replace(arma::datum::nan, 0.0);
     row_p = gene_nnz / n_rows;
     col_p = cell_nnz / n_cols;
-    Obs = actionet::spmat_mat_product_parallel(S.t(), Ht, thread_no);
+    actionet::kernels::spmm_t(actionet::view_of(S), Ht, Obs, actionet::policy_from_thread_no(thread_no));
 }
 
 namespace actionet {

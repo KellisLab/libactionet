@@ -1,4 +1,5 @@
 #include "network/label_propagation.hpp"
+#include "core/parallel.hpp"
 #include "tools/enrichment.hpp"
 #include "tools/matrix_transform.hpp"
 
@@ -28,6 +29,13 @@ namespace actionet {
 
     arma::vec runLPA(const arma::sp_mat& G, const arma::vec& labels, double lambda, int iters, double sig_threshold,
                      arma::uvec fixed_labels, int thread_no) {
+        return runLPA(G, labels, lambda, iters, sig_threshold, std::move(fixed_labels),
+                      policy_from_thread_no(thread_no));
+    }
+
+    arma::vec runLPA(const arma::sp_mat& G, const arma::vec& labels, double lambda, int iters, double sig_threshold,
+                     arma::uvec fixed_labels, const ExecutionPolicy& pol) {
+        const CancellationScope scope(effective_token(pol));
         int n = G.n_rows;
 
         arma::vec updated_labels = labels;
@@ -41,6 +49,7 @@ namespace actionet {
 
         int it;
         for (it = 0; it < iters; it++) {
+            cancellation_point();
             stdout_printf("\rLPA iteration %d/%d", it, iters);
             FLUSH;
 
@@ -50,7 +59,7 @@ namespace actionet {
 
             arma::mat M = one_hot_encoding(updated_labels);
 
-            arma::mat logPvals = computeGraphLabelEnrichment(H, M, thread_no);
+            arma::mat logPvals = computeGraphLabelEnrichment(H, M, pol);
 
             arma::vec max_sig = arma::max(logPvals, 1);
             arma::vec new_labels = vals(arma::index_max(logPvals, 1));

@@ -1,172 +1,310 @@
 // Network imputation using PageRank
 #include "network/network_diffusion.hpp"
-#include "utils_internal/utils_parallel.hpp"
-#include "utils_internal/utils_matrix.hpp"
-#include <tools/matrix_transform.hpp>
+
+#include "core/checks.hpp"
+#include "core/parallel.hpp"
+#include "core/views_arma.hpp"
+#include "kernels/sparse_kernels.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace {
 
-// Prepared graph state: normalized+scaled adjacency and teleportation vector.
-// Created once by prepareGraph_(), consumed by the _prepared diffusion helpers.
-struct PreparedGraph {
-    arma::sp_mat Gn;       // normalized, then scaled by alpha
-    arma::rowvec zt;       // teleportation vector (transposed)
-};
+using actionet::DenseView;
+using actionet::ExecutionPolicy;
+using actionet::PreparedGraph;
+using actionet::SparseView;
 
-PreparedGraph prepareGraph_(const arma::sp_mat& G, int norm_method, double alpha) {
-    PreparedGraph pg;
-    pg.Gn = G;
-    // Fused: normalizeGraph reports the pre-normalization column sums from
-    // its internal accumulation pass, eliminating the separate arma::sum(pg.Gn, 0)
-    // pass that used to run before normalization.
-    arma::vec cs;
-    actionet::normalizeGraph(pg.Gn, norm_method, cs);
-    pg.Gn *= alpha;
+// Cells per task.  Sums over cells are formed per block and added in block order,
+// so they do not depend on the thread count.
+constexpr std::int64_t kBlock = 4096;
 
-    const size_t n = G.n_rows;
-    arma::vec z = arma::ones(n);
-    z(arma::find(cs > 0)).fill(1.0 - alpha);
-    z /= n;
-    pg.zt = z.t();
-    return pg;
+std::int64_t block_count(std::int64_t n) { return (n + kBlock - 1) / kBlock; }
+
+// body(block, begin, end) over blocks of cells.
+template <class Body>
+void for_blocks(std::int64_t n, const ExecutionPolicy& pol, Body&& body) {
+    const std::int64_t n_blocks = block_count(n);
+    actionet::parallel_for_safe(0, n_blocks, pol, actionet::Schedule::Static(), [&](std::ptrdiff_t b) {
+        body(b, b * kBlock, std::min(n, (b + 1) * kBlock));
+    });
 }
 
-// ----------------------------------------------------------------
-// Templated power-iteration diffusion on a prepared graph.
-// Handles dense and sparse X0 via a single templated function:
-//   * arma::mat: caller-normalised (l1) X0, used directly.
-//   * arma::sp_mat: normalise here (avoid dense copy), materialise X_out
-//     from the normalised sparse matrix, cache a scaled dense copy of
-//     X0 in the inner loop.
-// ----------------------------------------------------------------
-template <typename XT>
-arma::mat diffusionPowerIter_prepared(const PreparedGraph& pg,
-                                      const XT& X0_norm_or_raw,
-                                      int max_it, int thread_no) {
-    const double n_dbl = static_cast<double>(pg.Gn.n_rows);
+// k sums over the cells: add(cell, sums) adds one cell to the k sums of its block.
+template <class Add>
+arma::vec sum_cells(std::int64_t n, arma::uword k, const ExecutionPolicy& pol, Add&& add) {
+    arma::mat partial(k, static_cast<arma::uword>(block_count(n)), arma::fill::zeros);
+    for_blocks(n, pol, [&](std::int64_t b, std::int64_t begin, std::int64_t end) {
+        double* sums = partial.colptr(static_cast<arma::uword>(b));
+        for (std::int64_t i = begin; i < end; ++i) add(i, sums);
+    });
+    arma::vec total(k, arma::fill::zeros);
+    for (arma::uword b = 0; b < partial.n_cols; ++b) total += partial.col(b);
+    return total;
+}
 
-    arma::mat X_out;
-    // Precomputed reference term reused every outer iteration; equal to
-    // n_dbl * (l1-normalised X0).
-    arma::mat X0_scaled_dense;
-    const bool sparse_input = arma::is_SpMat<XT>::value;
+template <class V>
+bool any_negative(const V* values, std::int64_t nnz, const ExecutionPolicy& pol) {
+    std::atomic<bool> found{false};
+    for_blocks(nnz, pol, [&](std::int64_t, std::int64_t begin, std::int64_t end) {
+        bool negative = false;
+        for (std::int64_t p = begin; p < end; ++p) negative |= values[p] < V(0);
+        if (negative) found.store(true, std::memory_order_relaxed);
+    });
+    return found.load();
+}
 
-    if constexpr (arma::is_SpMat<XT>::value) {
-        arma::sp_mat X0_norm = arma::normalise(X0_norm_or_raw, 1, 0);
-        X_out = arma::mat(X0_norm);
-        X0_scaled_dense = arma::mat(X0_norm * n_dbl);
+template <class V>
+std::vector<V> absolute(const V* values, std::int64_t nnz) {
+    std::vector<V> out(static_cast<std::size_t>(nnz));
+    std::transform(values, values + nnz, out.begin(), [](V v) { return std::abs(v); });
+    return out;
+}
+
+// f(graph) with the values of G replaced by their absolute values, which copies
+// them only if some are negative.
+template <class F>
+void with_absolute_values(const SparseView& G, const ExecutionPolicy& pol, F&& f) {
+    const auto run = [&](const auto* values) {
+        if (!any_negative(values, G.nnz, pol)) return f(G);
+        const auto copy = absolute(values, G.nnz);
+        SparseView A = G;
+        A.values = copy.data();
+        f(A);
+    };
+    if (G.implicit_ones()) {
+        f(G);
+    } else if (G.value_t == actionet::DType::F32) {
+        run(static_cast<const float*>(G.values));
     } else {
-        X_out = X0_norm_or_raw;
+        run(static_cast<const double*>(G.values));
+    }
+}
+
+// 1 / sums, with 1 for a zero sum.
+arma::vec inverse_or_one(arma::vec sums) {
+    sums.transform([](double s) { return s == 0 ? 1.0 : 1.0 / s; });
+    return sums;
+}
+
+arma::vec inverse_root_or_one(arma::vec sums) {
+    sums.transform([](double s) { return s == 0 ? 1.0 : 1.0 / std::sqrt(std::abs(s)); });
+    return sums;
+}
+
+// The iteration works on matrices stored by cell: column i of a k x n matrix holds
+// the k scores of cell i.
+class Diffusion {
+public:
+    Diffusion(const PreparedGraph& P, const double* x0, arma::uword k, const ExecutionPolicy& pol)
+        : P_(P), x0_(x0), k_(k), n_(P.G.rows), pol_(pol), scaled_(k, static_cast<arma::uword>(n_), arma::fill::none) {}
+
+    // Power iteration on scores scaled to sum to 1 per feature.
+    arma::mat power(double alpha, int max_it) {
+        arma::vec norm = sum_cells(n_, k_, pol_, [&](std::int64_t i, double* sums) {
+            const double* x = x0_ + i * k_;
+            for (arma::uword c = 0; c < k_; ++c) sums[c] += std::abs(x[c]);
+        });
+        const arma::vec unit = inverse_or_one(std::move(norm));
+
+        const double n = static_cast<double>(n_);
+        arma::vec teleport(static_cast<arma::uword>(n_));
+        teleport.fill((1.0 - alpha) / n);
+        teleport.elem(P_.sinks).fill(1.0 / n);
+
+        arma::mat X(k_, static_cast<arma::uword>(n_), arma::fill::none);
+        for_blocks(n_, pol_, [&](std::int64_t, std::int64_t begin, std::int64_t end) {
+            for (std::int64_t i = begin; i < end; ++i) {
+                const double* x = x0_ + i * k_;
+                double* out = X.colptr(static_cast<arma::uword>(i));
+                for (arma::uword c = 0; c < k_; ++c) out[c] = x[c] * unit[c];
+            }
+        });
+
+        arma::mat Y;
+        for (int it = 0; it < max_it; ++it) {
+            const arma::vec mass = sum_cells(n_, k_, pol_, [&](std::int64_t i, double* sums) {
+                const double* x = X.colptr(static_cast<arma::uword>(i));
+                for (arma::uword c = 0; c < k_; ++c) sums[c] += teleport[i] * x[c];
+            });
+            const arma::vec restart = unit % mass * n;
+            multiply(X.memptr(), alpha, Y);
+            for_blocks(n_, pol_, [&](std::int64_t, std::int64_t begin, std::int64_t end) {
+                for (std::int64_t i = begin; i < end; ++i) {
+                    const double* x = x0_ + i * k_;
+                    double* y = Y.colptr(static_cast<arma::uword>(i));
+                    for (arma::uword c = 0; c < k_; ++c) y[c] += x[c] * restart[c];
+                }
+            });
+            X.swap(Y);
+        }
+        return X;
     }
 
-    int threads_use = actionet::get_num_threads(X_out.n_cols, thread_no);
+    // Chebyshev-accelerated iteration.
+    arma::mat chebyshev(double alpha, int max_it, double tol) {
+        const double teleport = 1.0 - alpha;
+        // x(t) is in iterates[t % 3]; x(-1) is x0.
+        arma::mat iterates[3];
+        const double* previous = x0_;
+        int at = 0;
+        multiply(x0_, alpha, iterates[0]);
+        add(iterates[0], 0.0, x0_, teleport, nullptr);
 
-    for (int it = 0; it < max_it; it++) {
-        #pragma omp parallel for num_threads(threads_use) schedule(static)
-        for (size_t i = 0; i < X_out.n_cols; i++) {
-            arma::vec y = pg.Gn * X_out.col(i);
-            if constexpr (arma::is_SpMat<XT>::value) {
-                X_out.col(i) = y + X0_scaled_dense.col(i) *
-                                        arma::as_scalar(pg.zt * X_out.col(i));
-            } else {
-                X_out.col(i) = y + (X0_norm_or_raw.col(i) * n_dbl) *
-                                        arma::as_scalar(pg.zt * X_out.col(i));
+        double mu_pp = 1.0;
+        double mu_p = 1.0 / alpha;
+        for (int it = 0; it < max_it; ++it) {
+            const double mu = 2.0 / alpha * mu_p - mu_pp;
+            const double* current = iterates[at].memptr();
+            arma::mat& next = iterates[(at + 1) % 3];
+            multiply(current, 2.0 * (mu_p / mu), next);
+            const double change = add(next, -mu_pp / mu, previous, 2.0 * mu_p / (alpha * mu) * teleport, current);
+            mu_pp = mu_p;
+            mu_p = mu;
+            previous = current;
+            at = (at + 1) % 3;
+            if (change < tol) break;
+        }
+
+        arma::mat& result = iterates[at];
+        const std::int64_t size = n_ * static_cast<std::int64_t>(k_);
+        if (!any_negative(x0_, size, pol_)) {
+            double* x = result.memptr();
+            for_blocks(size, pol_, [&](std::int64_t, std::int64_t begin, std::int64_t end) {
+                for (std::int64_t e = begin; e < end; ++e) x[e] = std::max(x[e], 0.0);
+            });
+        }
+        return std::move(result);
+    }
+
+private:
+    // Y = scale * P X
+    void multiply(const double* x, double scale, arma::mat& Y) {
+        for_blocks(n_, pol_, [&](std::int64_t, std::int64_t begin, std::int64_t end) {
+            for (std::int64_t i = begin; i < end; ++i) {
+                const double s = scale * P_.right[i];
+                double* out = scaled_.colptr(static_cast<arma::uword>(i));
+                for (arma::uword c = 0; c < k_; ++c) out[c] = s * x[i * k_ + c];
             }
+        });
+        actionet::kernels::spmm_rows(P_.G, scaled_, Y, pol_);
+        for_blocks(n_, pol_, [&](std::int64_t, std::int64_t begin, std::int64_t end) {
+            for (std::int64_t i = begin; i < end; ++i) {
+                double* y = Y.colptr(static_cast<arma::uword>(i));
+                for (arma::uword c = 0; c < k_; ++c) y[c] *= P_.left[i];
+            }
+        });
+        for (const arma::uword i : P_.isolated) {
+            double* y = Y.colptr(i);
+            for (arma::uword c = 0; c < k_; ++c) y[c] += scale * x[i * k_ + c];
         }
     }
 
-    (void)sparse_input;
-    return X_out;
-}
-
-// Chebyshev-accelerated diffusion.  Takes @c one_minus_alpha explicitly so
-// the caller does not have to encode the "prepared" semantics in the
-// argument name.  Preludes the graph normalisation internally so the two
-// call sites don't have to.
-arma::mat diffusionChebyshev(const arma::sp_mat& G,
-                             const arma::mat& X0,
-                             double one_minus_alpha, int max_it,
-                             double tol, int norm_method, int thread_no) {
-    // Chebyshev uses (1 - alpha) internally and only needs the
-    // column-normalized graph (no alpha scaling).
-    arma::sp_mat Gn_unscaled = G;
-    actionet::normalizeGraph(Gn_unscaled, norm_method);
-
-    const double alpha = one_minus_alpha;
-    arma::mat buf_a = X0;
-    arma::mat buf_b = (1.0 - alpha) * actionet::spmat_mat_product_parallel(Gn_unscaled, buf_a, thread_no) + alpha * X0;
-    double mu_pp = 1.0, mu_p = 1.0 / (1.0 - alpha);
-
-    if (max_it <= 0) return buf_b;
-
-    arma::mat buf_c(X0.n_rows, X0.n_cols);
-
-    arma::mat* pp  = &buf_a;
-    arma::mat* p   = &buf_b;
-    arma::mat* cur = &buf_c;
-
-    for (int i = 0; i < max_it; i++) {
-        double mu = 2.0 / (1.0 - alpha) * mu_p - mu_pp;
-
-        *cur = 2.0 * (mu_p / mu) * actionet::spmat_mat_product_parallel(Gn_unscaled, *p, thread_no)
-             - (mu_pp / mu) * (*pp)
-             + (2.0 * mu_p) / ((1.0 - alpha) * mu) * alpha * X0;
-
-        double res = arma::norm(*cur - *p, "fro");
-
-        mu_pp = mu_p;
-        mu_p = mu;
-        arma::mat* tmp = pp;
-        pp  = p;
-        p   = cur;
-        cur = tmp;
-
-        if (res < tol) break;
+    // Y += a * A + b * X0.  Returns the Frobenius norm of the new Y - C (0 without C).
+    double add(arma::mat& Y, double a, const double* A, double b, const double* C) {
+        const arma::vec squares = sum_cells(n_, 1, pol_, [&](std::int64_t i, double* sum) {
+            const std::int64_t first = i * static_cast<std::int64_t>(k_);
+            double* y = Y.colptr(static_cast<arma::uword>(i));
+            for (arma::uword c = 0; c < k_; ++c) y[c] += a * A[first + c] + b * x0_[first + c];
+            if (C == nullptr) return;
+            for (arma::uword c = 0; c < k_; ++c) sum[0] += (y[c] - C[first + c]) * (y[c] - C[first + c]);
+        });
+        return std::sqrt(squares[0]);
     }
 
-    double m0 = X0.min();
-    if (m0 >= 0.0) {
-        *p = arma::clamp(*p, 0.0, p->max());
-    }
-
-    return std::move(*p);
-}
+    const PreparedGraph& P_;
+    const double* x0_;
+    arma::uword k_;
+    std::int64_t n_;
+    const ExecutionPolicy& pol_;
+    arma::mat scaled_;  // the right factor of each product
+};
 
 } // anon namespace
 
 namespace actionet {
 
-    // Dense input specialisation.
-    template <>
-    arma::mat computeNetworkDiffusion<arma::mat>(
-            const arma::sp_mat& G, arma::mat& X0, double alpha, int max_it,
-            int thread_no, bool approx, int norm_method, double tol) {
-        if (alpha == 0.0) return X0;
-        if (alpha <= 0.0 || alpha > 1.0)
-            throw std::invalid_argument("'alpha' must be in (0,1)");
+    PreparedGraph prepareGraph(const SparseView& G, int norm_method, const ExecutionPolicy& pol) {
+        kernels::check_sparse_input(G, "prepareGraph");
+        throw_if(G.rows != G.cols, "prepareGraph: the graph must be square, got ", G.rows, " x ", G.cols);
+        throw_if(norm_method < 0 || norm_method > 2, "Invalid 'norm_method'");
 
-        if (approx) {
-            return diffusionChebyshev(G, X0, 1.0 - alpha, max_it, tol, norm_method, thread_no);
+        PreparedGraph P;
+        P.G = G;
+        const auto n = static_cast<arma::uword>(G.rows);
+        P.left.ones(n);
+        P.right.ones(n);
+
+        arma::vec col_sums;
+        if (norm_method == 2) {
+            col_sums = kernels::col_sums(G, pol);
+            P.left = inverse_root_or_one(kernels::row_sums(G, pol));
+            P.right = inverse_root_or_one(col_sums);
+        } else {
+            with_absolute_values(G, pol, [&](const SparseView& A) {
+                col_sums = kernels::col_sums(A, pol);
+                if (norm_method == 0) {
+                    P.right = inverse_or_one(col_sums);
+                    P.isolated = arma::find(col_sums == 0);
+                } else {
+                    const arma::vec row_sums = kernels::row_sums(A, pol);
+                    P.left = inverse_or_one(row_sums);
+                    P.isolated = arma::find(row_sums == 0);
+                }
+            });
         }
-        PreparedGraph pg = prepareGraph_(G, norm_method, alpha);
-        arma::mat X0_norm = arma::normalise(X0, 1, 0);
-        return diffusionPowerIter_prepared<arma::mat>(pg, X0_norm, max_it, thread_no);
+        P.sinks = arma::find(col_sums <= 0);
+        return P;
     }
 
-    // Sparse input specialisation.
-    template <>
-    arma::mat computeNetworkDiffusion<arma::sp_mat>(
-            const arma::sp_mat& G, arma::sp_mat& X0, double alpha, int max_it,
-            int thread_no, bool approx, int norm_method, double tol) {
-        if (alpha == 0.0) return arma::mat(X0);
-        if (alpha <= 0.0 || alpha > 1.0)
-            throw std::invalid_argument("'alpha' must be in (0,1)");
+    arma::mat diffuse(const PreparedGraph& P, const DenseView& X0, const DiffusionParams& params,
+                      const ExecutionPolicy& pol) {
+        validate(X0, "diffuse");
+        throw_if(X0.rows != P.G.rows, "diffuse: the scores have ", X0.rows, " rows, but the graph has ", P.G.rows,
+                 " nodes");
+        throw_if(!(params.alpha >= 0.0 && params.alpha <= 1.0), "'alpha' must be in (0,1)");
 
-        if (approx) {
-            return diffusionChebyshev(G, arma::mat(X0), 1.0 - alpha, max_it, tol, norm_method, thread_no);
+        const auto k = static_cast<arma::uword>(X0.cols);
+        const auto n = static_cast<arma::uword>(X0.rows);
+        if (k == 0 || n == 0 || params.alpha == 0.0) return materialize(X0.t(), pol);
+
+        arma::mat owned;
+        const double* x0 = static_cast<const double*>(X0.data);
+        if (X0.dtype != DType::F64 || !X0.c_contiguous()) {
+            owned = materialize(X0.t(), pol);
+            x0 = owned.memptr();
         }
-        PreparedGraph pg = prepareGraph_(G, norm_method, alpha);
-        return diffusionPowerIter_prepared<arma::sp_mat>(pg, X0, max_it, thread_no);
+        Diffusion iteration(P, x0, k, pol);
+        return params.approx ? iteration.chebyshev(params.alpha, params.max_it, params.tol)
+                             : iteration.power(params.alpha, params.max_it);
+    }
+
+    namespace {
+    arma::mat diffuse_arma(const arma::sp_mat& G, const arma::mat& X0, const DiffusionParams& params, int norm_method,
+                           const ExecutionPolicy& pol) {
+        const PreparedGraph P = prepareGraph(view_of(G), norm_method, pol);
+        const arma::mat by_cell = diffuse(P, view_of(X0), params, pol);
+        return materialize(view_of(by_cell).t(), pol);
+    }
+    } // namespace
+
+    template <>
+    arma::mat computeNetworkDiffusion<arma::mat>(const arma::sp_mat& G, const arma::mat& X0, double alpha, int max_it,
+                                                 int thread_no, bool approx, int norm_method, double tol) {
+        return diffuse_arma(G, X0, {alpha, max_it, approx, tol}, norm_method, policy_from_thread_no(thread_no));
+    }
+
+    template <>
+    arma::mat computeNetworkDiffusion<arma::sp_mat>(const arma::sp_mat& G, const arma::sp_mat& X0, double alpha,
+                                                    int max_it, int thread_no, bool approx, int norm_method,
+                                                    double tol) {
+        return diffuse_arma(G, arma::mat(X0), {alpha, max_it, approx, tol}, norm_method,
+                            policy_from_thread_no(thread_no));
     }
 
 } // namespace actionet

@@ -2,6 +2,7 @@
 #define ACTIONET_ENRICHMENT_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
 
 namespace actionet {
     /// @brief Compute label enrichment scores on a graph.
@@ -12,6 +13,9 @@ namespace actionet {
     ///
     /// @return Log p-value matrix (cells x labels).
     arma::mat computeGraphLabelEnrichment(const arma::sp_mat& G, const arma::mat& scores, int thread_no = 0);
+
+    /// @brief `computeGraphLabelEnrichment` with an execution policy (threads and cancellation).
+    arma::mat computeGraphLabelEnrichment(const arma::sp_mat& G, const arma::mat& scores, const ExecutionPolicy& pol);
 
     /// @brief Assess enrichment of scores against binary associations.
     ///

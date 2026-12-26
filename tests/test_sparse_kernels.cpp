@@ -221,6 +221,9 @@ std::string check_product(const SparseView& A, const Refs& refs, Vals vals, bool
                 kn::spmm_t(A, X, Y, threads(t));
             } else {
                 kn::spmm(A, X, Y, threads(t));
+                arma::mat Yt;
+                kn::spmm_rows(A, arma::mat(X.t()), Yt, threads(t));
+                if (!bitwise(arma::mat(Yt.t()), Y)) return "k=" + std::to_string(k) + ": spmm_rows differs from spmm";
             }
             if (t == kThreadCounts[0]) {
                 first = Y;

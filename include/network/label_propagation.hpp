@@ -3,6 +3,7 @@
 #define ACTIONET_LABEL_PROPAGATION_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
 
 namespace actionet {
     /// @brief Run label propagation on a graph.
@@ -18,6 +19,10 @@ namespace actionet {
     /// @return Updated label vector.
     arma::vec runLPA(const arma::sp_mat& G, const arma::vec& labels, double lambda = 0, int iters = 3, double sig_threshold = 3,
                      arma::uvec fixed_labels = arma::uvec(), int thread_no = 0);
+
+    /// @brief `runLPA` with an execution policy (threads and cancellation).
+    arma::vec runLPA(const arma::sp_mat& G, const arma::vec& labels, double lambda, int iters, double sig_threshold,
+                     arma::uvec fixed_labels, const ExecutionPolicy& pol);
 }
 
 #endif //ACTIONET_LABEL_PROPAGATION_HPP

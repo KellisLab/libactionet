@@ -32,6 +32,13 @@ constexpr int64_t kLineBytes = 64;
 // row of the entry this many positions ahead.
 constexpr int64_t kEntriesAhead = 24;
 
+// Where element c of output row o goes: y[o * rs + c * cs].
+struct Output {
+    double* y;
+    int64_t rs;
+    int64_t cs;
+};
+
 inline void prefetch(const void* p) {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(p);
@@ -271,7 +278,7 @@ std::vector<int64_t> outer_bounds(const A_t& A, int64_t n_chunks) {
 }
 
 template <class A_t, class Rhs>
-void outer_gather(const A_t& A, const Rhs& rhs, double* Y, int64_t ldy, const ExecutionPolicy& pol) {
+void outer_gather(const A_t& A, const Rhs& rhs, const Output& out, const ExecutionPolicy& pol) {
     const int64_t n = A.n_outer;
     if (n == 0) return;
     const int n_threads = pol.resolved_threads();
@@ -284,7 +291,7 @@ void outer_gather(const A_t& A, const Rhs& rhs, double* Y, int64_t ldy, const Ex
         const int64_t o_end = bounds[chunk + 1];
         for (int64_t o = o_begin; o < o_end; ++o) {
             if ((o - o_begin) % kCancelEvery == kCancelEvery - 1) cancellation_point();
-            rhs.outer(A, o, Y + o, ldy, scratch.data());
+            rhs.outer(A, o, out.y + o * out.rs, out.cs, scratch.data());
         }
     });
 }
@@ -378,30 +385,33 @@ void chunk_cursors(const A_t& A, const std::vector<int64_t>& bounds, int64_t* cu
     });
 }
 
-inline void store_tile(const double* tile, int64_t len, int64_t w, double* y, int64_t ldy) {
+// Writes a row-major tile to output rows [o0, o0 + len).
+inline void store_tile(const double* tile, int64_t len, int64_t w, const Output& out, int64_t o0) {
     for (int64_t c = 0; c < w; ++c) {
-        double* yc = y + c * ldy;
-        for (int64_t r = 0; r < len; ++r) yc[r] = tile[r * w + c];
+        double* yc = out.y + o0 * out.rs + c * out.cs;
+        for (int64_t r = 0; r < len; ++r) yc[r * out.rs] = tile[r * w + c];
     }
 }
 
 template <class A_t, class Rhs>
-void inner_gather(const A_t& A, const Rhs& rhs, double* Y, int64_t ldy, const ExecutionPolicy& pol) {
+void inner_gather(const A_t& A, const Rhs& rhs, const Output& out, const ExecutionPolicy& pol) {
     const int64_t n_out = A.n_inner;
     const int64_t n_q = A.n_outer;
     const int64_t w = rhs.width();
     if (n_out == 0 || w == 0) return;
     const int64_t n_threads = pol.resolved_threads();
 
-    // Width 1 accumulates straight into Y, one tile per chunk, and every chunk
-    // rescans all slices, so it uses one chunk per thread.  Wider outputs
-    // rescan the slices once per tile anyway, so they use about one chunk per
-    // tile, which lets the dynamic schedule balance unequal cores.
-    const bool direct = (w == 1);
-    const int64_t tile_len = direct ? n_out : std::max<int64_t>(16, kTileBytes / (8 * w));
+    // Width 1 uses one tile per chunk, and every chunk rescans all slices, so
+    // it uses one chunk per thread.  Wider outputs rescan the slices once per
+    // tile anyway, so they use about one chunk per tile, which lets the dynamic
+    // schedule balance unequal cores.  Outputs stored by row are accumulated in
+    // place, others in a buffer.
+    const bool one_tile = (w == 1);
+    const bool in_place = out.rs == w && (w == 1 || out.cs == 1);
+    const int64_t tile_len = one_tile ? n_out : std::max<int64_t>(16, kTileBytes / (8 * w));
     const int64_t n_tiles = (n_out + tile_len - 1) / tile_len;
     const int64_t n_chunks =
-        std::min(n_out, n_threads == 1 ? 1 : direct ? n_threads : std::clamp(n_tiles, n_threads, 4 * n_threads));
+        std::min(n_out, n_threads == 1 ? 1 : one_tile ? n_threads : std::clamp(n_tiles, n_threads, 4 * n_threads));
     const int64_t nnz = A.begin(n_q) - A.begin(0);
     const std::vector<int64_t> bounds = inner_bounds(A, n_chunks);
     std::unique_ptr<int64_t[]> cursors(new int64_t[static_cast<size_t>(std::max<int64_t>(1, n_chunks * n_q))]);
@@ -411,11 +421,11 @@ void inner_gather(const A_t& A, const Rhs& rhs, double* Y, int64_t ldy, const Ex
         int64_t* cur = cursors.get() + chunk * n_q;
         const int64_t o_begin = bounds[chunk];
         const int64_t o_end = bounds[chunk + 1];
-        std::vector<double> tile(direct ? 0 : static_cast<size_t>(std::min(tile_len, o_end - o_begin) * w));
+        std::vector<double> tile(in_place ? 0 : static_cast<size_t>(std::min(tile_len, o_end - o_begin) * w));
         for (int64_t o0 = o_begin; o0 < o_end; o0 += tile_len) {
             if (o0 != o_begin) cancellation_point();
             const int64_t o1 = std::min(o0 + tile_len, o_end);
-            double* buf = direct ? Y + o0 : tile.data();
+            double* buf = in_place ? out.y + o0 * w : tile.data();
             std::fill(buf, buf + (o1 - o0) * w, 0.0);
             const double run = static_cast<double>(nnz) * static_cast<double>(o1 - o0) /
                                (static_cast<double>(n_out) * static_cast<double>(std::max<int64_t>(n_q, 1)));
@@ -432,9 +442,9 @@ void inner_gather(const A_t& A, const Rhs& rhs, double* Y, int64_t ldy, const Ex
                 if (o1 == n_out && p != end) {
                     throw_if(true, "sparse kernel: index ", A.index(p), " out of range [0, ", n_out, ")");
                 }
-                if (!direct) cur[q] = p;
+                if (!one_tile) cur[q] = p;
             }
-            if (!direct) store_tile(buf, o1 - o0, w, Y + o0, ldy);
+            if (!in_place) store_tile(buf, o1 - o0, w, out, o0);
         }
     });
 }
@@ -445,31 +455,31 @@ void inner_gather(const A_t& A, const Rhs& rhs, double* Y, int64_t ldy, const Ex
 template <class I, class Val>
 struct Typed {
     template <class Rhs>
-    static void run(const SparseView& A, bool same_format, const Rhs& rhs, double* y, int64_t ldy,
+    static void run(const SparseView& A, bool same_format, const Rhs& rhs, const Output& out,
                     const ExecutionPolicy& pol) {
         const Compressed<I, Val> a = compressed<I, Val>(A);
         if (same_format) {
-            outer_gather(a, rhs, y, ldy, pol);
+            outer_gather(a, rhs, out, pol);
         } else {
-            inner_gather(a, rhs, y, ldy, pol);
+            inner_gather(a, rhs, out, pol);
         }
     }
 
-    static void product(const SparseView& A, bool same_format, const double* xt, int64_t k, double* y, int64_t ldy,
+    static void product(const SparseView& A, bool same_format, const double* xt, int64_t k, const Output& out,
                         const ExecutionPolicy& pol) {
-        run(A, same_format, DenseRhs{xt, k}, y, ldy, pol);
+        run(A, same_format, DenseRhs{xt, k}, out, pol);
     }
 
     static void group(const SparseView& A, bool same_format, const arma::sword* labels, int64_t n_levels, double* y,
                       int64_t ldy, const ExecutionPolicy& pol) {
-        run(A, same_format, GroupRhs{labels, n_levels}, y, ldy, pol);
+        run(A, same_format, GroupRhs{labels, n_levels}, Output{y, 1, ldy}, pol);
     }
 
     static void sums(const SparseView& A, bool same_format, bool square, double* y, const ExecutionPolicy& pol) {
         if (square) {
-            run(A, same_format, SumRhs<true>{}, y, 0, pol);
+            run(A, same_format, SumRhs<true>{}, Output{y, 1, 0}, pol);
         } else {
-            run(A, same_format, SumRhs<false>{}, y, 0, pol);
+            run(A, same_format, SumRhs<false>{}, Output{y, 1, 0}, pol);
         }
     }
 };
@@ -565,7 +575,7 @@ void product(const SparseView& A, const DenseView& X, arma::mat& Y, bool transpo
         dispatch(A, [&](auto index_tag, auto value_tag) {
             using I = typename decltype(index_tag)::type;
             using V = typename decltype(value_tag)::type;
-            Typed<I, V>::product(A, same_format, xt.data, X.cols, out.memptr(), n_dst, pol);
+            Typed<I, V>::product(A, same_format, xt.data, X.cols, Output{out.memptr(), 1, n_dst}, pol);
         });
     }
     if (alias) Y = std::move(tmp);
@@ -623,6 +633,22 @@ void spmm(const SparseView& A, const arma::mat& X, arma::mat& Y, const Execution
 
 void spmm(const SparseView& A, const DenseView& X, arma::mat& Y, const ExecutionPolicy& pol) {
     product(A, X, Y, false, pol, "spmm");
+}
+
+void spmm_rows(const SparseView& A, const arma::mat& Xt, arma::mat& Yt, const ExecutionPolicy& pol) {
+    check_sparse_input(A, "spmm_rows");
+    throw_if(static_cast<int64_t>(Xt.n_cols) != A.cols, "spmm_rows: Xt has ", Xt.n_cols, " columns, expected ", A.cols);
+    throw_if(&Xt == &Yt || overlaps(view_of(Xt), Yt), "spmm_rows: Xt and Yt must not overlap");
+    const bool same_format = A.fmt == SparseFormat::CSR;
+    check_cross_format(A, same_format, "spmm_rows");
+    const auto k = static_cast<int64_t>(Xt.n_rows);
+    Yt.set_size(Xt.n_rows, static_cast<arma::uword>(A.rows));
+    if (Yt.n_elem == 0) return;
+    dispatch(A, [&](auto index_tag, auto value_tag) {
+        using I = typename decltype(index_tag)::type;
+        using V = typename decltype(value_tag)::type;
+        Typed<I, V>::product(A, same_format, Xt.memptr(), k, Output{Yt.memptr(), k, 1}, pol);
+    });
 }
 
 void spmm_t(const SparseView& A, const arma::mat& X, arma::mat& Y, const ExecutionPolicy& pol) {

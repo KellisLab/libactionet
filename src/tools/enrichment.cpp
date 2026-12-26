@@ -1,10 +1,16 @@
 #include "tools/enrichment.hpp"
 #include "utils_internal/utils_parallel.hpp"
-#include "utils_internal/utils_matrix.hpp"
+#include "core/parallel.hpp"
+#include "core/views_arma.hpp"
+#include "kernels/sparse_kernels.hpp"
 #include <stdexcept>
 
 namespace actionet {
     arma::mat computeGraphLabelEnrichment(const arma::sp_mat& G, const arma::mat& scores, int thread_no) {
+        return computeGraphLabelEnrichment(G, scores, policy_from_thread_no(thread_no));
+    }
+
+    arma::mat computeGraphLabelEnrichment(const arma::sp_mat& G, const arma::mat& scores, const ExecutionPolicy& pol) {
         const arma::uword n = G.n_rows;
 
         // -----------------------------------------------------------
@@ -32,7 +38,8 @@ namespace actionet {
         // -----------------------------------------------------------
         // Obs = G @ scores   (parallel SpMV)
         // -----------------------------------------------------------
-        arma::mat Obs = spmat_mat_product_parallel(G, scores, thread_no);
+        arma::mat Obs;
+        kernels::spmm(view_of(G), scores, Obs, pol);
 
         // -----------------------------------------------------------
         // Bennett concentration inequality with fused element-wise ops.
@@ -52,7 +59,7 @@ namespace actionet {
         const arma::rowvec p = arma::mean(scores, 0);
         const arma::uword n_labels = scores.n_cols;
 
-        int threads_use = get_num_threads(n_labels, thread_no);
+        const int threads_use = pol.resolved_threads(static_cast<int64_t>(n_labels));
         #pragma omp parallel for num_threads(threads_use)
         for (arma::uword j = 0; j < n_labels; ++j) {
             const double pj = p(j);

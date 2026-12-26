@@ -51,6 +51,11 @@ OwnedSparse other_format(const SparseView& A, const ExecutionPolicy& pol = {});
 void spmm(const SparseView& A, const arma::mat& X, arma::mat& Y, const ExecutionPolicy& pol = {});
 void spmm(const SparseView& A, const DenseView& X, arma::mat& Y, const ExecutionPolicy& pol = {});
 
+// spmm with X and Y stored by row: Xt is k x A.cols and Yt becomes k x A.rows, so
+// numpy's C-order buffers need no transpose.  Same values as spmm.  Yt must not
+// overlap Xt.
+void spmm_rows(const SparseView& A, const arma::mat& Xt, arma::mat& Yt, const ExecutionPolicy& pol = {});
+
 // Y = A^T X.  X: A.rows x k.  Y: A.cols x k.
 void spmm_t(const SparseView& A, const arma::mat& X, arma::mat& Y, const ExecutionPolicy& pol = {});
 void spmm_t(const SparseView& A, const DenseView& X, arma::mat& Y, const ExecutionPolicy& pol = {});
