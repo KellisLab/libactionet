@@ -693,7 +693,7 @@ buildNetworkCore_KstarNN(const float*                        X,
         w.finish();
     }
     query_guard.rethrow();
-    // idx_kstar goes out of scope here — HierarchicalNSW and SpaceInterface deleted.
+    idx_kstar.reset();  // before the edges are assembled, which sets the memory peak
 
     stdout_printf("done\n");
     FLUSH;
@@ -854,8 +854,7 @@ buildNetworkCore_KNN(const float*                        X,
     }
     query_guard.rethrow();
     }  // end knn:query PhaseTimer
-    // idx_knn goes out of scope below — HierarchicalNSW and SpaceInterface
-    // deleted after the accumulators are merged.
+    idx_knn.reset();  // before the edges are assembled, which sets the memory peak
 
     std::size_t total_edges = 0;
     std::vector<DirectedEdge> all_edges;

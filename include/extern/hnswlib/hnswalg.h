@@ -60,6 +60,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     std::unordered_map<labeltype, tableint> label_lookup_;
 
     std::default_random_engine level_generator_;
+    std::mutex level_generator_lock_;  // ACTIONet patch 1 (VENDORED_PATCHES.md)
     std::default_random_engine update_probability_generator_;
 
     mutable std::atomic<long> metric_distance_computations{0};
@@ -206,6 +207,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
     int getRandomLevel(double reverse_size) {
         std::uniform_real_distribution<double> distribution(0.0, 1.0);
+        std::unique_lock <std::mutex> lock_generator(level_generator_lock_);  // ACTIONet patch 1
         double r = -log(distribution(level_generator_)) * reverse_size;
         return (int) r;
     }
@@ -1192,10 +1194,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         std::unique_lock <std::mutex> templock(global);
         int maxlevelcopy = maxlevel_;
-        if (curlevel <= maxlevelcopy)
-            templock.unlock();
+        // ACTIONet patch 2: read the entry point before releasing the lock that guards it
         tableint currObj = enterpoint_node_;
         tableint enterpoint_copy = enterpoint_node_;
+        if (curlevel <= maxlevelcopy)
+            templock.unlock();
 
         memset(data_level0_memory_ + cur_c * size_data_per_element_ + offsetLevel0_, 0, size_data_per_element_);
 

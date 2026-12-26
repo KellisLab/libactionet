@@ -18,7 +18,15 @@ struct HnswIndex {
     hnswlib::SpaceInterface<float>*  space = nullptr;
     hnswlib::HierarchicalNSW<float>* hnsw  = nullptr;
 
-    ~HnswIndex() { delete hnsw; delete space; }
+    ~HnswIndex() { reset(); }
+
+    // Frees the index (vectors and links); it cannot be used afterwards.
+    void reset() {
+        delete hnsw;
+        delete space;
+        hnsw = nullptr;
+        space = nullptr;
+    }
 
     HnswIndex() = default;
     HnswIndex(const HnswIndex&) = delete;

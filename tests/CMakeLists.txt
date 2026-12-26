@@ -40,6 +40,10 @@ add_executable(test_graph_diagonal_fill test_graph_diagonal_fill.cpp)
 target_link_libraries(test_graph_diagonal_fill PRIVATE actionet)
 add_test(NAME graph_diagonal_fill COMMAND test_graph_diagonal_fill)
 
+add_executable(test_hnsw_insert test_hnsw_insert.cpp)
+target_link_libraries(test_hnsw_insert PRIVATE actionet)
+add_test(NAME hnsw_insert COMMAND test_hnsw_insert)
+
 add_executable(test_parallel_safe test_parallel_safe.cpp)
 target_link_libraries(test_parallel_safe PRIVATE actionet)
 add_test(NAME parallel_safe COMMAND test_parallel_safe)
