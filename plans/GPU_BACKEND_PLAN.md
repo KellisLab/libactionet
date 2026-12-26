@@ -149,6 +149,11 @@ that a CUDA backend can build on:
   an `ExecutionPolicy`. They are the CPU product backend, and a parity
   reference for device kernels: their results are identical for every thread
   count.
+- `run_aa_job(AAJob, AAWorkspace, ExecutionPolicy)` in `include/action/aa.hpp` (P5) solves one level
+  of an ACTION decomposition: k archetypes from k starting cells. Jobs share the reduced matrix, are
+  otherwise independent, and write C and H through pointers with leading dimensions, so a batched or
+  device implementation can replace this one function. ACTION is not in the v1 scope, which is
+  SVD-first; this is a candidate for later.
 - `MatrixOperator` stays the CPU host interface. Per the principle above, the
   CUDA backend is a sibling interface with device-resident buffers, not a
   wrapper around these CPU products.

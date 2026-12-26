@@ -239,9 +239,21 @@ This document records **deliberate architectural and operational decisions** for
 
 **Deferred:**
 
-- Batched active-set solves, blocked/fused AA updates, workspace reuse, and
-  convergence-policy evaluation are a separate redesign and are not part of
-  this semantics-preserving fix.
+- Batched active-set solves, blocked/fused AA updates, and convergence-policy
+  evaluation are a separate redesign and are not part of this
+  semantics-preserving fix.
+
+**Landed since (2026-12-25): workspace reuse and the job seam.**
+
+- `ActiveSetWorkspace` (one per thread) and `AAWorkspace` (one per level) hold
+  the solver and AA buffers. A solve reads nothing an earlier one left behind
+  (`test_active_set` checks this with NaN-filled workspaces).
+- `run_aa_job(AAJob, AAWorkspace, ExecutionPolicy)` solves one level and writes
+  into the stacked C and H. It is the function a batched or device implementation
+  would replace.
+- Row i of H is copied to a contiguous buffer before the kernels read it. A
+  strided sum is vectorized differently and rounds differently.
+- Results are bitwise unchanged.
 
 **Related:**
 
@@ -282,6 +294,37 @@ This document records **deliberate architectural and operational decisions** for
 
 - `../../../plans/openblas_threading_fix_handoff.md`
 - `../../../tests/test_action_small_dense_kernels.py`
+
+### `k_max` limit, pruning and input normalization (2026-12-25)
+
+**Decision:**
+
+- `decompACTION` lowers `k_max` to `min(S_r.n_rows, S_r.n_cols)` and to the number
+  of columns SPA selects, and runs SPA once. An empty range throws
+  `std::invalid_argument`.
+- `collectArchetypes` replaces NaN correlations (constant H rows) by 0, skips the
+  specificity test when transitivity has no spread, and throws
+  `std::invalid_argument` when nothing is left. The overload for rvalues frees
+  each full matrix as soon as its retained part is copied.
+- `mergeArchetypes` normalizes `H_stacked` in place. This is documented and kept,
+  because `runACTION` returns that matrix.
+- The active-set solvers throw `std::invalid_argument` when the active set is
+  full. The check was an `assert` after the write.
+- `runACTION_internal(DenseView, ACTIONOptions, ExecutionPolicy)` is the typed
+  entry point. It uses row-major float64 input in place, and returns H in the
+  core's orientation, which is a row-major cells x archetypes buffer.
+- `l1NormalizeCells` sums in component order without a SIMD reduction, so its
+  result does not depend on the platform or thread count.
+  `ACTIONOptions::prenormalize` applies it; it is off in the `runACTION` shim.
+
+**Rationale:** see the Python record, `../../../context/DECISIONS.md`, under the
+same title.
+
+**Effect:** T3 for `k_max` above the reduction dimension, in R too. Otherwise
+`runACTION` is bitwise unchanged for valid input.
+
+**Related:** `tests/test_action_decomp.cpp`, `tests/test_action_post.cpp`,
+`tests/test_active_set.cpp`; R follow-ups in `TODO.md`.
 
 ---
 

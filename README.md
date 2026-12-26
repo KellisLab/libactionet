@@ -92,7 +92,9 @@ Tests:
 - `xicor_enrichment`: `tools/xicor` and `tools/enrichment` (golden values against R's `XICOR::xicor` asymptotic path).
 - `index_overflow`: 64-bit index arithmetic in the ACTION solvers, the inline dense kernels and the IRLB workspace guard.
 - `kernel_correction`: kernel reduction and batch/basal corrections against a dense SVD, and the low-rank update kept for R.
-- `action_decomp`: `decompACTION` k-range, block offsets, and results independent of loop order and thread count.
+- `action_decomp`: `decompACTION` k-range and its limits, block offsets, results independent of loop order and thread count, and the AA job interface.
+- `action_post`: pruning and merging on degenerate archetypes, empty results, and both `collectArchetypes` overloads.
+- `active_set`: the active-set solvers and simplex regression with reused workspaces.
 - `graph_diagonal_fill`: diagonal handling in `normalizeGraph` and `runLPA` on graphs with isolated nodes.
 - `h5ad_matrix_io` (only with `LIBACTIONET_ENABLE_HDF5=ON`): h5ad matrix I/O and backed operators, including reads of a file that another handle already holds open.
 
