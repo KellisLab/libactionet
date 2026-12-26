@@ -89,6 +89,10 @@ namespace actionet {
                               std::size_t               dim,
                               const BuildNetworkParams& params);
 
+    /// @brief SIMD version of the `jsd` distance in use on this CPU: "avx512", "avx2", "sse2", "neon"
+    /// or "generic". Graphs differ slightly between versions.
+    const char* jsdSimdLevel();
+
     /// @brief Convert a CSRGraph to an arma::sp_mat (CSC, double).
     /// Used by the legacy armadillo shim and the R wrapper.
     arma::sp_mat armaSpMatFromCSR(const CSRGraph& g);

@@ -67,11 +67,11 @@ inline arma::uword checked_arma_uword(std::uint64_t value, const char* name) {
     return static_cast<arma::uword>(value);
 }
 
-inline int checked_hnsw_dim(std::size_t dim) {
+inline std::size_t checked_hnsw_dim(std::size_t dim) {
     if (dim > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("Feature dimensionality exceeds supported HNSW range");
     }
-    return static_cast<int>(dim);
+    return dim;
 }
 
 inline std::size_t compute_hnsw_storage_dim(std::size_t dim, std::size_t M) {
@@ -93,7 +93,7 @@ inline std::size_t compute_hnsw_storage_dim(std::size_t dim, std::size_t M) {
     // The bundled hnswlib stores labeltype immediately after the raw float data
     // in a byte buffer.  When that offset is not aligned for labeltype, 64-bit
     // builds trip UB in addPoint().  Padding the metric space with trailing
-    // zero-valued dimensions preserves l2/ip/jsd distances while restoring the
+    // zero-valued dimensions preserves l2 and ip distances (jsd does not read them) while restoring the
     // required alignment.
     const std::size_t pad_bytes = label_align - misalignment;
     if ((pad_bytes % sizeof(float)) != 0) {
@@ -174,8 +174,8 @@ inline ResolvedHnswParams resolve_hnsw_params(const actionet::BuildNetworkParams
 // RowReader: the rows of the input as float32, padded to the dimension HNSW stores.
 //
 // float32 rows without gaps or padding are used in place.  Anything else is copied
-// into the caller's scratch, one row at a time.  For jsd, rows are clamped to [0, 1]
-// and scaled to sum to 1.
+// into the caller's scratch, one row at a time.  For jsd, rows are clamped to [0, 1],
+// scaled to sum to 1, and followed by the two values its distance needs.
 // ---------------------------------------------------------------------------
 class RowReader {
 public:
@@ -187,8 +187,8 @@ public:
         if (in_place_) return static_cast<const float*>(X_.data) + static_cast<int64_t>(i) * X_.rs;
         scratch.resize(hnsw_dim_);
         copy_row(i, scratch.data());
-        if (jsd_) normalize(scratch.data());
         std::fill(scratch.begin() + static_cast<std::ptrdiff_t>(dim_), scratch.end(), 0.0f);
+        if (jsd_) hnswlib::jsd_finish_row(scratch.data(), dim_, !normalize(scratch.data()));
         return scratch.data();
     }
 
@@ -221,15 +221,17 @@ private:
         }
     }
 
-    void normalize(float* row) const {
+    // False for a row without positive values, which becomes all zeros.
+    bool normalize(float* row) const {
         float sum = 0.0f;
         for (std::size_t d = 0; d < dim_; ++d) {
             row[d] = std::max(0.0f, std::min(1.0f, row[d]));
             sum += row[d];
         }
-        if (sum <= 0.0f) return;
+        if (sum <= 0.0f) return false;
         const float inv = 1.0f / sum;
         for (std::size_t d = 0; d < dim_; ++d) row[d] *= inv;
+        return true;
     }
 
     DenseView X_;
@@ -272,16 +274,18 @@ actionet::CSRGraph build_graph(const DenseView& X, const actionet::BuildNetworkP
                                std::size_t query_k, actionet::Similarity similarity, const ExecutionPolicy& pol,
                                Keep&& n_keep) {
     const auto n = static_cast<std::size_t>(X.rows);
-    const std::size_t hnsw_dim = compute_hnsw_storage_dim(static_cast<std::size_t>(X.cols), h.M);
-    const RowReader reader(X, hnsw_dim, p.distance_metric == "jsd");
+    const auto dim = static_cast<std::size_t>(X.cols);
+    const bool jsd = p.distance_metric == "jsd";
+    const std::size_t hnsw_dim =
+        checked_hnsw_dim(compute_hnsw_storage_dim(dim + (jsd ? hnswlib::kJsdExtraDims : 0), h.M));
+    const RowReader reader(X, hnsw_dim, jsd);
     reader.check_finite(pol);
 
     actionet::NeighborRows rows(n, pol.resolved_threads(static_cast<int64_t>(n)));
     {
         stdout_printf("\tBuilding index ... ");
         FLUSH;
-        actionet::NeighborSearch search(p.distance_metric, n, checked_hnsw_dim(hnsw_dim), h.M, h.ef_construction,
-                                        h.ef);
+        actionet::NeighborSearch search(p.distance_metric, n, dim, hnsw_dim, h.M, h.ef_construction, h.ef);
         {
             PhaseTimer _t("index");
             search.insert(reader, pol);
@@ -357,6 +361,8 @@ actionet::CSRGraph buildNetworkCore_KNN(const DenseView& X, const actionet::Buil
 // ---------------------------------------------------------------------------
 
 namespace actionet {
+
+const char* jsdSimdLevel() { return hnswlib::jsd_kernel().level; }
 
 CSRGraph buildNetworkCore(const DenseView& X, const BuildNetworkParams& params, const ExecutionPolicy& pol)
 {

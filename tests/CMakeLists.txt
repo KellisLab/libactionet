@@ -44,6 +44,12 @@ add_executable(test_hnsw_insert test_hnsw_insert.cpp)
 target_link_libraries(test_hnsw_insert PRIVATE actionet)
 add_test(NAME hnsw_insert COMMAND test_hnsw_insert)
 
+# Includes a private header of src/network.
+add_executable(test_jsd_distance test_jsd_distance.cpp)
+target_link_libraries(test_jsd_distance PRIVATE actionet)
+target_include_directories(test_jsd_distance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/network)
+add_test(NAME jsd_distance COMMAND test_jsd_distance)
+
 add_executable(test_neighbor_graph test_neighbor_graph.cpp)
 target_link_libraries(test_neighbor_graph PRIVATE actionet)
 add_test(NAME neighbor_graph COMMAND test_neighbor_graph)

@@ -29,12 +29,13 @@ using Candidates = std::vector<std::pair<float, hnswlib::labeltype>>;
 // then for_each_query().
 //
 // Reader: const float* load_row(std::size_t i, std::vector<float>& scratch) const, for
-// rows of `dim` floats.  scratch belongs to the calling thread.
+// rows of `storage_dim` floats, the first `dim` of which are coordinates (for jsd, see
+// jsd_finish_row for the others).  scratch belongs to the calling thread.
 class NeighborSearch {
 public:
-    NeighborSearch(const std::string& distance_metric, std::size_t n_cells, int dim, std::size_t M,
-                   std::size_t ef_construction, std::size_t ef)
-        : n_cells_(n_cells), clamp_(distance_metric == "jsd"), space_(make_space(distance_metric, dim)),
+    NeighborSearch(const std::string& distance_metric, std::size_t n_cells, std::size_t dim, std::size_t storage_dim,
+                   std::size_t M, std::size_t ef_construction, std::size_t ef)
+        : n_cells_(n_cells), clamp_(distance_metric == "jsd"), space_(make_space(distance_metric, dim, storage_dim)),
           index_(std::make_unique<hnswlib::HierarchicalNSW<float>>(space_.get(), n_cells, M, ef_construction)) {
         index_->setEf(ef);
     }
@@ -96,10 +97,11 @@ public:
     }
 
 private:
-    static std::unique_ptr<hnswlib::SpaceInterface<float>> make_space(const std::string& distance_metric, int dim) {
-        if (distance_metric == "jsd") return std::make_unique<hnswlib::JSDSpace>(dim);
-        if (distance_metric == "l2") return std::make_unique<hnswlib::L2Space>(dim);
-        return std::make_unique<hnswlib::InnerProductSpace>(dim);
+    static std::unique_ptr<hnswlib::SpaceInterface<float>> make_space(const std::string& distance_metric,
+                                                                      std::size_t dim, std::size_t storage_dim) {
+        if (distance_metric == "jsd") return std::make_unique<hnswlib::JSDSpace>(dim, storage_dim);
+        if (distance_metric == "l2") return std::make_unique<hnswlib::L2Space>(storage_dim);
+        return std::make_unique<hnswlib::InnerProductSpace>(storage_dim);
     }
 
     std::size_t n_cells_;
