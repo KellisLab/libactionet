@@ -3,11 +3,13 @@
 
 #include "core/threads.hpp"
 
-#include <thread>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <thread>
 
 namespace actionet {
 
@@ -29,14 +31,16 @@ inline unsigned get_num_threads_nested_safe(unsigned int max_threads = 0,
 class ProgressMonitor {
 private:
     std::atomic<int> counter;
-    std::atomic<bool> done;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool done;  // guarded by mutex
     std::thread monitor_thread;
     int total;
     int update_interval_ms;
 
     void monitor_loop() {
-        while (!done.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(update_interval_ms));
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!wake.wait_for(lock, std::chrono::milliseconds(update_interval_ms), [this] { return done; })) {
             int completed = counter.load();
             if (completed > 0 && completed < total) {
                 printf("\r\tProgress: %d/%d (%.1f%%)  ", completed, total,
@@ -60,12 +64,15 @@ public:
         ++counter;
     }
 
+    // Wakes the monitor, so it returns at once instead of at the next update.
     void stop() {
-        if (!done.load()) {
-            done.store(true);
-            if (monitor_thread.joinable()) {
-                monitor_thread.join();
-            }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            done = true;
+        }
+        wake.notify_all();
+        if (monitor_thread.joinable()) {
+            monitor_thread.join();
         }
     }
 

@@ -1,7 +1,7 @@
 #include "utils_internal/utils_active_set.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
-#include <cassert>
+#include "core/checks.hpp"
 
 // min(|| AX - B ||) s.t. simplex constraint
 
@@ -9,6 +9,16 @@ namespace actionet {
 
 namespace small_dense = utils_internal::small_dense;
 namespace numeric_policy = utils_internal::action_numeric_policy;
+
+namespace {
+// The scratch buffers hold L = min(m, p) + 1 active columns, as many as can be affinely
+// independent. Rounding asks for more once the squared entries of M swamp lambda2^2: on
+// random designs, from entries of about 100.
+void check_capacity(const char *solver, int na, int L, int m, int p) {
+    throw_if(na >= L, solver, ": the active set is full (", na, " of ", L, " columns) for a ", m, " x ", p,
+             " design. Its entries are too large for the solver: normalize or rescale the input");
+}
+} // namespace
 
 /* **************************
  * Active-Set Method with direct inversion, with update(matrix inversion lemma)
@@ -155,6 +165,7 @@ arma::vec activeSet_arma(const arma::mat &M, const arma::vec &b, double lambda2,
                 return (x);
             } else {
                 // Add one constraint
+                check_capacity("activeSet_arma", na, L, m, p);
                 NAMask[indexMin] = 1;
                 NASet[na] = indexMin;
                 xRed[na] = x[indexMin];
@@ -195,7 +206,6 @@ arma::vec activeSet_arma(const arma::mat &M, const arma::vec &b, double lambda2,
                 GRedinv(na, na) = USi;
 
                 na += 1;
-                assert(na <= L);
             }
         } else {
             // P != 0, can advance
@@ -412,6 +422,7 @@ arma::vec activeSetS_arma(const arma::mat &M, const arma::vec &b, const arma::ma
                 return (x);
             } else {
                 // Add one constraint
+                check_capacity("activeSetS_arma", na, L, m, p);
                 NAMask[indexMin] = 1;
                 NASet[na] = indexMin;
                 xRed[na] = x[indexMin];
@@ -454,7 +465,6 @@ arma::vec activeSetS_arma(const arma::mat &M, const arma::vec &b, const arma::ma
                 GRedinv(na, na) = USi;
 
                 na += 1;
-                assert(na <= L);
             }
         } else {
             // P != 0, can advance

@@ -13,6 +13,8 @@ namespace actionet {
 /// @param lambda2 Regularization strength.
 /// @param epsilon Convergence tolerance.
 /// @return Solution vector.
+/// @throws std::invalid_argument if more than min(M.n_rows, M.n_cols) + 1 columns
+///         become active, which rounding causes when entries of M reach about 100.
 arma::vec activeSet_arma(
     const arma::mat &M,
     const arma::vec &b,
@@ -27,6 +29,7 @@ arma::vec activeSet_arma(
 /// @param lambda2 Regularization strength.
 /// @param epsilon Convergence tolerance.
 /// @return Solution vector.
+/// @throws std::invalid_argument as activeSet_arma.
 arma::vec activeSetS_arma(
     const arma::mat &M,
     const arma::vec &b,
