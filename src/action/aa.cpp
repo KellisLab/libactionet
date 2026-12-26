@@ -1,6 +1,5 @@
 // Solves the standard Archetypal Analysis (AA) problem
 #include "action/aa.hpp"
-#include "action/simplex_regression.hpp"
 #include "core/checks.hpp"
 #include "core/parallel.hpp"
 #include "utils_internal/utils_active_set.hpp"
@@ -8,6 +7,7 @@
 #include "utils_internal/utils_small_dense.hpp"
 
 #include <limits>
+#include <omp.h>
 
 namespace actionet {
 
@@ -18,17 +18,52 @@ namespace actionet {
         // Cells per partial sum of the cross products. Fixed, so that the order of the
         // additions, and with it the result, does not depend on who computes the blocks.
         constexpr arma::uword kCellsPerBlock = 4096;
+        constexpr arma::uword kCellsPerRegressionBlock = 1024;
+
+        // Blocks on a new team, or inside a parallel region on this thread and, with share,
+        // on idle threads of its team.
+        template <class Body>
+        void for_each_block(arma::uword n_blocks, const ExecutionPolicy& pol, bool share, Body&& body) {
+            const auto n = static_cast<std::ptrdiff_t>(n_blocks);
+            if (pol.resolved_threads(static_cast<int>(n_blocks)) > 1) {
+                ExecutionPolicy block_pol = pol;
+                block_pol.n_threads = pol.resolved_threads(static_cast<int>(n_blocks));
+                parallel_for_safe(0, n, block_pol, Schedule::Static(), body);
+            } else {
+                share_blocks(n, share, body);
+            }
+        }
+
+        // H = argmin |A - W H| over the simplex, one column (cell) at a time.
+        // Same as runSimplexRegression(W, A, true, ...).
+        void update_H(const arma::mat& A, const arma::mat& W, arma::mat& H, AAWorkspace& ws,
+                      const ExecutionPolicy& pol, bool share) {
+            constexpr double lambda2 = numeric_policy::simplex_l2_regularization;
+            const arma::mat G = small_dense::gram(W, lambda2 * lambda2);
+            const arma::uword n = A.n_cols, k = W.n_cols;
+            const auto n_threads = static_cast<std::size_t>(std::max(omp_get_num_threads(), pol.resolved_threads()));
+            if (ws.simplex.solvers.size() < n_threads) ws.simplex.solvers.resize(n_threads);
+            for_each_block((n + kCellsPerRegressionBlock - 1) / kCellsPerRegressionBlock, pol, share, [&](std::ptrdiff_t block) {
+                ActiveSetWorkspace& solver = ws.simplex.solvers[omp_get_thread_num()];
+                const arma::uword begin = block * kCellsPerRegressionBlock;
+                const arma::uword end = std::min(n, begin + kCellsPerRegressionBlock);
+                for (arma::uword j = begin; j < end; j++)
+                    activeSetS_arma(W, A.colptr(j), G, lambda2, numeric_policy::simplex_optimality_tolerance, solver, H.colptr(j));
+                small_dense::clamp_and_normalize_columns(H.colptr(begin), k, end - begin, k);
+            });
+        }
 
         // With R = A - W H: ws.RHt = R * H', ws.HHt = H * H', and |R|^2. One pass over the cells;
         // R exists only one column at a time.
-        double cross_products(const arma::mat& A, const arma::mat& W, const arma::mat& H, AAWorkspace& ws) {
+        double cross_products(const arma::mat& A, const arma::mat& W, const arma::mat& H, AAWorkspace& ws,
+                              const ExecutionPolicy& pol, bool share) {
             const arma::uword n = A.n_cols, k = H.n_rows;
             const int dim = static_cast<int>(A.n_rows);
             const arma::uword n_blocks = (n + kCellsPerBlock - 1) / kCellsPerBlock;
             ws.RHt_blocks.zeros(A.n_rows, k, n_blocks);
             ws.HHt_blocks.zeros(k, k, n_blocks);
             ws.RSS_blocks.zeros(n_blocks);
-            for (arma::uword block = 0; block < n_blocks; block++) {
+            for_each_block(n_blocks, pol, share, [&](std::ptrdiff_t block) {
                 arma::mat& RHt = ws.RHt_blocks.slice(block);
                 arma::mat& HHt = ws.HHt_blocks.slice(block);
                 arma::vec r(A.n_rows, arma::fill::none);
@@ -46,7 +81,7 @@ namespace actionet {
                     }
                     ws.RSS_blocks[block] += small_dense::dot(dim, r.memptr(), 1, r.memptr(), 1, true);
                 }
-            }
+            });
             ws.RHt.zeros(A.n_rows, k);
             ws.HHt.zeros(k, k);
             double RSS_sq = 0.0;
@@ -80,7 +115,7 @@ namespace actionet {
         // AA of A from the archetypes in ws.W. Leaves H in ws.H and writes C to
         // C_out (A.n_cols x ws.W.n_cols, leading dimension ldc).
         void solve_aa(const arma::mat& A, int max_it, double tol, AAWorkspace& ws, double* C_out, arma::uword ldc,
-                      const ExecutionPolicy& pol) {
+                      const ExecutionPolicy& pol, bool share) {
             const CancellationScope scope(effective_token(pol));
 
             const arma::uword n = A.n_cols;
@@ -107,15 +142,14 @@ namespace actionet {
                 max_cell_norm_sq = std::max(max_cell_norm_sq, small_dense::dot(dim, A.colptr(j), 1, A.colptr(j), 1, true));
             if (ws.screens.size() < k) ws.screens.resize(k);
             for (arma::uword i = 0; i < k; i++) ws.screens[i].reset(std::sqrt(max_cell_norm_sq));
-            if (ws.simplex.solvers.empty()) ws.simplex.solvers.resize(1);
 
             for (int it = 0; it < max_it; it++) {
                 cancellation_point();
-                runSimplexRegression(W, A, true, pol, ws.simplex, H);
+                update_H(A, W, H, ws, pol, share);
 
                 // H is fixed while the archetypes move one by one, by -delta_i. The residual is then
                 // R + sum_l delta_l h_l', and is needed only through its products with the rows of H.
-                double RSS_sq = cross_products(A, W, H, ws);
+                double RSS_sq = cross_products(A, W, H, ws, pol, share);
                 ws.delta.zeros(d, k);
                 for (arma::uword i = 0; i < k; i++) {
                     double* w = W.colptr(i);
@@ -137,7 +171,7 @@ namespace actionet {
 
                         cancellation_point();
                         activeSet_arma(A, ws.b.memptr(), numeric_policy::simplex_l2_regularization,
-                                       numeric_policy::simplex_optimality_tolerance, ws.simplex.solvers[0], c,
+                                       numeric_policy::simplex_optimality_tolerance, ws.c_solver, c,
                                        &ws.screens[i]);
                         small_dense::clamp_and_normalize_columns(c, n, 1, n);
 
@@ -174,7 +208,7 @@ namespace actionet {
                  ") are smaller than the output (", A.n_cols, " cells, k = ", k, ")");
 
         ws.W = A.cols(job.init_cols);
-        solve_aa(A, job.max_it, job.tol, ws, job.C_out, job.ldc, pol);
+        solve_aa(A, job.max_it, job.tol, ws, job.C_out, job.ldc, pol, job.share);
         for (arma::uword j = 0; j < A.n_cols; j++)
             std::copy_n(ws.H.colptr(j), k, job.H_out + j * job.ldh);
     }
@@ -183,7 +217,7 @@ namespace actionet {
         AAWorkspace ws;
         ws.W = W0;
         arma::mat C(A.n_cols, W0.n_cols, arma::fill::none);
-        solve_aa(A, max_it, tol, ws, C.memptr(), C.n_rows, ExecutionPolicy{});
+        solve_aa(A, max_it, tol, ws, C.memptr(), C.n_rows, ExecutionPolicy{}, false);
 
         arma::field<arma::mat> decomposition(2, 1);
         decomposition(0) = std::move(C);

@@ -37,6 +37,7 @@ namespace actionet {
         arma::uword ldc;           ///< Leading dimension of C_out, at least the number of cells.
         double* H_out;             ///< k x cells, column-major.
         arma::uword ldh;           ///< Leading dimension of H_out, at least k.
+        bool share = false;        ///< Inside a parallel region: let idle threads help (share_blocks()).
     };
 
     /// @brief Buffers of an AA run, sized at its start and reused by every iteration.
@@ -50,7 +51,8 @@ namespace actionet {
         arma::vec RSS_blocks;           // the same for |R|^2
         arma::mat delta;                // dimensions x k: how far each archetype moved this iteration
         arma::vec b, w_new;             // dimensions
-        SimplexWorkspace simplex;
+        SimplexWorkspace simplex;       // H regression, one solver per thread
+        ActiveSetWorkspace c_solver;
         std::vector<GradientScreen> screens;  // one per archetype
     };
 

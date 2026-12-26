@@ -6,6 +6,10 @@
 #include "utils_internal/utils_parallel.hpp"
 
 namespace actionet {
+    namespace {
+        constexpr arma::uword kMinCellsToShare = 4096;
+    } // namespace
+
     ResACTION
         decompACTION(const arma::mat& S_r, int k_min, int k_max, int max_it, double tol, const ExecutionPolicy& pol) {
         // SPA can pick at most rank(S_r) columns. Past that, the residual is rounding noise.
@@ -26,8 +30,12 @@ namespace actionet {
         trace.selected_cols = arma::field<arma::uvec>(k_max + 1);
 
         int k_tot = k_max - k_min + 1;
+        // Threads without a level of their own help with the levels that are running: from the
+        // start if there are more threads than levels, and otherwise once the levels run out.
+        // Small inputs are not worth it.
+        const bool share = S_r.n_cols >= kMinCellsToShare;
         ExecutionPolicy level_pol = pol;
-        level_pol.n_threads = pol.resolved_threads(k_tot);
+        level_pol.n_threads = pol.resolved_threads(share ? 0 : k_tot);
 
         // T = sum(k_min..k_max) — known analytically; allocate stacked buffers once.
         // Each level writes every element of its slice, so they start uninitialized.
@@ -51,18 +59,30 @@ namespace actionet {
 
         // Levels are independent, so the order does not change results. Cost grows
         // with k: hand out the largest levels first so they do not finish last.
-        parallel_for_safe(0, k_tot, level_pol, Schedule::Dynamic(1), [&](std::ptrdiff_t kk) {
+        const auto run_level = [&](std::ptrdiff_t kk) {
             const int k = k_max - static_cast<int>(kk);
             OuterParallelRegionScope outer_parallel_scope;
             trace.selected_cols[k] = spa.selected_cols.head(k);
             const size_t off = col_offset[k];
             const AAJob job{S_r, trace.selected_cols[k], max_it, tol, trace.C_stacked.colptr(off),
-                            trace.C_stacked.n_rows, trace.H_stacked.memptr() + off, trace.H_stacked.n_rows};
+                            trace.C_stacked.n_rows, trace.H_stacked.memptr() + off, trace.H_stacked.n_rows, share};
             AAWorkspace ws;
             run_aa_job(job, ws, level_pol);
 
             progress.increment();
-        });
+        };
+
+        ParallelGuard guard(level_pol);
+        #pragma omp parallel num_threads(level_pol.n_threads)
+        {
+            ParallelGuard::Worker worker(guard);
+            #pragma omp for nowait schedule(dynamic, 1)
+            for (int kk = 0; kk < k_tot; kk++) {
+                worker.run([&] { run_level(kk); });
+            }
+            worker.finish(/*keep_polling=*/!share);
+        } // idle threads run the blocks that share_blocks() hands out while they wait here
+        guard.rethrow();
 
         progress.stop();
         stdout_printf("\r\tCompleted: %d/%d (100.0%%)  \n", k_tot, k_tot);

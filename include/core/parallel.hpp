@@ -228,12 +228,14 @@ public:
 
     // Marks this thread done.  The owner thread keeps polling until the rest of
     // the team is done or the guard stops, so cancellation stays responsive
-    // after its own share of the iterations.
-    void finish() noexcept {
+    // after its own share of the iterations.  Pass keep_polling = false when the
+    // bodies use share_blocks(): the owner then goes on to the region's end like
+    // the other threads, runs their tasks there, and polls before each one.
+    void finish(bool keep_polling = true) noexcept {
         if (finished_) return;
         finished_ = true;
         guard_.finished_.fetch_add(1, std::memory_order_acq_rel);
-        if (!owner_) return;
+        if (!owner_ || !keep_polling) return;
 
         const auto spin_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
         while (guard_.finished_.load(std::memory_order_acquire) < team_ && !guard_.stopped()) {
@@ -299,6 +301,46 @@ void parallel_for_safe(std::ptrdiff_t begin, std::ptrdiff_t end, const Execution
         }
     }
     guard.rethrow();
+}
+
+// Body: void(std::ptrdiff_t block).  For use inside the body of a guarded loop:
+// runs the blocks as OpenMP tasks, which threads of the team that have reached the
+// end of the parallel region help with, and returns when all are done.  While every
+// thread is busy, the caller simply runs its own blocks.  No nested team is created.
+//
+// Blocks must be independent, and may index per-thread scratch with
+// omp_get_thread_num(): a thread waiting here only runs blocks of this call.
+// The first exception, or Cancelled, is thrown in the caller.
+template <class Body>
+void share_blocks(std::ptrdiff_t n_blocks, bool share, Body&& body) {
+    if (!share || n_blocks < 2 || detail::omp_team_size_() < 2) {
+        for (std::ptrdiff_t block = 0; block < n_blocks; ++block) {
+            cancellation_point();
+            body(block);
+        }
+        return;
+    }
+    const CancellationToken* token = detail::current_token_();
+    std::atomic<bool> stop{false};
+    std::exception_ptr error;
+    #pragma omp taskloop grainsize(1) default(shared)
+    for (std::ptrdiff_t block = 0; block < n_blocks; ++block) {
+        if (stop.load(std::memory_order_relaxed)) continue;
+        try {
+            if (token != nullptr) {
+                token->poll_if_owner();
+                if (token->requested()) {
+                    stop.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+            }
+            body(block);
+        } catch (...) {
+            if (!stop.exchange(true, std::memory_order_acq_rel)) error = std::current_exception();
+        }
+    }
+    if (error) std::rethrow_exception(error);
+    if (token != nullptr && token->requested()) throw Cancelled();
 }
 
 } // namespace actionet
