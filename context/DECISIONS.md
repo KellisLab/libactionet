@@ -266,6 +266,20 @@ This document records **deliberate architectural and operational decisions** for
 - T1 for `runAA`, `runACTION`, `mergeArchetypes` and
   `runSimplexRegression(computeXtX = false)`: the gradient is computed directly
   instead of being accumulated.
+
+**Landed since (2026-12-26): no stored residual, shared levels, stopping rule.**
+
+- `solve_aa` forms `R H'`, `H H'` and `|R|^2` once per iteration over fixed blocks of
+  cells (`cross_products`). The archetypes' moves `delta` then update them in O(d k).
+- `share_blocks` (`core/parallel.hpp`) runs blocks of a guarded loop's body as OpenMP
+  tasks. Threads that have reached the end of the region run them while they wait at its
+  barrier, so no nested team is needed. The cancellation owner joins them
+  (`Worker::finish(false)`) and polls before each block.
+- A tolerance below machine epsilon stops AA only when `delta` is exactly 0.
+- `row_correlations` replaces `arma::cor` in `collectArchetypes`.
+- C is sparse inside ACTION: `AAJob` returns `SparseColumn`s, and `decomposeLevels` and the
+  sparse overloads of `collectArchetypes` and `mergeArchetypes` use `arma::sp_mat`. The
+  dense functions are wrappers. A dense C would be as large as H.
 - Measurements and the rejected warm start: `../../../context/DECISIONS.md`, under the
   same title.
 
