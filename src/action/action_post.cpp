@@ -2,17 +2,23 @@
 #include "action/spa.hpp"
 #include "action/simplex_regression.hpp"
 #include "core/checks.hpp"
+#include "core/parallel.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_stats.hpp"
+
+#include <vector>
 
 namespace actionet {
     namespace numeric_policy = utils_internal::action_numeric_policy;
 
-    ResCollectArch collectArchetypes(arma::mat& C_stacked, arma::mat& H_stacked,
-                                     double spec_th, int min_obs) {
+    namespace {
+    // Indices of the archetypes that pass every filter.
+    arma::uvec retained_archetypes(const arma::mat& C_stacked, const arma::mat& H_stacked, double spec_th,
+                                   int min_obs, const ExecutionPolicy& pol) {
         size_t total_archs = H_stacked.n_rows;
-
-        ResCollectArch results;
+        throw_if(C_stacked.n_cols != total_archs || C_stacked.n_rows != H_stacked.n_cols,
+                 "collectArchetypes: C is ", C_stacked.n_rows, " x ", C_stacked.n_cols, " and H is ",
+                 H_stacked.n_rows, " x ", H_stacked.n_cols, "; expected cells x archetypes and archetypes x cells");
 
         stdout_printf("Pruning %d archetypes:\n", (int)total_archs);
         FLUSH;
@@ -76,51 +82,76 @@ namespace actionet {
         d.reset();
         transitivity.reset();
 
-        // Find landmark cells
-        // i.e., closest cells to each multi-level archetype (its projection on to the cell space)
-        int bad_archs = 0;
-        for (size_t i = 0; i < total_archs; i++) {
-            const arma::subview_row<double> h = H_stacked.row(i);
-            const arma::subview_col<double> c = C_stacked.col(i);
-            double h_max = h.max();
-
-            arma::uvec h_landmarks = arma::find(
-                (h_max - h) < numeric_policy::landmark_proximity_tolerance);
-            arma::uvec c_landmarks = arma::find(
-                c > numeric_policy::simplex_coefficient_support_tolerance);
-            arma::uvec common_landmarks = arma::intersect(h_landmarks, c_landmarks);
-
-            if (0 < common_landmarks.n_elem) { // At least one supported cell agrees.
-                continue;
+        // One pass over the cells of each archetype: how many support it, and whether one of
+        // them is a landmark, that is, among the closest cells to the archetype (its
+        // projection on to the cell space).
+        const arma::uword n_cells = C_stacked.n_rows;
+        std::vector<arma::uword> membership(total_archs);
+        std::vector<unsigned char> has_landmark(total_archs);
+        parallel_for_safe(0, static_cast<std::ptrdiff_t>(total_archs), pol, Schedule::Static(), [&](std::ptrdiff_t i) {
+            const double* c = C_stacked.colptr(i);
+            const double* h = H_stacked.memptr() + i;
+            const double h_max = H_stacked.row(i).max();
+            arma::uword count = 0;
+            bool landmark = false;
+            for (arma::uword j = 0; j < n_cells; ++j) {
+                if (!(c[j] > numeric_policy::simplex_coefficient_support_tolerance)) continue;
+                ++count;
+                landmark = landmark ||
+                           (h_max - h[j * total_archs]) < numeric_policy::landmark_proximity_tolerance;
             }
-            else { // Potentially noisy archetype
+            membership[i] = count;
+            has_landmark[i] = landmark;
+        });
+
+        int bad_archs = 0;
+        int trivial_archs = 0;
+        for (size_t i = 0; i < total_archs; i++) {
+            if (!has_landmark[i]) { // Potentially noisy archetype
                 pruned(i) = 1;
                 bad_archs++;
+            }
+            if (membership[i] < (arma::uword)min_obs) {
+                pruned(i) = 1;
+                trivial_archs++;
             }
         }
 
         stdout_printf("\tUnreproducible archetypes: %d\n", bad_archs);
-        FLUSH;
-
-        arma::urowvec membership_counts =
-            arma::sum(
-                arma::conv_to<arma::umat>::from(
-                    C_stacked > numeric_policy::simplex_coefficient_support_tolerance),
-                0);
-        arma::uvec trivial_idx = arma::find(membership_counts < (arma::uword)min_obs);
-        pruned(trivial_idx).ones();
-
-        stdout_printf("\tTrivial archetypes: %d\n", (int)trivial_idx.n_elem);
+        stdout_printf("\tTrivial archetypes: %d\n", trivial_archs);
         FLUSH;
 
         arma::uvec selected_archs = arma::find(pruned == 0);
         throw_if(selected_archs.is_empty(),
                  "ACTION: all archetypes were pruned; lower specificity_threshold or min_observations");
-        results.selected_archs = selected_archs;
-        results.C_stacked = C_stacked.cols(selected_archs);
-        results.H_stacked = H_stacked.rows(selected_archs);
+        return selected_archs;
+    }
+    } // namespace
 
-        return (results);
+    ResCollectArch collectArchetypes(const arma::mat& C_stacked, const arma::mat& H_stacked,
+                                     double spec_th, int min_obs, const ExecutionPolicy& pol) {
+        ResCollectArch results;
+        results.selected_archs = retained_archetypes(C_stacked, H_stacked, spec_th, min_obs, pol);
+        results.C_stacked = C_stacked.cols(results.selected_archs);
+        results.H_stacked = H_stacked.rows(results.selected_archs);
+        return results;
+    }
+
+    ResCollectArch collectArchetypes(arma::mat&& C_stacked, arma::mat&& H_stacked,
+                                     double spec_th, int min_obs, const ExecutionPolicy& pol) {
+        ResCollectArch results;
+        results.selected_archs = retained_archetypes(C_stacked, H_stacked, spec_th, min_obs, pol);
+        if (results.selected_archs.n_elem == C_stacked.n_cols) {
+            results.C_stacked = std::move(C_stacked);
+            results.H_stacked = std::move(H_stacked);
+            return results;
+        }
+        // Free each full matrix before copying the next, so at most three are alive.
+        results.C_stacked = C_stacked.cols(results.selected_archs);
+        C_stacked.reset();
+        results.H_stacked = H_stacked.rows(results.selected_archs);
+        H_stacked.reset();
+        return results;
     }
 
     ResMergeArch

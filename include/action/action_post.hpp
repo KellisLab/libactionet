@@ -48,12 +48,19 @@ namespace actionet {
     /// @param H_stacked Pre-stacked H matrix from <code>decompACTION()</code> (T x n_cells).
     /// @param spec_th Specificity threshold (z-score).
     /// @param min_obs Minimum observations per archetype.
+    /// @param pol Threads and cancellation. The result does not depend on the thread count.
     ///
     /// @return <code>ResCollectArch</code> with pruned C/H and selected indices.
     /// @throws std::invalid_argument if no archetype is left.
     ResCollectArch
-        collectArchetypes(arma::mat& C_stacked, arma::mat& H_stacked, double spec_th = -3,
-                          int min_obs = 3);
+        collectArchetypes(const arma::mat& C_stacked, const arma::mat& H_stacked, double spec_th = -3,
+                          int min_obs = 3, const ExecutionPolicy& pol = {});
+
+    /// @brief The same, consuming its inputs: each full matrix is freed as soon as its
+    /// retained part is copied, and moved if nothing is pruned.
+    ResCollectArch
+        collectArchetypes(arma::mat&& C_stacked, arma::mat&& H_stacked, double spec_th = -3,
+                          int min_obs = 3, const ExecutionPolicy& pol = {});
 
     /// @brief Identify and merge redundant archetypes into a representative subset.
     ///

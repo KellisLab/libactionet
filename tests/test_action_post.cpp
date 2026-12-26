@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -72,6 +73,34 @@ void test_constant_row_does_not_disable_pruning() {
     report(equal(kept, expected), "a constant H row does not switch the specificity test off", "kept " + join(kept));
 }
 
+// Both overloads and every thread count give the same bits; the consuming one frees its input.
+void test_overloads_agree() {
+    const Stacked s = with_constant_row(similar_archetypes_and_one_outlier());
+    for (double spec_th : {-1.5, -100.0}) {  // prunes the outlier, prunes nothing
+        const actionet::ResCollectArch expected = actionet::collectArchetypes(s.C, s.H, spec_th, 1);
+        for (int threads : {1, 4}) {
+            Stacked m = s;
+            const actionet::ResCollectArch got = actionet::collectArchetypes(
+                std::move(m.C), std::move(m.H), spec_th, 1, actionet::policy_from_thread_no(threads));
+            report(equal(got.selected_archs, expected.selected_archs) &&
+                       arma::approx_equal(got.C_stacked, expected.C_stacked, "absdiff", 0.0) &&
+                       arma::approx_equal(got.H_stacked, expected.H_stacked, "absdiff", 0.0) && m.C.is_empty() &&
+                       m.H.is_empty(),
+                   "the consuming overload agrees and frees its input: kept " +
+                       std::to_string(got.selected_archs.n_elem) + ", " + std::to_string(threads) + " threads");
+        }
+    }
+    Stacked bad = s;
+    bad.C.shed_col(0);
+    bool threw = false;
+    try {
+        actionet::collectArchetypes(bad.C, bad.H);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    report(threw, "mismatched C and H are rejected");
+}
+
 void test_equal_transitivity_prunes_nothing() {
     // Two identical profiles: both transitivities are 0, so there is no spread to score.
     arma::mat H = {{0.1, 0.5, 0.9}, {0.1, 0.5, 0.9}};
@@ -130,6 +159,7 @@ int main() {
 
     test_constant_row_does_not_disable_pruning();
     test_equal_transitivity_prunes_nothing();
+    test_overloads_agree();
     test_empty_results_throw();
     test_merge_policy();
 

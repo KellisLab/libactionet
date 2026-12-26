@@ -11,11 +11,8 @@ namespace actionet {
         ResACTION trace = decompACTION(S_r_dxn, opt.k_min, opt.k_max, opt.max_it, opt.tol, pol);
         cancellation_point();
 
-        ResCollectArch pruned = collectArchetypes(trace.C_stacked, trace.H_stacked, opt.spec_th, opt.min_obs);
-        // Done with the full stacked buffers; free them so mergeArchetypes doesn't peak
-        // alongside both the full and the retained copies.
-        trace.C_stacked.reset();
-        trace.H_stacked.reset();
+        ResCollectArch pruned = collectArchetypes(std::move(trace.C_stacked), std::move(trace.H_stacked),
+                                                  opt.spec_th, opt.min_obs, pol);
         cancellation_point();
 
         ResMergeArch merged = mergeArchetypes(S_r_dxn, pruned.C_stacked, pruned.H_stacked, pol);
