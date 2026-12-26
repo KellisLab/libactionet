@@ -34,6 +34,9 @@ namespace actionet {
     // Indices of the archetypes that pass every filter.
     arma::uvec retained_archetypes(const arma::sp_mat& C_stacked, const arma::mat& H_stacked, double spec_th,
                                    int min_obs, const ExecutionPolicy& pol) {
+        // row_correlations() checks the thread's token; pol may carry an explicit one.
+        const CancellationScope scope(effective_token(pol));
+
         size_t total_archs = H_stacked.n_rows;
         throw_if(C_stacked.n_cols != total_archs || C_stacked.n_rows != H_stacked.n_cols,
                  "collectArchetypes: C is ", C_stacked.n_rows, " x ", C_stacked.n_cols, " and H is ",

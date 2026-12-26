@@ -4,7 +4,9 @@
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_action_post
 
 #include "action/action_post.hpp"
+#include "core/parallel.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -152,6 +154,36 @@ void test_merge_policy() {
            "H_stacked is normalized in place");
 }
 
+// The token in the policy reaches every step of collectArchetypes, the correlations included.
+void test_collect_cancellation() {
+    const Stacked s = similar_archetypes_and_one_outlier();
+    const actionet::CancellationToken cancelled;
+    cancelled.request();
+    actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(1);
+    pol.cancel = &cancelled;
+    bool stopped = false;
+    try {
+        actionet::collectArchetypes(s.C, s.H, -1.5, 1, pol);
+    } catch (const actionet::Cancelled&) {
+        stopped = true;
+    }
+    report(stopped, "a cancelled token stops collectArchetypes");
+
+    // The correlations are summed over 20 blocks of 4096 cells, with a check before each. The
+    // rest checks about once per archetype, which is far fewer.
+    const arma::uword n_blocks = 20;
+    Stacked wide;
+    wide.H = arma::repmat(s.H, 1, n_blocks * 4096 / s.H.n_cols + 1).eval().head_cols(n_blocks * 4096);
+    wide.C.zeros(wide.H.n_cols, s.C.n_cols);
+    wide.C.head_rows(s.C.n_rows) = s.C;
+    int polls = 0;
+    const actionet::CancellationToken counting([&] { ++polls; return false; }, std::chrono::milliseconds(0));
+    pol.cancel = &counting;
+    actionet::collectArchetypes(wide.C, wide.H, -1.5, 1, pol);
+    report(polls >= static_cast<int>(n_blocks), "the correlations check the policy's token",
+           std::to_string(polls) + " polls");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -162,6 +194,7 @@ int main() {
     test_overloads_agree();
     test_empty_results_throw();
     test_merge_policy();
+    test_collect_cancellation();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
