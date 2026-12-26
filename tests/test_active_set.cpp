@@ -4,6 +4,7 @@
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_active_set
 
 #include "action/simplex_regression.hpp"
+#include "core/parallel.hpp"
 #include "utils_internal/utils_active_set.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
@@ -117,6 +118,53 @@ void test_regression_overloads() {
     }
 }
 
+// However the columns are split into blocks, the result is that of a loop over the columns
+// followed by one normalization of the whole matrix.
+void test_regression_blocks() {
+    // Few and many columns, on both sides of the inline-kernel limit of 128.
+    const arma::uword shapes[][3] = {{10, 15, 3}, {10, 15, 50}, {10, 15, 5000}, {150, 140, 60}, {150, 140, 1200}};
+    for (const auto& shape : shapes) {
+        const Problem p = make_problem(shape[0], shape[1], shape[2]);
+        const arma::mat G = actionet::utils_internal::small_dense::gram(p.A, kLambda * kLambda);
+        for (bool gram : {false, true}) {
+            arma::mat expected(shape[1], shape[2]);
+            for (arma::uword j = 0; j < shape[2]; ++j) {
+                const arma::vec b = p.B.col(j);
+                expected.col(j) = gram ? actionet::activeSetS_arma(p.A, b, G, kLambda, kEpsilon)
+                                       : actionet::activeSet_arma(p.A, b, kLambda, kEpsilon);
+            }
+            actionet::utils_internal::small_dense::clamp_and_normalize_columns(expected);
+
+            bool same = true;
+            for (int threads : {1, 4, 8}) {
+                const actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(threads);
+                same &= bitwise_equal(actionet::runSimplexRegression(p.A, p.B, gram, pol), expected);
+
+                // Inside a region, on one of its threads, with and without help from the others.
+                for (bool share : {false, true}) {
+                    actionet::SimplexWorkspace ws;
+                    arma::mat X;
+                    actionet::ParallelGuard guard(pol);
+                    #pragma omp parallel num_threads(threads)
+                    {
+                        actionet::ParallelGuard::Worker worker(guard);
+                        #pragma omp for nowait schedule(static, 1)
+                        for (int i = 0; i < threads; ++i) {
+                            if (i == threads - 1)
+                                worker.run([&] { actionet::runSimplexRegression(p.A, p.B, gram, pol, ws, X, share); });
+                        }
+                        worker.finish(/*help=*/share);
+                    }
+                    guard.rethrow();
+                    same &= bitwise_equal(X, expected);
+                }
+            }
+            report(same, std::to_string(shape[0]) + " x " + std::to_string(shape[1]) + ", " + std::to_string(shape[2]) +
+                             " columns, " + (gram ? "Gram" : "no Gram") + ": the same bits for every split");
+        }
+    }
+}
+
 void test_failure_leaves_workspace_usable() {
     const Problem p = make_problem(3, 60, 50);
     for (int threads : {1, 4}) {
@@ -192,6 +240,7 @@ int main() {
 
     test_poisoned_workspace();
     test_regression_overloads();
+    test_regression_blocks();
     test_failure_leaves_workspace_usable();
     test_screen_does_not_change_results();
     test_normalize_large_columns();

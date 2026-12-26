@@ -174,9 +174,9 @@ inline double frobenius_norm(const arma::mat& matrix) {
 }
 
 // Clamps to [0, 1] and scales each column to sum to 1; zero columns stay zero.
+// For a block of a matrix, pass the kernel of the whole matrix: the kernels round differently.
 inline void clamp_and_normalize_columns(double* matrix, arma::uword rows, arma::uword cols,
-                                        arma::uword leading_dimension) {
-    const bool inline_kernel = use_inline_kernel(rows, cols);
+                                        arma::uword leading_dimension, bool inline_kernel) {
     for (arma::uword col = 0; col < cols; ++col) {
         double* values = matrix + col * leading_dimension;
         if (!inline_kernel) {
@@ -193,6 +193,11 @@ inline void clamp_and_normalize_columns(double* matrix, arma::uword rows, arma::
         if (column_norm > 0.0)
             scale(static_cast<int>(rows), 1.0 / column_norm, values, 1, true);
     }
+}
+
+inline void clamp_and_normalize_columns(double* matrix, arma::uword rows, arma::uword cols,
+                                        arma::uword leading_dimension) {
+    clamp_and_normalize_columns(matrix, rows, cols, leading_dimension, use_inline_kernel(rows, cols));
 }
 
 inline void clamp_and_normalize_columns(arma::mat& matrix) {
