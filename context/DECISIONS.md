@@ -190,7 +190,7 @@ This document records **deliberate architectural and operational decisions** for
 
 - `halko(be, opt)` (`decomposition/halko_driver.hpp`) is the only Halko implementation. It works on a backend that supplies the products; `CpuOperatorBackend` wraps any `MatrixOperator`. `fused_power` uses `normal_matmat` and is off by default.
 - `RightFilteredOperator` applies `S (I + C A')` for any `MatrixOperator`. `historyFilter(A)` gives the `C` with `B = S C` for a reduction history.
-- `reduceKernel_Operator`, `orthogonalizeBatchEffect_Operator`, `orthogonalizeBatchEffect_Labels` and `orthogonalizeBasal_Operator` solve for the truncated SVD of `S + B A'`. The orthogonalization functions take `(svd_alg, max_it, seed)`, return diagnostics, and throw `std::invalid_argument` when the stored history does not match `S`.
+- `reduceKernel_Operator` and `orthogonalize` solve for the truncated SVD of `S + B A'`. `orthogonalize` takes `(svd_alg, max_it, seed)`, returns diagnostics, and throws `std::invalid_argument` when the stored history does not match `S`. (Until 2026-12-27 it was three functions; see "One orthogonalize function" below.)
 - `reduceKernelFromSVD_Operator` and the field-returning functions (`reduceKernel<T>`, `orthogonalizeBatchEffect<T>`, `orthogonalizeBatchEffect_sparse_labels`, `orthogonalizeBasal<T>`) keep the `perturbedSVD` update.
 
 **Rationale:** the update of a truncated SVD misses the part that was discarded, so trailing components are wrong and removed directions reappear in them.
@@ -201,6 +201,17 @@ This document records **deliberate architectural and operational decisions** for
 
 - Python-front-end decision record and evidence: `../../../context/DECISIONS.md`, "Kernel reductions and corrections are direct solves"; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md` (P4.9).
 - `tests/test_kernel_correction.cpp`; `docs/batch_orthogonalization_algorithm.md`.
+
+### One `orthogonalize` function, designs as labels, reproducible history columns (P7, 2026-12-27)
+
+**Decision:**
+
+- `orthogonalize(S, reduction, Z_raw, svd_alg, max_it, seed)` replaces `orthogonalizeBatchEffect_Operator`, `orthogonalizeBatchEffect_Labels` and `orthogonalizeBasal_Operator`. The caller forms the gene-space directions `Z_raw`.
+- `MatrixOperator::rmatmat_indicator(labels, n_levels, Y)` computes `S' D` for one-hot designs given as labels. The base class forms the one-hot matrix; `SparseMatrixOperator` and `BackedSparseMatrixOperator` add their entries up directly, with the same bits as the one-hot product.
+- The columns a correction appends to `A` and `B` are the left singular vectors of the projected `Z_raw`, with fixed signs. They no longer depend on rounding (T3 for those columns, approved by the user; also in the functions R calls).
+- The sparse kernels use at most one thread per 16384 multiply-adds (`ExecutionPolicy::work_per_thread` overrides it). Results do not depend on the thread count.
+
+**Related:** `../../../context/DECISIONS.md`, "Batch correction"; `../../../plans/core_cleanup/P7_batch_correction_imputation.md`; `docs/batch_orthogonalization_algorithm.md`; `tests/test_kernel_correction.cpp`, `tests/test_sparse_kernels.cpp`.
 
 ---
 

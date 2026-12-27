@@ -36,7 +36,7 @@
 * `actionet-r` after bumping this submodule past P4.9 (2026-12-24; see `context/DECISIONS.md` "One Halko driver and direct solves for reductions and corrections"):
   * No output change: `reduceKernel` and the `orthogonalize*` functions R calls keep the low-rank update, checked bitwise against `b47eda8`.
   * R results therefore keep the truncation error that Python no longer has: the last kernel component, and about one trailing component per removed direction, are unreliable. R and Python reductions of the same data now differ.
-  * To opt in, call `reduceKernel_Operator`, `orthogonalizeBatchEffect_Operator` / `orthogonalizeBatchEffect_Labels` and `orthogonalizeBasal_Operator` over a `SparseMatrixOperator` or `DenseMatrixOperator`. Corrections then cost a full SVD, need `(svd_alg, max_it, seed)` arguments in R, and raise an R error if the reduction came from another matrix. This changes R output, so note it in NEWS and regenerate references.
+  * To opt in, call `reduceKernel_Operator` and `orthogonalize(S, reduction, Z_raw, ...)` over a `SparseMatrixOperator` or `DenseMatrixOperator`. `Z_raw` is `S' D` (`rmatmat`, or `rmatmat_indicator` for batch labels) or the basal profile. Corrections then cost a full SVD, need `(svd_alg, max_it, seed)` arguments in R, and raise an R error if the reduction came from another matrix. This changes R output, so note it in NEWS and regenerate references.
   * Halko now throws `std::invalid_argument` when a matrix dimension is below 2.
 * `actionet-r` after bumping this submodule past the Halko oversampling change (2026-12-25; see `context/DECISIONS.md` "Halko oversampling is 10"):
   * Halko results change (T3): `C_runSVDSparse` / `C_runSVDDense` with `algorithm = 1` and `C_reduceKernelSparse` / `C_reduceKernelDense` with `svd_alg = 1`. They are more accurate and take about 22% longer. Regenerate R references that include Halko, together with the P4 slice A ones. IRLB results are unchanged.
@@ -66,6 +66,12 @@
   * `spmat_mat_product_parallel` and `utils_internal/utils_matrix.hpp` are removed; use `kernels/sparse_kernels.hpp`. No R wrapper calls them.
   * Verified in R (2026-12-26, macOS, R 4.6.1): `actionet-r` `bfaf1e8` builds without warnings and testthat passes (94 expectations). ACTION, centrality, coreness, label propagation and the l2 and ip networks are identical to the pre-P6 core.
   * Opportunities: `ExecutionPolicy::deterministic` for a reproducible graph on several threads; `ExecutionPolicy::verbose = false` to silence ACTION, `buildNetwork` and `runLPA`; `prepareGraph` and `diffuse` to run several diffusions on one graph.
+* `actionet-r` after bumping past P7 (batch correction, 2026-12-27; see `context/DECISIONS.md` "One `orthogonalize` function, designs as labels, reproducible history columns"):
+  * The columns that `orthogonalizeBatchEffect()` appends to `A` and `B` change once (T3): they are now the same for every platform and storage. `B %*% t(A)`, `sigma`, `S_r` and `U` agree with the previous core within 5e-13. Regenerate references that compare `A` or `B`.
+  * The sparse design product runs on the parallel kernels.
+  * **Smoothing (T3 when adopted):** `smoothKernel` (`r_reduction.R`) reverses all of `A` and `B`, so smoothing a corrected reduction undoes the correction. Python now reverses only the first two columns, the centering of `reduceKernel`. Port this.
+  * The typed `orthogonalize*_Operator` and `orthogonalizeBatchEffect_Labels` are replaced by `orthogonalize`. No R wrapper calls them.
+  * Verified in R (2026-12-27, macOS): `bfaf1e8` builds without warnings, testthat passes (94 expectations), kernel reductions and diffusion are identical.
 
 ## Secondary
 * Compile to Windows x86

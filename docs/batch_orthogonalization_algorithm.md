@@ -2,14 +2,19 @@
 
 ## Overview
 
-`orthogonalizeBatchEffect` / `orthogonalizeBasal` (Python:
-`correct_batch_effect`, `correct_basal_expression`) remove covariate-associated
-gene-space directions from a kernel reduction. They find the directions, remove
-them from the matrix the reduction describes, and compute its rank-k SVD.
-This costs a full truncated SVD, about the same as `reduce_kernel`.
+`orthogonalize` (Python: `correct_batch_effect`, `correct_basal_expression`)
+removes covariate-associated gene-space directions from a kernel reduction. It
+takes the raw directions $Z_{raw}$, removes them from the matrix the reduction
+describes, and computes its rank-k SVD. This costs a full truncated SVD, about
+the same as `reduce_kernel`.
 
-The field-returning C++ functions that R calls differ in the last step: they
-update the existing rank-k SVD instead ("Low-rank update (R)" below).
+The caller forms $Z_{raw}$: $S^\top D$ for a design $D$, with
+`MatrixOperator::rmatmat` or, for labels, `MatrixOperator::rmatmat_indicator`; or
+the basal profile itself.
+
+The field-returning C++ functions that R calls (`orthogonalizeBatchEffect`,
+`orthogonalizeBasal`) differ in the last step: they update the existing rank-k SVD
+instead ("Low-rank update (R)" below).
 
 ---
 
@@ -32,13 +37,13 @@ replaced by that $g \times q$ matrix.
 ## Algorithm
 
 ```
-Algorithm: orthogonalize(S, reduction {UΣ, V, A0, B0}, D)
-──────────────────────────────────────────────────────────
-1. Z_raw ← S' D                                   // g × q
+Algorithm: orthogonalize(S, reduction {UΣ, V, A0, B0}, Z_raw)
+─────────────────────────────────────────────────────────────
+1. Z_raw ← S' D                                   // g × q, by the caller
 2. W     ← orth([A0, 1_g])                        // directions K no longer carries
 3. Z     ← (I − W W') Z_raw, applied twice
 4. Z     ← orth(Z) with rank detection            // drop dependent directions
-           (re-project and re-orthonormalize once more)
+           (re-project, re-orthonormalize with CholeskyQR2, fix the signs)
 5. if Z has no columns: return reduction unchanged
 6. B     ← −S Z                                   // = −K Z, see below
            check that B0 = S C0 in the same pass  // else: S is not the reduction's matrix
@@ -94,6 +99,16 @@ groups (each row sums to zero) plus an extra covariate. Only dependent
 directions are dropped, so a dependent column never removes the columns after
 it.
 
+### Reproducible columns
+
+The columns of $Z$ are the left singular vectors of the projected $Z_{raw}$, in
+decreasing order, each with the sign that puts more of its norm on positive
+entries. The last re-orthonormalization uses `orthonormalize`, which stays next to
+the basis it is given. An SVD there would return any rotation: its singular values
+would all be 1. Until 2026-12-27 it was an SVD, and a change in the last digit of the
+data moved the stored columns by up to 0.5. The span, and so the corrected
+reduction, was the same.
+
 ### Low-rank update (R)
 
 `orthogonalizeBatchEffect`, `orthogonalizeBatchEffect_sparse_labels` and
@@ -146,8 +161,22 @@ internally when given `groups`, `strata_key` or `depth`:
 3. Groups become cluster × stratum (`strata_key`).
 4. $D = $ batch one-hots centred within groups, plus an optional depth column
    centred within groups.
-5. $D \leftarrow (I - CC^\top) D$ with $C = \operatorname{orth}([1_n, B_0])$.
+5. Only with `decorrelate_from_reduction=True` (off by default):
+   $D \leftarrow (I - CC^\top) D$ with $C = \operatorname{orth}([1_n, B_0])$.
    For a fresh reduction this is $\operatorname{span}(1, s, r)$.
+
+`correct_batch_effect` never forms the $n \times b$ matrix of step 4. With the
+one-hot matrices $E_b$ of the batches and $E_g$ of the groups, and $P$ the share of
+each batch in each group, $D = E_b - E_g P$ and
+
+$$
+S^\top D = S^\top E_b - (S^\top E_g) P ,
+$$
+
+two label products and a small dense one. Depth and $C$ enter as dense columns:
+$S^\top (I - CC^\top) D = S^\top D - (S^\top C)(C^\top D)$. The subtraction leaves noise
+of up to $1.4 \cdot 10^{-13}$ of the largest column (200k cells), far below the
+$10^{-10}$ of the rank detection.
 
 ---
 
@@ -155,7 +184,7 @@ internally when given `groups`, `strata_key` or `depth`:
 
 | Operation | Complexity | Notes |
 |-----------|------------|-------|
-| $Z_{raw} = S^\top D$ | $O(\mathrm{nnz} \cdot q)$ | $O(\mathrm{nnz} + g q)$ for sparse one-hot labels |
+| $Z_{raw} = S^\top D$ | $O(\mathrm{nnz} \cdot q)$ | $O(\mathrm{nnz} + g q)$ for labels on sparse $S$, in memory or backed |
 | Prior projection, `orth(Z)` | $O(g (p + q)^2)$ | Small dense |
 | $B = -S Z$ | $O(\mathrm{nnz} \cdot r)$ | Second data pass |
 | SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ products: about 190-270 for IRLB at $k = 30$; 12 blocks of $k + 10$ for Halko |
@@ -192,7 +221,8 @@ an.correct_batch_effect(adata, batch_key="Donor", groups="auto", strata_key="Reg
   does not use $U$. Brand's update (R) assumes orthonormal $U$. Compared with an exact SVD of $K_k - KZZ^\top$, this
   shifts $\Sigma'$ by about $10^{-4} \lVert K \rVert$ and can rotate trailing
   components with near-degenerate singular values.
-- For sparse $S$ with one-hot labels, `orthogonalizeBatchEffect_Labels` fills $S^\top D$ in a single sparse pass.
+- For sparse $S$ and labels, `rmatmat_indicator` fills $S^\top D$ in one pass over the
+  nonzeros, or over the file, for all factors.
 
 ---
 
