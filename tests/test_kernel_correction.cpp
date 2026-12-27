@@ -106,28 +106,6 @@ void check_same(const KernelReductionResult& a, const KernelReductionResult& b, 
                           max_abs(a.A - b.A), max_abs(a.B - b.B)}), tol, name);
 }
 
-// Equal corrections of `prior`. The new history columns are any orthonormal basis of the
-// removed directions, so rounding in the input may rotate them: compare their projector and
-// the matrix the history describes, not the columns.
-void check_same_correction(const KernelReductionResult& a, const KernelReductionResult& b,
-                           const KernelReductionResult& prior, double tol, const std::string& name) {
-    const arma::uword p = prior.A.n_cols;
-    const bool shapes = arma::size(a.S_r) == arma::size(b.S_r) && arma::size(a.U) == arma::size(b.U) &&
-                        arma::size(a.A) == arma::size(b.A) && arma::size(a.B) == arma::size(b.B) && a.A.n_cols > p;
-    if (!shapes) {
-        report(false, name, "shapes differ");
-        return;
-    }
-    const arma::mat Za = a.A.tail_cols(a.A.n_cols - p);
-    const arma::mat Zb = b.A.tail_cols(b.A.n_cols - p);
-    check_small(std::max({max_abs(a.S_r - b.S_r), max_abs(a.sigma - b.sigma), max_abs(a.U - b.U)}), tol,
-                name + " (reduction)");
-    check_small(std::max(max_abs(a.A.head_cols(p) - b.A.head_cols(p)), max_abs(a.B.head_cols(p) - b.B.head_cols(p))),
-                0.0, name + " (prior history)");
-    check_small(max_abs(Za * Za.t() - Zb * Zb.t()), 1e-10, name + " (removed directions)");
-    check_small(max_abs(a.B * a.A.t() - b.B * b.A.t()), 1e-10, name + " (B A')");
-}
-
 void check_throws(const std::function<void()>& f, const std::string& name) {
     bool threw = false;
     try {
@@ -210,8 +188,13 @@ void test_direct_corrections(const Data& d) {
     arma::mat Z_labels;
     sparse.rmatmat_indicator(d.labels, arma::uvec{4}, Z_labels);
     check_same(actionet::orthogonalize(sparse, r, Z_labels, irlb), batch, 0.0, "batch: labels equal the one-hot design");
-    check_same_correction(actionet::orthogonalize(dense, r, directions(dense, d.design), irlb), batch, r, 1e-6,
-                          "batch: dense equals sparse");
+    // The removed directions are the same columns, not only the same subspace, on other storage.
+    const KernelReductionResult batch_dense = actionet::orthogonalize(dense, r, directions(dense, d.design), irlb);
+    check_same(batch_dense, batch, 1e-6, "batch: dense equals sparse");
+    check_small(std::max(max_abs(batch_dense.A - batch.A), max_abs(batch_dense.B - batch.B)), 1e-10,
+                "batch: dense and sparse give the same history columns");
+    const KernelReductionResult scaled = actionet::orthogonalize(sparse, r, -3.0 * directions(sparse, d.design), irlb);
+    check_small(max_abs(scaled.A - batch.A), 1e-10, "batch: the history does not depend on the sign or scale of Z");
 
     const KernelReductionResult basal = actionet::orthogonalize(sparse, r, d.basal, irlb);
     check_direct(d.dense, basal, false, "basal");

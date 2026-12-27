@@ -88,11 +88,25 @@ namespace {
         return actionet::orthonormal_basis(prior);
     }
 
+    // Negate the columns whose negative entries carry more of the norm (the rule of orient_svd).
+    void orient_columns_(arma::mat& Z) {
+        for (arma::uword i = 0; i < Z.n_cols; ++i) {
+            double balance = 0.0;
+            for (arma::uword r = 0; r < Z.n_rows; ++r) {
+                balance += Z(r, i) > 0.0 ? Z(r, i) * Z(r, i) : -Z(r, i) * Z(r, i);
+            }
+            if (balance < 0.0) Z.col(i) *= -1.0;
+        }
+    }
+
     // Orthonormal basis for span(Z_raw) after projecting out the prior gene-space
     // directions. Projecting first guarantees K * Z == S * Z for the current kernel K, so
     // the deflation never re-removes a direction (re-removing the gene-mean direction
     // reflects it back into the embedding) and never breaks row-centering, which makes
     // the former intercept augmentation identically zero.
+    //
+    // The columns are the left singular vectors of the projected Z_raw, in decreasing order, so
+    // they are the same up to rounding for every platform and storage of the data.
     arma::mat correction_basis_(const arma::mat& Z_raw, const arma::mat& prior) {
         const double ref_norm = actionet::max_column_norm(Z_raw);
         arma::mat Z = Z_raw;
@@ -100,8 +114,15 @@ namespace {
             Z -= prior * (prior.t() * Z);
         }
         Z = actionet::orthonormal_basis(Z, ref_norm);
+        if (Z.n_cols == 0) {
+            return Z;
+        }
         Z -= prior * (prior.t() * Z);
-        return actionet::orthonormal_basis(Z);
+        // Z is orthonormal up to rounding. orthonormalize() stays next to it, while an SVD, whose
+        // singular values would all be 1, returns an arbitrary rotation.
+        actionet::orthonormalize(Z);
+        orient_columns_(Z);
+        return Z;
     }
 
     // Orthonormal gene-space directions to remove (genes x q), from the raw subspace callers
