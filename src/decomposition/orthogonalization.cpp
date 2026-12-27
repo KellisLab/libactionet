@@ -3,7 +3,6 @@
 #include "decomposition/matrix_operator.hpp"
 #include "decomposition/right_filtered_operator.hpp"
 #include "decomposition/svd_main.hpp"
-#include "kernels/sparse_kernels.hpp"
 #include "utils_internal/utils_decomp.hpp"
 #include <algorithm>
 #include <cmath>
@@ -174,72 +173,6 @@ namespace {
         throw std::invalid_argument(msg.str());
     }
 
-    // The corrected reduction is the truncated SVD of S (I + C A') with the removed directions
-    // appended to the history, solved from scratch: an update of the current truncated
-    // reduction would put the removed directions back through the part it discarded.
-    actionet::KernelReductionResult orthogonalize_solve_(const actionet::MatrixOperator& S,
-                                                         const actionet::KernelReductionResult& reduction,
-                                                         const arma::mat& Z_raw,
-                                                         const char* label,
-                                                         int svd_alg, int max_it, int seed) {
-        const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, label);
-        const arma::mat C_prior = actionet::historyFilter(reduction.A);
-        const arma::uword p = C_prior.n_cols;
-        const arma::uword q = Z.n_cols;
-
-        actionet::cancellation_point();
-        const arma::vec w = history_weights_(reduction.B, C_prior, reduction.sigma);
-        if (q == 0) {
-            if (p > 0) {
-                arma::vec expected(S.rows());
-                S.matvec(C_prior * w, expected);
-                check_history_(expected, reduction.B * w);
-            }
-            actionet::KernelReductionResult unchanged = reduction;
-            unchanged.svd_diagnostics = {};
-            return unchanged;
-        }
-
-        // One pass: S Z, plus S times a combination of the stored history to check it.
-        arma::mat B_new;
-        if (p > 0) {
-            arma::mat projected;
-            S.matmat(arma::join_rows(Z, C_prior * w), projected);
-            check_history_(projected.col(q), reduction.B * w);
-            projected.shed_col(q);
-            B_new = -projected;
-        } else {
-            S.matmat(Z, B_new);
-            B_new *= -1.0;
-        }
-
-        actionet::KernelReductionResult out;
-        out.A = p > 0 ? arma::mat(arma::join_rows(reduction.A, Z)) : Z;
-        out.B = p > 0 ? arma::mat(arma::join_rows(reduction.B, B_new)) : std::move(B_new);
-        const arma::mat C = p > 0 ? arma::mat(arma::join_rows(C_prior, -Z)) : arma::mat(-Z);
-
-        stdout_printf("\tSolving for the corrected reduction ... ");
-        FLUSH;
-        // Removing batch directions tends to leave components k and k + 1 close; two spare
-        // components then roughly halve IRLB's iterations. Halko oversamples by itself.
-        const arma::uword k = reduction.sigma.n_elem;
-        const int k_solve = static_cast<int>(k) + (svd_alg == actionet::ALG_IRLB ? 2 : 0);
-        const actionet::RightFilteredOperator corrected(S, out.A, C);
-        actionet::SVDResult svd = actionet::runSVD_Operator(corrected, k_solve, max_it, seed, svd_alg, false);
-        stdout_printf("done\n");
-        FLUSH;
-
-        const arma::uword keep = std::min(k, svd.sigma.n_elem);
-        out.sigma = svd.sigma.head(keep);
-        out.S_r = svd.U.head_cols(keep);
-        for (arma::uword i = 0; i < keep; ++i) {
-            out.S_r.col(i) *= out.sigma(i);
-        }
-        out.U = svd.V.head_cols(keep);
-        out.svd_diagnostics = svd.diagnostics;
-        return out;
-    }
-
     // Brand update of the truncated reduction, for the field-returning entry points (R).
     actionet::KernelReductionResult orthogonalize_update_(const actionet::MatrixOperator& S,
                                                           const actionet::KernelReductionResult& reduction,
@@ -284,31 +217,85 @@ namespace {
         return actionet::kernelFieldFromResult(orthogonalize_update_(S, reduction, Z_raw, label));
     }
 
-    void check_design_rows_(arma::uword design_rows, arma::uword n_cells) {
-        if (design_rows != n_cells) {
-            throw std::runtime_error("orthogonalizeBatchEffect: design rows must match the number of cells");
-        }
-    }
-
-    void check_labels_(arma::uword n_labels, arma::uword n_cells, arma::uword n_batches) {
-        if (n_labels != n_cells) {
-            throw std::runtime_error("orthogonalizeBatchEffect: batch_labels length must equal the number of cells");
-        }
-        if (n_batches == 0) {
-            throw std::runtime_error("orthogonalizeBatchEffect: n_batches must be positive");
-        }
-    }
 } // namespace
 
 namespace actionet {
 
+    // The corrected reduction is the truncated SVD of S (I + C A') with the removed directions
+    // appended to the history, solved from scratch: an update of the current truncated
+    // reduction would put the removed directions back through the part it discarded.
+    KernelReductionResult orthogonalize(const MatrixOperator& S, const KernelReductionResult& reduction,
+                                        const arma::mat& Z_raw, int svd_alg, int max_it, int seed) {
+        const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, "reduction");
+        const arma::mat C_prior = historyFilter(reduction.A);
+        const arma::uword p = C_prior.n_cols;
+        const arma::uword q = Z.n_cols;
+
+        cancellation_point();
+        const arma::vec w = history_weights_(reduction.B, C_prior, reduction.sigma);
+        if (q == 0) {
+            if (p > 0) {
+                arma::vec expected(S.rows());
+                S.matvec(C_prior * w, expected);
+                check_history_(expected, reduction.B * w);
+            }
+            KernelReductionResult unchanged = reduction;
+            unchanged.svd_diagnostics = {};
+            return unchanged;
+        }
+
+        // One pass: S Z, plus S times a combination of the stored history to check it.
+        arma::mat B_new;
+        if (p > 0) {
+            arma::mat projected;
+            S.matmat(arma::join_rows(Z, C_prior * w), projected);
+            check_history_(projected.col(q), reduction.B * w);
+            projected.shed_col(q);
+            B_new = -projected;
+        } else {
+            S.matmat(Z, B_new);
+            B_new *= -1.0;
+        }
+
+        KernelReductionResult out;
+        out.A = p > 0 ? arma::mat(arma::join_rows(reduction.A, Z)) : Z;
+        out.B = p > 0 ? arma::mat(arma::join_rows(reduction.B, B_new)) : std::move(B_new);
+        const arma::mat C = p > 0 ? arma::mat(arma::join_rows(C_prior, -Z)) : arma::mat(-Z);
+
+        stdout_printf("\tSolving for the corrected reduction ... ");
+        FLUSH;
+        // Removing batch directions tends to leave components k and k + 1 close; two spare
+        // components then roughly halve IRLB's iterations. Halko oversamples by itself.
+        const arma::uword k = reduction.sigma.n_elem;
+        const int k_solve = static_cast<int>(k) + (svd_alg == ALG_IRLB ? 2 : 0);
+        const RightFilteredOperator corrected(S, out.A, C);
+        SVDResult svd = runSVD_Operator(corrected, k_solve, max_it, seed, svd_alg, false);
+        stdout_printf("done\n");
+        FLUSH;
+
+        const arma::uword keep = std::min(k, svd.sigma.n_elem);
+        out.sigma = svd.sigma.head(keep);
+        out.S_r = svd.U.head_cols(keep);
+        for (arma::uword i = 0; i < keep; ++i) {
+            out.S_r.col(i) *= out.sigma(i);
+        }
+        out.U = svd.V.head_cols(keep);
+        out.svd_diagnostics = svd.diagnostics;
+        return out;
+    }
+
+    // ---- Field-returning entry points (R) -------------------------------------------------
+
     template <typename T>
     arma::field<arma::mat> orthogonalizeBatchEffect(const T& S, const arma::field<arma::mat>& reduction_results,
                                                     const arma::mat& design) {
-        check_design_rows_(design.n_rows, S.n_rows);
-        // Z = S.t() * design: (cells x genes)' * (cells x q) = genes x q
-        arma::mat Z_raw = arma::mat(S.t() * design);
-        return orthogonalize_field_(as_operator(S), reduction_results, Z_raw, "batch effect");
+        if (design.n_rows != S.n_rows) {
+            throw std::runtime_error("orthogonalizeBatchEffect: design rows must match the number of cells");
+        }
+        const auto op = as_operator(S);
+        arma::mat Z_raw;
+        op.rmatmat(design, Z_raw);
+        return orthogonalize_field_(op, reduction_results, Z_raw, "batch effect");
     }
 
     template arma::field<arma::mat>
@@ -333,55 +320,19 @@ namespace actionet {
         orthogonalizeBasal<arma::sp_mat>(const arma::sp_mat& S, const arma::field<arma::mat>& SVD_results,
                                          const arma::mat& basal_state);
 
-    // ---- Sparse one-hot fast path for batch correction ------------------------------------
-
     arma::field<arma::mat> orthogonalizeBatchEffect_sparse_labels(
         const arma::sp_mat& S,
         const arma::field<arma::mat>& reduction_results,
         const arma::Col<arma::sword>& batch_labels,
         arma::uword n_batches) {
 
-        check_labels_(batch_labels.n_elem, S.n_rows, n_batches);
-
+        if (n_batches == 0) {
+            throw std::runtime_error("orthogonalizeBatchEffect: n_batches must be positive");
+        }
         const SparseMatrixOperator op(S);
-        return orthogonalize_field_(op, reduction_results, kernels::group_sum(op.view(), batch_labels, n_batches, 0),
-                                    "batch effect (sparse one-hot fast path)");
-    }
-
-    // ---- Operator-backed orthogonalization ------------------------------------------------
-
-    KernelReductionResult orthogonalizeBatchEffect_Operator(
-        const MatrixOperator& S,
-        const KernelReductionResult& reduction,
-        const arma::mat& design,
-        int svd_alg, int max_it, int seed) {
-
-        check_design_rows_(design.n_rows, S.rows());
-        // Z = S.t() * design: rmatmat computes S' * X where X is (n_obs x q) -> (n_var x q)
         arma::mat Z_raw;
-        S.rmatmat(design, Z_raw);
-        return orthogonalize_solve_(S, reduction, Z_raw, "batch effect", svd_alg, max_it, seed);
-    }
-
-    KernelReductionResult orthogonalizeBatchEffect_Labels(
-        const SparseMatrixOperator& S,
-        const KernelReductionResult& reduction,
-        const arma::Col<arma::sword>& batch_labels,
-        arma::uword n_batches,
-        int svd_alg, int max_it, int seed) {
-
-        check_labels_(batch_labels.n_elem, S.rows(), n_batches);
-        const arma::mat Z_raw = kernels::group_sum(S.view(), batch_labels, n_batches, 0, S.policy());
-        return orthogonalize_solve_(S, reduction, Z_raw, "batch effect (labels)", svd_alg, max_it, seed);
-    }
-
-    KernelReductionResult orthogonalizeBasal_Operator(
-        const MatrixOperator& S,
-        const KernelReductionResult& reduction,
-        const arma::mat& basal_state,
-        int svd_alg, int max_it, int seed) {
-
-        return orthogonalize_solve_(S, reduction, basal_state, "basal", svd_alg, max_it, seed);
+        op.rmatmat_indicator(batch_labels, arma::uvec{n_batches}, Z_raw);
+        return orthogonalize_field_(op, reduction_results, Z_raw, "batch effect (labels)");
     }
 
 } // namespace actionet

@@ -100,6 +100,8 @@ namespace actionet {
         void rmatvec(const arma::vec& x, arma::vec& y) const override;
         void matmat(const arma::mat& X, arma::mat& Y) const override;
         void rmatmat(const arma::mat& X, arma::mat& Y) const override;
+        /// One pass over the file, whatever the number of factors and levels.
+        void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const override;
 
         const std::string& filePath() const { return file_path_; }
         const std::string& groupPath() const { return group_path_; }

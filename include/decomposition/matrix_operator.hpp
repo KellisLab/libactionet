@@ -30,6 +30,7 @@
 #define ACTIONET_MATRIX_OPERATOR_HPP
 
 #include "libactionet_config.hpp"
+#include "core/checks.hpp"
 #include "core/execution_policy.hpp"
 #include "core/views.hpp"
 #include "core/views_arma.hpp"
@@ -86,6 +87,39 @@ namespace actionet {
         virtual void normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const {
             matmat(P, Y);
             rmatmat(Y, Z);
+        }
+
+        /// @brief Compute Y = A' * D for one-hot designs D given as labels.
+        ///
+        /// Each column f of @p labels (m x F) is one factor: entry i is the level of row i, in
+        /// [0, n_levels(f)), or negative for a row that has none.  Y is n x sum(n_levels), the
+        /// factors side by side; each of its columns is the sum of the rows of A at one level.
+        ///
+        /// The default forms D.  Sparse operators add their entries up without it.
+        virtual void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const {
+            arma::mat D(rows(), check_indicator_(labels, n_levels), arma::fill::zeros);
+            arma::uword first = 0;
+            for (arma::uword f = 0; f < labels.n_cols; ++f) {
+                for (arma::uword i = 0; i < labels.n_rows; ++i) {
+                    if (labels(i, f) >= 0) D(i, first + static_cast<arma::uword>(labels(i, f))) = 1.0;
+                }
+                first += n_levels(f);
+            }
+            rmatmat(D, Y);
+        }
+
+    protected:
+        /// sum(n_levels), after checking the arguments of rmatmat_indicator.
+        arma::uword check_indicator_(const arma::imat& labels, const arma::uvec& n_levels) const {
+            throw_if(labels.n_rows != rows(), "rmatmat_indicator: ", labels.n_rows, " labels for ", rows(), " rows");
+            throw_if(labels.n_cols != n_levels.n_elem, "rmatmat_indicator: ", labels.n_cols, " factors, but ",
+                     n_levels.n_elem, " level counts");
+            for (arma::uword f = 0; f < labels.n_cols; ++f) {
+                const arma::sword top = labels.n_rows == 0 ? -1 : labels.col(f).max();
+                throw_if(top >= 0 && static_cast<arma::uword>(top) >= n_levels(f), "rmatmat_indicator: label ", top,
+                         " of factor ", f, " is not below its ", n_levels(f), " levels");
+            }
+            return arma::accu(n_levels);
         }
     };
 
@@ -181,6 +215,16 @@ namespace actionet {
         }
         void rmatmat(const arma::mat& X, arma::mat& Y) const override {
             kernels::spmm_t(prefer_(SparseFormat::CSC), X, Y, policy_);
+        }
+        void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const override {
+            Y.set_size(cols(), check_indicator_(labels, n_levels));
+            arma::uword first = 0;
+            for (arma::uword f = 0; f < labels.n_cols; ++f) {
+                if (n_levels(f) == 0) continue;
+                Y.cols(first, first + n_levels(f) - 1) =
+                    kernels::group_sum(prefer_(SparseFormat::CSC), labels.col(f), n_levels(f), 0, policy_);
+                first += n_levels(f);
+            }
         }
 
         const SparseView& view() const noexcept { return view_; }

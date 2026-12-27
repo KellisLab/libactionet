@@ -442,6 +442,66 @@ namespace actionet {
         }
     }
 
+    void BackedSparseMatrixOperator::rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels,
+                                                       arma::mat& Y) const {
+        const arma::uword n_out = check_indicator_(labels, n_levels);
+        Y.zeros(n_var_, n_out);
+        if (Y.is_empty()) return;
+
+        const arma::uword n_factors = labels.n_cols;
+        arma::uvec first(n_factors, arma::fill::zeros);  // first column of Y of each factor
+        for (arma::uword f = 1; f < n_factors; ++f) first(f) = first(f - 1) + n_levels(f - 1);
+
+        const arma::uword n_outer = is_csr_ ? n_obs_ : n_var_;
+        const auto n_tasks = static_cast<arma::sword>(
+            actionet::get_num_threads_nested_safe(static_cast<unsigned int>(is_csr_ ? n_out : n_var_), n_threads_));
+
+        for (arma::uword start = 0; start < n_outer;) {
+            const arma::uword end = next_block_end_(start, n_outer);
+            const unsigned long long nnz_start = indptr_[start];
+            const std::vector<double>* data;
+            const std::vector<unsigned long long>* indices;
+            load_chunk_cached_(nnz_start, indptr_[end] - nnz_start, data, indices);
+            if (is_csr_) {
+                ensure_chunk_transformed_csr_(start, end, nnz_start);
+            } else {
+                ensure_chunk_transformed_csc_();
+            }
+
+            // Each element of Y belongs to one task, which adds its entries in stored order, so
+            // the result does not depend on the thread count. CSR tasks own columns of Y (levels),
+            // CSC tasks own rows (genes).
+            #pragma omp parallel for schedule(static) num_threads(static_cast<int>(n_tasks)) if(n_tasks > 1)
+            for (arma::sword task = 0; task < n_tasks; ++task) {
+                const auto t = static_cast<arma::uword>(task);
+                const auto T = static_cast<arma::uword>(n_tasks);
+                const arma::uword o_begin = is_csr_ ? start : start + (end - start) * t / T;
+                const arma::uword o_end = is_csr_ ? end : start + (end - start) * (t + 1) / T;
+                for (arma::uword o = o_begin; o < o_end; ++o) {
+                    const auto p_begin = static_cast<size_t>(indptr_[o] - nnz_start);
+                    const auto p_end = static_cast<size_t>(indptr_[o + 1] - nnz_start);
+                    for (arma::uword f = 0; f < n_factors; ++f) {
+                        if (is_csr_) {
+                            const arma::sword level = labels(o, f);
+                            if (level < 0) continue;
+                            const arma::uword column = first(f) + static_cast<arma::uword>(level);
+                            if (column % T != t) continue;
+                            double* y = Y.colptr(column);
+                            for (size_t p = p_begin; p < p_end; ++p) y[(*indices)[p]] += (*data)[p];
+                        } else {
+                            const arma::sword* levels = labels.colptr(f);
+                            for (size_t p = p_begin; p < p_end; ++p) {
+                                const arma::sword level = levels[(*indices)[p]];
+                                if (level >= 0) Y.at(o, first(f) + static_cast<arma::uword>(level)) += (*data)[p];
+                            }
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
+    }
+
     // ---------------------------------------------------------------------
     // CSR kernels — semantic mapping to storage layout
     // ---------------------------------------------------------------------

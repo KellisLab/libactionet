@@ -1,6 +1,6 @@
 // Kernel reduction and orthogonalization (reduce_kernel.hpp, orthogonalization.hpp).
 //
-// The typed entry points must return the truncated SVD of the matrix their history
+// The operator entry points must return the truncated SVD of the matrix their history
 // describes, checked against a dense SVD. The field-returning entry points used by R must
 // keep the low-rank update of the truncated SVD, checked against an explicit perturbedSVD.
 //
@@ -138,6 +138,49 @@ void check_throws(const std::function<void()>& f, const std::string& name) {
     report(threw, name);
 }
 
+// S' D for a dense design.
+arma::mat directions(const actionet::MatrixOperator& S, const arma::mat& design) {
+    arma::mat Z;
+    S.rmatmat(design, Z);
+    return Z;
+}
+
+// rmatmat_indicator must equal the product with the one-hot matrix, bit for bit on sparse input.
+void test_indicator(const Data& d) {
+    const actionet::DenseMatrixOperator dense(d.dense);
+    const actionet::SparseMatrixOperator sparse(d.sparse);
+    actionet::SparseMatrixOperator mirrored(d.sparse);
+    mirrored.cache_transpose();
+
+    // Two factors, the second with cells that have no level and an empty last level.
+    const arma::uvec n_levels{4, 3};
+    arma::imat labels(kCells, 2);
+    labels.col(0) = d.labels;
+    arma::mat one_hot(kCells, 7, arma::fill::zeros);
+    one_hot.head_cols(4) = d.design;
+    for (arma::uword i = 0; i < kCells; ++i) {
+        labels(i, 1) = static_cast<arma::sword>(i % 3) - 1;
+        if (labels(i, 1) >= 0) one_hot(i, 4 + static_cast<arma::uword>(labels(i, 1))) = 1.0;
+    }
+    const arma::mat expected = directions(sparse, one_hot);
+    arma::mat Y;
+    sparse.rmatmat_indicator(labels, n_levels, Y);
+    report(arma::approx_equal(Y, expected, "absdiff", 0.0), "indicator product, sparse");
+    mirrored.rmatmat_indicator(labels, n_levels, Y);
+    report(arma::approx_equal(Y, expected, "absdiff", 0.0), "indicator product, sparse with a transposed copy");
+    dense.rmatmat_indicator(labels, n_levels, Y);
+    check_small(max_abs(Y - expected), 1e-10, "indicator product, dense");
+    sparse.rmatmat_indicator(arma::imat(kCells, 0), arma::uvec(), Y);
+    report(Y.n_rows == kGenes && Y.n_cols == 0, "indicator product without factors is empty");
+
+    const actionet::MatrixOperator* const ops[] = {&dense, &sparse};
+    for (const actionet::MatrixOperator* op : ops) {
+        check_throws([&] { op->rmatmat_indicator(labels, arma::uvec{3, 3}, Y); }, "a label past the last level throws");
+        check_throws([&] { op->rmatmat_indicator(labels, arma::uvec{4}, Y); }, "a missing level count throws");
+        check_throws([&] { op->rmatmat_indicator(labels.head_rows(9), n_levels, Y); }, "too few labels throw");
+    }
+}
+
 void test_direct_kernel(const Data& d) {
     const actionet::DenseMatrixOperator dense(d.dense);
     const actionet::SparseMatrixOperator sparse(d.sparse);
@@ -157,26 +200,27 @@ void test_direct_corrections(const Data& d) {
     const int irlb = actionet::ALG_IRLB;
     const KernelReductionResult r = actionet::reduceKernel_Operator(sparse, kK, irlb, 0, 0, false);
 
-    const KernelReductionResult batch = actionet::orthogonalizeBatchEffect_Operator(sparse, r, d.design, irlb);
+    const KernelReductionResult batch = actionet::orthogonalize(sparse, r, directions(sparse, d.design), irlb);
     check_direct(d.dense, batch, false, "batch");
     // Four one-hot columns span the gene-mean direction, which the kernel already excludes.
     report(batch.A.n_cols == 5, "batch: three directions are appended to the history");
     check_small(max_abs(batch.A.tail_cols(3).t() * batch.U), 1e-6, "batch: no removed direction is left in U");
     report(batch.svd_diagnostics.converged && batch.svd_diagnostics.n_matvec > 0, "batch reports its diagnostics");
 
-    check_same_correction(actionet::orthogonalizeBatchEffect_Labels(sparse, r, d.labels, 4, irlb), batch, r, 1e-6,
-                          "batch: labels equal the one-hot design");
-    check_same_correction(actionet::orthogonalizeBatchEffect_Operator(dense, r, d.design, irlb), batch, r, 1e-6,
+    arma::mat Z_labels;
+    sparse.rmatmat_indicator(d.labels, arma::uvec{4}, Z_labels);
+    check_same(actionet::orthogonalize(sparse, r, Z_labels, irlb), batch, 0.0, "batch: labels equal the one-hot design");
+    check_same_correction(actionet::orthogonalize(dense, r, directions(dense, d.design), irlb), batch, r, 1e-6,
                           "batch: dense equals sparse");
 
-    const KernelReductionResult basal = actionet::orthogonalizeBasal_Operator(sparse, r, d.basal, irlb);
+    const KernelReductionResult basal = actionet::orthogonalize(sparse, r, d.basal, irlb);
     check_direct(d.dense, basal, false, "basal");
-    const KernelReductionResult batch_basal = actionet::orthogonalizeBasal_Operator(sparse, batch, d.basal, irlb);
-    const KernelReductionResult basal_batch = actionet::orthogonalizeBatchEffect_Operator(sparse, basal, d.design, irlb);
+    const KernelReductionResult batch_basal = actionet::orthogonalize(sparse, batch, d.basal, irlb);
+    const KernelReductionResult basal_batch = actionet::orthogonalize(sparse, basal, directions(sparse, d.design), irlb);
     check_direct(d.dense, batch_basal, false, "batch, then basal");
     check_small(max_abs(batch_basal.sigma / basal_batch.sigma - 1.0), 1e-8, "corrections commute");
 
-    const KernelReductionResult again = actionet::orthogonalizeBatchEffect_Operator(sparse, batch, d.design, irlb);
+    const KernelReductionResult again = actionet::orthogonalize(sparse, batch, directions(sparse, d.design), irlb);
     check_same(again, batch, 0.0, "batch: correcting twice returns the input");
     report(again.svd_diagnostics.n_matvec == 0, "batch: a rank-0 correction runs no SVD");
 }
@@ -187,26 +231,24 @@ void test_history_check(const Data& d) {
 
     const arma::sp_mat log_data(arma::mat(arma::log1p(d.dense)));
     const actionet::SparseMatrixOperator other(log_data);
-    check_throws([&] { actionet::orthogonalizeBatchEffect_Operator(other, r, d.design); },
+    check_throws([&] { actionet::orthogonalize(other, r, directions(other, d.design), actionet::ALG_HALKO); },
                  "correcting another matrix throws");
-    check_throws([&] { actionet::orthogonalizeBatchEffect_Labels(other, r, d.labels, 4); },
-                 "correcting another matrix throws (labels)");
 
     KernelReductionResult no_ones = r;
     no_ones.A.shed_col(1);
     no_ones.B.shed_col(1);
-    check_throws([&] { actionet::orthogonalizeBasal_Operator(sparse, no_ones, d.basal); },
+    check_throws([&] { actionet::orthogonalize(sparse, no_ones, d.basal, actionet::ALG_HALKO); },
                  "a history without the centering columns throws");
 
     // float32 storage of the same data is accepted.
     const arma::sp_mat single(arma::conv_to<arma::mat>::from(arma::conv_to<arma::fmat>::from(d.dense * 1.1)) / 1.1);
     const actionet::SparseMatrixOperator rounded(single);
-    const KernelReductionResult ok = actionet::orthogonalizeBasal_Operator(rounded, r, d.basal, actionet::ALG_IRLB);
+    const KernelReductionResult ok = actionet::orthogonalize(rounded, r, d.basal, actionet::ALG_IRLB);
     report(ok.A.n_cols == 3, "float32 rounding passes the history check");
 
     // A rank-0 correction on a mismatched matrix still fails the history check.
-    const KernelReductionResult batch = actionet::orthogonalizeBatchEffect_Operator(sparse, r, d.design, actionet::ALG_IRLB);
-    check_throws([&] { actionet::orthogonalizeBatchEffect_Operator(other, batch, d.design, actionet::ALG_IRLB); },
+    const KernelReductionResult batch = actionet::orthogonalize(sparse, r, directions(sparse, d.design), actionet::ALG_IRLB);
+    check_throws([&] { actionet::orthogonalize(other, batch, directions(other, d.design), actionet::ALG_IRLB); },
                  "rank-0 correction on another matrix still throws");
 
     // Row-centered dense input (B(:, 1) ~ 1e-16 roundoff) passes on the same matrix and throws on another.
@@ -214,9 +256,9 @@ void test_history_check(const Data& d) {
     row_centered.each_col() -= arma::mean(row_centered, 1);
     const actionet::DenseMatrixOperator rc_op(row_centered);
     const KernelReductionResult rc_red = actionet::reduceKernel_Operator(rc_op, kK, actionet::ALG_IRLB, 0, 0, false);
-    const KernelReductionResult rc_batch = actionet::orthogonalizeBatchEffect_Operator(rc_op, rc_red, d.design, actionet::ALG_IRLB);
+    const KernelReductionResult rc_batch = actionet::orthogonalize(rc_op, rc_red, directions(rc_op, d.design), actionet::ALG_IRLB);
     check_direct(row_centered, rc_batch, false, "row-centered batch");
-    check_throws([&] { actionet::orthogonalizeBatchEffect_Operator(other, rc_red, d.design, actionet::ALG_IRLB); },
+    check_throws([&] { actionet::orthogonalize(other, rc_red, directions(other, d.design), actionet::ALG_IRLB); },
                  "row-centered reduction rejects another matrix");
 }
 
@@ -276,6 +318,7 @@ int main() {
     std::fprintf(stderr, "Running kernel and correction tests\n");
     const Data d = make_data();
 
+    test_indicator(d);
     test_direct_kernel(d);
     test_direct_corrections(d);
     test_history_check(d);
