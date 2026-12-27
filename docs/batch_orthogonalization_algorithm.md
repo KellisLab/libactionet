@@ -156,7 +156,8 @@ internally when given `groups`, `strata_key` or `depth`:
 
 1. Groups: user labels, or `estimate_batch_groups` (kNN with $k = 30$ on the
    reduction, Leiden at resolution 0.05; the graph is not stored).
-2. Clusters where one batch exceeds `max_batch_frac` of cells are merged into
+2. Clusters where one batch exceeds `max_batch_frac` of the cells, and 1.5 times its
+   share of all cells (up to 0.95), are merged into
    the nearest remaining centroid of the reduction.
 3. Groups become cluster × stratum (`strata_key`).
 4. $D = $ batch one-hots centred within groups, plus an optional depth column
