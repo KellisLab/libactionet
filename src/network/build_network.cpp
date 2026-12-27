@@ -98,9 +98,8 @@ inline std::size_t compute_hnsw_storage_dim(std::size_t dim, std::size_t M) {
 
     // The bundled hnswlib stores labeltype immediately after the raw float data
     // in a byte buffer.  When that offset is not aligned for labeltype, 64-bit
-    // builds trip UB in addPoint().  Padding the metric space with trailing
-    // zero-valued dimensions preserves l2 and ip distances (jsd does not read them) while restoring the
-    // required alignment.
+    // builds trip UB in addPoint().  Trailing zero-valued dimensions restore the
+    // alignment without changing l2 and ip distances, and jsd does not read them.
     const std::size_t pad_bytes = label_align - misalignment;
     if ((pad_bytes % sizeof(float)) != 0) {
         throw std::runtime_error("HNSW label alignment cannot be satisfied with float padding");

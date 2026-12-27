@@ -59,11 +59,12 @@
   * Opportunity: `runACTION_internal` returns a dense C; `decomposeLevels` and the sparse overloads would give R, which stores C sparse anyway, the sparse matrix directly.
   * Shims kept for R: `runACTION(cells x d, ...)` with field output over `runACTION_internal(DenseView of cells x d, ACTIONOptions, ExecutionPolicy)`, and `mergeArchetypes(..., int thread_no)` over the `ExecutionPolicy` overload.
 * `actionet-r` after bumping past P6 (network, 2026-12-26):
-  * Graphs built with `jsd`, the default, change slightly (T2: edge Jaccard 0.99998 on 25k cells at one thread), and layouts amplify that. They also depend on the SIMD level of the CPU. `buildNetwork` is about 2.5x faster and uses less than half the memory. `actionet::jsdSimdLevel()` names the version in use.
+  * Graphs built with `jsd`, the default, change slightly (T2: edge Jaccard 0.99998 on 25k cells at one thread), and layouts amplify that. They also depend on the SIMD level of the CPU. `buildNetwork` is about 2.5x faster (macOS) and uses less than half the memory. `actionet::jsdSimdLevel()` names the version in use.
   * `buildNetworkCore`, `computeNetworkDiffusion`, `computeCoreness` and `computeArchetypeCentrality` keep the signatures R calls. New overloads take views and an `ExecutionPolicy`.
   * `buildNetworkCore` throws `std::invalid_argument` (an R error) for NaN or infinite input. R had no check, and such rows gave meaningless neighbors.
   * Diffusion changes in the last digits (about 1e-15). Coreness and archetype centrality are bitwise unchanged, and now use all available threads (limit with `OMP_NUM_THREADS`).
   * `spmat_mat_product_parallel` and `utils_internal/utils_matrix.hpp` are removed; use `kernels/sparse_kernels.hpp`. No R wrapper calls them.
+  * Verified in R (2026-12-26, macOS, R 4.6.1): `actionet-r` `bfaf1e8` builds without warnings and testthat passes (94 expectations). ACTION, centrality, coreness, label propagation and the l2 and ip networks are identical to the pre-P6 core.
   * Opportunities: `ExecutionPolicy::deterministic` for a reproducible graph on several threads; `ExecutionPolicy::verbose = false` to silence ACTION, `buildNetwork` and `runLPA`; `prepareGraph` and `diffuse` to run several diffusions on one graph.
 
 ## Secondary
