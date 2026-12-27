@@ -47,6 +47,10 @@ inline void prefetch(const void* p) {
 #endif
 }
 
+// Multiply-adds (or additions) worth one more thread.  A team that is larger than its work
+// spends the call waking up and then spins against the BLAS threads of the caller.
+constexpr int64_t kWorkPerThread = 16384;
+
 // Outputs between cancellation points in the same-format gather.
 constexpr int64_t kCancelEvery = 1024;
 
@@ -106,6 +110,7 @@ struct DenseRhs {
     int64_t k;
 
     int64_t width() const { return k; }
+    int64_t work_per_entry() const { return k; }
     int64_t scratch() const { return 0; }
 
     template <int B, class A_t>
@@ -177,6 +182,7 @@ struct GroupRhs {
     int64_t n_levels;
 
     int64_t width() const { return n_levels; }
+    int64_t work_per_entry() const { return 1; }
     int64_t scratch() const { return n_levels; }
 
     template <class A_t>
@@ -212,6 +218,7 @@ struct GroupRhs {
 template <bool Square>
 struct SumRhs {
     int64_t width() const { return 1; }
+    int64_t work_per_entry() const { return 1; }
     int64_t scratch() const { return 0; }
 
     template <class A_t>
@@ -458,10 +465,13 @@ struct Typed {
     static void run(const SparseView& A, bool same_format, const Rhs& rhs, const Output& out,
                     const ExecutionPolicy& pol) {
         const Compressed<I, Val> a = compressed<I, Val>(A);
+        const int64_t work = (A.nnz + a.n_outer) * rhs.work_per_entry();
+        const int64_t grain = pol.work_per_thread > 0 ? pol.work_per_thread : kWorkPerThread;
+        const ExecutionPolicy team = actionet::detail::capped_policy_(pol, work / grain);
         if (same_format) {
-            outer_gather(a, rhs, out, pol);
+            outer_gather(a, rhs, out, team);
         } else {
-            inner_gather(a, rhs, out, pol);
+            inner_gather(a, rhs, out, team);
         }
     }
 

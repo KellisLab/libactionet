@@ -9,7 +9,8 @@
 //     with BLAS gemv, whose summation order is the BLAS library's;
 //   - float32 values: rtol 1e-5 against the float64 data (and bitwise against
 //     Armadillo on the float32 values widened to float64, outside T2).
-// Every kernel must also be bitwise identical for n_threads 1, 2, 7 and 16.
+// Every kernel must also be bitwise identical for n_threads 1, 2, 7 and 16, with full teams
+// (work_per_thread = 1) also for small matrices, and with the default team size.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_sparse_kernels
 
@@ -81,13 +82,15 @@ double rel_err(const arma::mat& a, const arma::mat& b) {
     return scale > 0.0 ? diff / scale : diff;
 }
 
+// 0: the default policy, whose team size depends on the work.
 ExecutionPolicy threads(int n) {
     ExecutionPolicy pol;
     pol.n_threads = n;
+    if (n > 0) pol.work_per_thread = 1;
     return pol;
 }
 
-const int kThreadCounts[] = {1, 2, 7, 16};
+const int kThreadCounts[] = {0, 1, 2, 7, 16};
 const arma::uword kWidths[] = {1, 2, 31, 128};
 
 bool is_t2(arma::uword k, arma::uword inner) { return k >= 2 && k == inner / 100; }
@@ -228,7 +231,7 @@ std::string check_product(const SparseView& A, const Refs& refs, Vals vals, bool
             if (t == kThreadCounts[0]) {
                 first = Y;
             } else if (!bitwise(Y, first)) {
-                return "k=" + std::to_string(k) + ": n_threads=" + std::to_string(t) + " differs from n_threads=1";
+                return "k=" + std::to_string(k) + ": n_threads=" + std::to_string(t) + " differs from the default policy";
             }
         }
         const bool t2 = is_t2(k, n_src);

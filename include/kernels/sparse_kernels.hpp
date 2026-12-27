@@ -12,6 +12,9 @@
 // k >= 2 with k == (inner dimension of the product) / 100, outside an OpenMP
 // region.
 //
+// Small products use fewer threads than the policy allows: at most one per
+// ExecutionPolicy::work_per_thread multiply-adds (default 16384).
+//
 // Strategies:
 //   - same format (CSR A X, CSC A^T X): gather over the outer slices;
 //   - cross format (CSC A X, CSR A^T X): contiguous tiles of output rows; each
