@@ -267,7 +267,7 @@ namespace actionet {
         validate(X0, "diffuse");
         throw_if(X0.rows != P.G.rows, "diffuse: the scores have ", X0.rows, " rows, but the graph has ", P.G.rows,
                  " nodes");
-        throw_if(!(params.alpha >= 0.0 && params.alpha <= 1.0), "'alpha' must be in (0,1)");
+        throw_if(!(params.alpha >= 0.0 && params.alpha <= 1.0), "'alpha' must be in [0, 1]");
 
         const auto k = static_cast<arma::uword>(X0.cols);
         const auto n = static_cast<arma::uword>(X0.rows);
