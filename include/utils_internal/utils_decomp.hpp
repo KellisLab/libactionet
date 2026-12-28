@@ -29,7 +29,38 @@ bool right_solve_triangular(arma::mat& Z, const arma::mat& R);
 /// Default relative tolerance below which a direction is treated as numerically dependent.
 constexpr double kRankRelTol = 1e-10;
 
+/// @brief SVD of a small square matrix: `A = U diag(s) V'`, `s` decreasing, U and V orthogonal.
+///
+/// One-sided Jacobi rotations on the calling thread. LAPACK's SVD of a matrix this small can wake
+/// the thread pool of OpenBLAS, which then slows down the OpenMP regions around it
+/// (kernels/dense_kernels.hpp).
+///
+/// @return False if @p A has a NaN or infinite entry.
+bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V);
+
+/// @brief SVD of the projected matrix of a restarted Lanczos bidiagonalization, as `svd_small`.
+///
+/// @p B is zero except for its diagonal, the first @p kept entries of column @p kept, and the
+/// entries `(j, j + 1)` with `j >= kept`; other entries are not read. Plane rotations make it
+/// bidiagonal, and implicit QR steps make it diagonal. They are applied to U and V at the end,
+/// by rows on the OpenMP team, so the result does not depend on the thread count. This is several
+/// times faster than `svd_small` for 100 or more columns.
+///
+/// @return False if an entry is NaN or infinite, or if the QR iteration does not converge.
+bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& s, arma::mat& V);
+
+/// @brief Replace the columns of @p Y by an orthonormal basis: `Y <- Q` with `Y = Q R` and
+/// `diag(R) >= 0`, by repeated Gram-Schmidt on the kernels of kernels/dense_kernels.hpp.
+///
+/// The basis stays next to a @p Y that is almost orthonormal. A column that depends on the ones
+/// before it (relative residual at most 1e-14) becomes zero.
+///
+/// @return R (upper triangular).
+arma::mat gram_schmidt(arma::mat& Y);
+
 /// @brief Orthonormal basis for the column space of @p X, dropping dependent directions.
+///
+/// The columns are the left singular vectors of @p X, in decreasing order of the singular values.
 ///
 /// Directions whose singular value is at most `rel_tol * max(ref_norm, sigma_max(X))`
 /// are discarded. Pass the norm of the matrix @p X was derived from as @p ref_norm when

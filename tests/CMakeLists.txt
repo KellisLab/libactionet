@@ -74,6 +74,10 @@ add_executable(test_sparse_kernels test_sparse_kernels.cpp)
 target_link_libraries(test_sparse_kernels PRIVATE actionet)
 add_test(NAME sparse_kernels COMMAND test_sparse_kernels)
 
+add_executable(test_dense_kernels test_dense_kernels.cpp)
+target_link_libraries(test_dense_kernels PRIVATE actionet)
+add_test(NAME dense_kernels COMMAND test_dense_kernels)
+
 # Benchmark, not a test: ./bench_sparse_kernels --help
 add_executable(bench_sparse_kernels bench_sparse_kernels.cpp)
 target_link_libraries(bench_sparse_kernels PRIVATE actionet)

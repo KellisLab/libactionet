@@ -89,6 +89,12 @@ namespace actionet {
             rmatmat(Y, Z);
         }
 
+        /// @brief Whether matvec and rmatvec run in BLAS, on its threads, rather than on the OpenMP team.
+        ///
+        /// A solver runs its own vector operations in the same place, because two thread pools
+        /// that take turns slow each other down (kernels/dense_kernels.hpp).
+        virtual bool products_use_blas() const { return false; }
+
         /// @brief Compute Y = A' * D for one-hot designs D given as labels.
         ///
         /// Each column f of @p labels (m x F) is one factor: entry i is the level of row i, in
@@ -140,6 +146,7 @@ namespace actionet {
 
         arma::uword rows() const override { return transposed_ ? matrix_->n_cols : matrix_->n_rows; }
         arma::uword cols() const override { return transposed_ ? matrix_->n_rows : matrix_->n_cols; }
+        bool products_use_blas() const override { return true; }
 
         void matvec(const arma::vec& x, arma::vec& y) const override {
             if (transposed_) {

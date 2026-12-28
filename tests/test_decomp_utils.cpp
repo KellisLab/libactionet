@@ -1,5 +1,5 @@
-// Decomposition utilities: the portable sketch RNG, CholeskyQR2 orthonormalization and
-// SVD sign orientation (utils_decomp.hpp), the orientation of perturbedSVD outputs, the
+// Decomposition utilities: the portable sketch RNG, CholeskyQR2 and Gram-Schmidt
+// orthonormalization, the small SVD and SVD sign orientation (utils_decomp.hpp), the orientation of perturbedSVD outputs, the
 // Halko driver (halko_driver.hpp) and RightFilteredOperator.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_decomp_utils
@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -174,6 +175,148 @@ void test_orthonormalize_fallback() {
         threw = true;
     }
     report(threw, "orthonormalize rejects more columns than rows");
+}
+
+// A = U diag(s) V' with orthogonal U and V, and the singular values of LAPACK.
+void check_svd_small(const arma::mat& A, const std::string& name) {
+    arma::mat U, V;
+    arma::vec s;
+    const bool ok = actionet::svd_small(A, U, s, V);
+    const double scale = A.is_empty() ? 1.0 : std::max(arma::abs(A).max(), std::numeric_limits<double>::min());
+    const double n = static_cast<double>(std::max<arma::uword>(A.n_cols, 1));
+    const arma::vec exact = arma::svd(arma::mat(A / scale));
+    const double rebuilt = arma::abs(U * arma::diagmat(s / scale) * V.t() - A / scale).max();
+    const double values = arma::abs(s / scale - exact).max();
+    report(ok && orthonormality_error(U) < 1e-14 * (10 + n) && orthonormality_error(V) < 1e-14 * (10 + n) &&
+               rebuilt < 1e-14 * n * n && values < 1e-14 * n * n && s.is_sorted("descend"),
+           "svd_small: " + name, "U " + num(orthonormality_error(U)) + ", V " + num(orthonormality_error(V)) +
+               ", A " + num(rebuilt) + ", s " + num(values));
+}
+
+void test_svd_small() {
+    for (const arma::uword n : {arma::uword(1), arma::uword(2), arma::uword(5), arma::uword(37), arma::uword(130)}) {
+        check_svd_small(actionet::randNorm(n, n, n), "random " + std::to_string(n));
+        check_svd_small(arma::trimatu(actionet::randNorm(n, n, n)), "upper triangular " + std::to_string(n));
+    }
+    const arma::mat G = actionet::randNorm(20, 20, 3);
+    check_svd_small(G.head_cols(3) * G.head_rows(3), "rank 3 of 20");
+    check_svd_small(arma::mat(6, 6, arma::fill::zeros), "zero matrix");
+    check_svd_small(arma::mat(6, 6, arma::fill::eye), "identity");
+    check_svd_small(with_singular_values(12, arma::logspace<arma::vec>(0, -18, 12), 4), "singular values 1 to 1e-18");
+    check_svd_small(1e-200 * G, "entries around 1e-200");
+    check_svd_small(1e200 * G, "entries around 1e200");
+    arma::mat zero_column = G;
+    zero_column.col(4).zeros();
+    zero_column.col(9) = zero_column.col(2);
+    check_svd_small(zero_column, "a zero and a repeated column");
+
+    arma::mat U, V, bad = G;
+    arma::vec s;
+    bad(3, 3) = arma::datum::nan;
+    report(!actionet::svd_small(bad, U, s, V), "svd_small reports NaN input");
+}
+
+// svd_lanczos on a matrix with diagonal d, z above the diagonal of column z.n_elem, and e after it.
+void check_svd_lanczos(const arma::vec& d, const arma::vec& z, const arma::vec& e, const std::string& name) {
+    const arma::uword n = d.n_elem, kept = z.n_elem;
+    arma::mat B = arma::diagmat(d);
+    for (arma::uword j = 0; j < kept; ++j) B(j, kept) = z(j);
+    for (arma::uword j = kept; j + 1 < n; ++j) B(j, j + 1) = e(j - kept);
+    arma::mat U, V;
+    arma::vec s;
+    const bool ok = actionet::svd_lanczos(B, kept, U, s, V);
+    const double scale = std::max(arma::abs(B).max(), std::numeric_limits<double>::min());
+    const double bound = 1e-14 * (10 + static_cast<double>(n));
+    const double rebuilt = arma::abs(U * arma::diagmat(s / scale) * V.t() - B / scale).max();
+    const double values = arma::abs(s / scale - arma::svd(arma::mat(B / scale))).max();
+    report(ok && orthonormality_error(U) < bound && orthonormality_error(V) < bound && rebuilt < bound &&
+               values < bound && s.is_sorted("descend"),
+           "svd_lanczos: " + name, "U " + num(orthonormality_error(U)) + ", V " + num(orthonormality_error(V)) +
+               ", B " + num(rebuilt) + ", s " + num(values));
+}
+
+void test_svd_lanczos() {
+    using arma::vec;
+    for (const arma::uword n : {1, 2, 3, 8, 37, 107, 207}) {
+        for (const arma::uword kept : {arma::uword(0), arma::uword(1), n / 2, n - 1}) {
+            if (kept >= n) continue;
+            const std::string name = std::to_string(n) + " columns, " + std::to_string(kept) + " kept";
+            const vec d = actionet::randNorm(n, 1, n), z = actionet::randNorm(kept, 1, 2), e = actionet::randNorm(n, 1, 3);
+            check_svd_lanczos(d, z, e, "random, " + name);
+            const vec decay = arma::exp(-0.3 * arma::regspace<vec>(0, static_cast<double>(n) - 1));
+            check_svd_lanczos(decay, 1e-3 * z, 0.1 * e % decay, "decreasing, " + name);
+            check_svd_lanczos(arma::reverse(decay), 1e-3 * z, 0.1 * e % decay, "increasing, " + name);
+        }
+    }
+    const vec d = actionet::randNorm(30, 1, 1), z = actionet::randNorm(20, 1, 2), e = actionet::randNorm(30, 1, 3);
+    const vec ones(30, arma::fill::ones), none(30, arma::fill::zeros);
+    vec holes = d;
+    holes(0) = holes(7) = holes(20) = holes(29) = 0.0;
+    check_svd_lanczos(holes, z, e, "zeros on the diagonal");
+    check_svd_lanczos(none, z, e, "a zero diagonal");
+    check_svd_lanczos(d, 0.0 * z, none, "diagonal");
+    check_svd_lanczos(none, 0.0 * z, none, "zero matrix");
+    check_svd_lanczos(ones, z, ones, "a repeated diagonal entry");
+    check_svd_lanczos(ones, 1e-9 * z, 1e-9 * ones, "a cluster of singular values");
+    check_svd_lanczos(1e-200 * d, 1e-200 * z, 1e-200 * e, "entries around 1e-200");
+    check_svd_lanczos(1e200 * d, 1e200 * z, 1e200 * e, "entries around 1e200");
+
+    arma::mat U, V, B = arma::diagmat(d);
+    vec s;
+    B(3, 20) = arma::datum::nan;
+    report(!actionet::svd_lanczos(B, 20, U, s, V), "svd_lanczos reports NaN input");
+}
+
+void test_gram_schmidt_basis() {
+    const arma::mat Y = actionet::randNorm(5000, 12, 11);
+    arma::mat Q = Y, H = Y;
+    const arma::mat R = actionet::gram_schmidt(Q);
+    actionet::orthonormalize(H);
+    report(orthonormality_error(Q) < 1e-13 && arma::abs(Q * R - Y).max() < 1e-12 && arma::abs(Q - H).max() < 1e-12,
+           "gram_schmidt equals CholeskyQR2 on a well-conditioned block",
+           num(orthonormality_error(Q)) + ", " + num(arma::abs(Q - H).max()));
+
+    arma::mat Qi = with_singular_values(300, arma::logspace<arma::vec>(0, -10, 12), 31);
+    actionet::gram_schmidt(Qi);
+    report(orthonormality_error(Qi) < 1e-13, "gram_schmidt: condition number 1e10", num(orthonormality_error(Qi)));
+
+    arma::mat D = Y.head_cols(4);
+    D.col(1) = 2.0 * D.col(0);
+    D.col(3).zeros();
+    arma::mat Qd = D;
+    const arma::mat Rd = actionet::gram_schmidt(Qd);
+    report(arma::norm(Qd.col(1)) == 0.0 && arma::norm(Qd.col(3)) == 0.0 && arma::abs(Qd * Rd - D).max() < 1e-12,
+           "gram_schmidt: dependent and zero columns become zero");
+
+    // The left singular vectors, up to sign, without the dependent directions.
+    const arma::vec s = {5.0, 3.0, 2.0, 1.0, 1e-3, 1e-13, 0.0};
+    const arma::mat X = with_singular_values(700, s, 8);
+    arma::mat U, V;
+    arma::vec sx;
+    arma::svd_econ(U, sx, V, X, "left");
+    const arma::mat basis = actionet::orthonormal_basis(X);
+    double diff = basis.n_cols == 5 ? 0.0 : 1.0;
+    for (arma::uword i = 0; i < std::min<arma::uword>(5, basis.n_cols); ++i) {
+        const double sign = arma::dot(basis.col(i), U.col(i)) < 0.0 ? -1.0 : 1.0;
+        diff = std::max(diff, arma::abs(sign * basis.col(i) - U.col(i)).max());
+    }
+    report(diff < 1e-10 && orthonormality_error(basis) < 1e-13, "orthonormal_basis: leading left singular vectors", num(diff));
+
+    // More columns than rows, as with more batches than genes.
+    const arma::mat wide = actionet::orthonormal_basis(actionet::randNorm(20, 33, 5));
+    report(wide.n_cols == 20 && orthonormality_error(wide) < 1e-12, "orthonormal_basis: 20 x 33 has rank 20",
+           std::to_string(wide.n_cols) + ", " + num(orthonormality_error(wide)));
+    report(actionet::orthonormal_basis(arma::mat(9, 3, arma::fill::zeros)).n_cols == 0, "orthonormal_basis of zeros is empty");
+
+    arma::mat bad = Y;
+    bad(7, 7) = arma::datum::inf;
+    bool threw = false;
+    try {
+        actionet::orthonormal_basis(bad);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    report(threw, "orthonormal_basis rejects infinite input");
 }
 
 bool is_oriented(const arma::mat& U, const arma::mat& V) {
@@ -526,6 +669,9 @@ int main() {
     test_rand_norm_fill_order_and_seeds();
     test_orthonormalize_well_conditioned();
     test_orthonormalize_fallback();
+    test_svd_small();
+    test_svd_lanczos();
+    test_gram_schmidt_basis();
     test_orient_svd();
     test_perturbed_svd_orientation();
     test_halko_driver();

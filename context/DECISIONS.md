@@ -209,9 +209,30 @@ This document records **deliberate architectural and operational decisions** for
 - `orthogonalize(S, reduction, Z_raw, svd_alg, max_it, seed)` replaces `orthogonalizeBatchEffect_Operator`, `orthogonalizeBatchEffect_Labels` and `orthogonalizeBasal_Operator`. The caller forms the gene-space directions `Z_raw`.
 - `MatrixOperator::rmatmat_indicator(labels, n_levels, Y)` computes `S' D` for one-hot designs given as labels. The base class forms the one-hot matrix; `SparseMatrixOperator` and `BackedSparseMatrixOperator` add their entries up directly, with the same bits as the one-hot product.
 - The columns a correction appends to `A` and `B` are the left singular vectors of the projected `Z_raw`, with fixed signs. They no longer depend on rounding (T3 for those columns, approved by the user; also in the functions R calls).
-- The sparse kernels use at most one thread per 16384 multiply-adds (`ExecutionPolicy::work_per_thread` overrides it). Results do not depend on the thread count.
+- The sparse kernels run small products on fewer threads. Results do not depend on the thread count. (The rule changed with D22, below.)
 
 **Related:** `../../../context/DECISIONS.md`, "Batch correction"; `../../../plans/core_cleanup/P7_batch_correction_imputation.md`; `docs/batch_orthogonalization_algorithm.md`; `tests/test_kernel_correction.cpp`, `tests/test_sparse_kernels.cpp`.
+
+### IRLB runs in one thread pool (D22, 2026-12-28)
+
+**Decision:**
+
+- Everything IRLB does between two products runs where the products run. `MatrixOperator::products_use_blas()` tells which: true for `DenseMatrixOperator`, false for sparse and backed operators, forwarded by `RightFilteredOperator`.
+- For sparse and backed operators the vector operations are `kernels/dense_kernels.hpp`, on the OpenMP team. Sums over rows use fixed blocks of 1024 rows, added in block order, so IRLB's result is bitwise the same for every thread count. Dense operators keep BLAS and LAPACK.
+- `gemm_small` calls `cblas_dgemm` on the team for tiles of 64 x 48 x 64. OpenBLAS runs products up to 2^18 multiply-adds on the calling thread, so its pool stays asleep.
+- LAPACK's SVD of the projected matrix can wake that pool, and its bits depend on the thread count. `svd_lanczos` replaces it: plane rotations to bidiagonal form, implicit QR, and all rotations applied by rows on the team. `svd_small` (one-sided Jacobi) and `gram_schmidt` do the same for the few columns of a correction's basis.
+- A kernel uses the calling thread or the whole team, never a part of it: libgomp needs 2.3 ms to go from 48 to 24 threads, and 7 us to start a region with the same team. The limit is `ExecutionPolicy::min_parallel_work` (was `work_per_thread`); 0 means the kernel's default, 32768 multiply-adds for sparse and 131072 for dense kernels.
+
+**Rationale:** OpenBLAS with pthreads keeps its threads polling for about 0.2 s after each threaded call, next to an OpenMP team that also waits actively. With 48 threads a correction of 1,000 cells took 4 s instead of 0.05 s. The runtime BLAS-thread guard stays rejected ("BLAS policy for ACTION").
+
+**Effect:** T1 for every IRLB result on sparse or backed input, with the same number of products and restarts. Dense input is unchanged. R follow-ups are in `TODO.md`.
+
+**Limits:**
+
+- Work outside IRLB still uses BLAS. In R with MKL, the sparse batch correction with a design matrix differs by about 1e-13 between 3 and 16 threads; the kernel reduction does not.
+- On one thread, 100-200 components can be slower than with BLAS and LAPACK (11% for 2,000 x 1,000 at 100, 32% for 5,000 x 2,000 at 200).
+
+**Related:** `tests/test_dense_kernels.cpp`, `tests/test_decomp_utils.cpp`; `../../../plans/core_cleanup/RESULTS.md` (D22).
 
 ---
 

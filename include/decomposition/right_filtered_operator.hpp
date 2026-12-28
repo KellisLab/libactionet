@@ -3,6 +3,7 @@
 #define ACTIONET_RIGHT_FILTERED_OPERATOR_HPP
 
 #include "decomposition/matrix_operator.hpp"
+#include "kernels/dense_kernels.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -32,23 +33,39 @@ namespace actionet {
 
         arma::uword rows() const override { return S_->rows(); }
         arma::uword cols() const override { return S_->cols(); }
+        bool products_use_blas() const override { return S_->products_use_blas(); }
 
         void matvec(const arma::vec& x, arma::vec& y) const override {
             if (A_.n_cols == 0) {
                 S_->matvec(x, y);
                 return;
             }
-            const arma::vec coef = A_.t() * x;
-            const arma::vec filtered = x + C_ * coef;
+            if (products_use_blas()) {
+                const arma::vec coef = A_.t() * x;
+                const arma::vec filtered = x + C_ * coef;
+                S_->matvec(filtered, y);
+                return;
+            }
+            arma::vec coef(A_.n_cols, arma::fill::none);
+            kernels::gemv_t(A_, x.memptr(), coef.memptr());
+            arma::vec filtered = x;
+            kernels::gemv_add(C_, coef.memptr(), filtered.memptr());
             S_->matvec(filtered, y);
         }
 
         void rmatvec(const arma::vec& x, arma::vec& y) const override {
             S_->rmatvec(x, y);
-            if (A_.n_cols != 0) {
+            if (A_.n_cols == 0) {
+                return;
+            }
+            if (products_use_blas()) {
                 const arma::vec coef = C_.t() * y;
                 y += A_ * coef;
+                return;
             }
+            arma::vec coef(C_.n_cols, arma::fill::none);
+            kernels::gemv_t(C_, y.memptr(), coef.memptr());
+            kernels::gemv_add(A_, coef.memptr(), y.memptr());
         }
 
         void matmat(const arma::mat& X, arma::mat& Y) const override {

@@ -47,9 +47,8 @@ inline void prefetch(const void* p) {
 #endif
 }
 
-// Multiply-adds (or additions) worth one more thread.  A team that is larger than its work
-// spends the call waking up and then spins against the BLAS threads of the caller.
-constexpr int64_t kWorkPerThread = 16384;
+// Multiply-adds (or additions) below which waking the team costs more than it saves.
+constexpr int64_t kMinParallelWork = 32768;
 
 // Outputs between cancellation points in the same-format gather.
 constexpr int64_t kCancelEvery = 1024;
@@ -466,8 +465,8 @@ struct Typed {
                     const ExecutionPolicy& pol) {
         const Compressed<I, Val> a = compressed<I, Val>(A);
         const int64_t work = (A.nnz + a.n_outer) * rhs.work_per_entry();
-        const int64_t grain = pol.work_per_thread > 0 ? pol.work_per_thread : kWorkPerThread;
-        const ExecutionPolicy team = actionet::detail::capped_policy_(pol, work / grain);
+        ExecutionPolicy team = pol;
+        if (work < (pol.min_parallel_work > 0 ? pol.min_parallel_work : kMinParallelWork)) team.n_threads = 1;
         if (same_format) {
             outer_gather(a, rhs, out, team);
         } else {

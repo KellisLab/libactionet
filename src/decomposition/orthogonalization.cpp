@@ -3,6 +3,7 @@
 #include "decomposition/matrix_operator.hpp"
 #include "decomposition/right_filtered_operator.hpp"
 #include "decomposition/svd_main.hpp"
+#include "kernels/dense_kernels.hpp"
 #include "utils_internal/utils_decomp.hpp"
 #include <algorithm>
 #include <cmath>
@@ -109,18 +110,20 @@ namespace {
     // they are the same up to rounding for every platform and storage of the data.
     arma::mat correction_basis_(const arma::mat& Z_raw, const arma::mat& prior) {
         const double ref_norm = actionet::max_column_norm(Z_raw);
+        arma::vec t(prior.n_cols);
+        const auto remove_prior = [&](arma::mat& Z) {
+            for (arma::uword j = 0; j < Z.n_cols; ++j) {
+                actionet::kernels::project_out(prior, Z.colptr(j), t.memptr());
+            }
+        };
         arma::mat Z = Z_raw;
-        for (int pass = 0; pass < 2; ++pass) {
-            Z -= prior * (prior.t() * Z);
-        }
+        remove_prior(Z);
+        remove_prior(Z);
         Z = actionet::orthonormal_basis(Z, ref_norm);
-        if (Z.n_cols == 0) {
-            return Z;
-        }
-        Z -= prior * (prior.t() * Z);
-        // Z is orthonormal up to rounding. orthonormalize() stays next to it, while an SVD, whose
+        remove_prior(Z);
+        // Z is orthonormal up to rounding. Gram-Schmidt stays next to it, while an SVD, whose
         // singular values would all be 1, returns an arbitrary rotation.
-        actionet::orthonormalize(Z);
+        actionet::gram_schmidt(Z);
         orient_columns_(Z);
         return Z;
     }
@@ -152,6 +155,13 @@ namespace {
         }
         FLUSH;
         return Z;
+    }
+
+    // A x, without waking the threads of BLAS before the solve (kernels/dense_kernels.hpp).
+    arma::vec times_(const arma::mat& A, const arma::vec& x) {
+        arma::vec y(A.n_rows, arma::fill::zeros);
+        actionet::kernels::gemv_add(A, x.memptr(), y.memptr());
+        return y;
     }
 
     // The stored B must equal S * historyFilter(A); otherwise the reduction was computed from
@@ -257,8 +267,8 @@ namespace actionet {
         if (q == 0) {
             if (p > 0) {
                 arma::vec expected(S.rows());
-                S.matvec(C_prior * w, expected);
-                check_history_(expected, reduction.B * w);
+                S.matvec(times_(C_prior, w), expected);
+                check_history_(expected, times_(reduction.B, w));
             }
             KernelReductionResult unchanged = reduction;
             unchanged.svd_diagnostics = {};
@@ -269,8 +279,8 @@ namespace actionet {
         arma::mat B_new;
         if (p > 0) {
             arma::mat projected;
-            S.matmat(arma::join_rows(Z, C_prior * w), projected);
-            check_history_(projected.col(q), reduction.B * w);
+            S.matmat(arma::join_rows(Z, times_(C_prior, w)), projected);
+            check_history_(projected.col(q), times_(reduction.B, w));
             projected.shed_col(q);
             B_new = -projected;
         } else {

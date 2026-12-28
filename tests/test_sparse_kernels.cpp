@@ -10,7 +10,7 @@
 //   - float32 values: rtol 1e-5 against the float64 data (and bitwise against
 //     Armadillo on the float32 values widened to float64, outside T2).
 // Every kernel must also be bitwise identical for n_threads 1, 2, 7 and 16, with full teams
-// (work_per_thread = 1) also for small matrices, and with the default team size.
+// (min_parallel_work = 1) also for small matrices, and with the default rule.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_sparse_kernels
 
@@ -86,7 +86,7 @@ double rel_err(const arma::mat& a, const arma::mat& b) {
 ExecutionPolicy threads(int n) {
     ExecutionPolicy pol;
     pol.n_threads = n;
-    if (n > 0) pol.work_per_thread = 1;
+    if (n > 0) pol.min_parallel_work = 1;
     return pol;
 }
 

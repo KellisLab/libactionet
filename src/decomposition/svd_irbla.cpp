@@ -2,8 +2,8 @@
 // IRLB implementation.
 #include "decomposition/svd_irbla.hpp"
 #include "core/parallel.hpp"
+#include "kernels/dense_kernels.hpp"
 #include "utils_internal/utils_decomp.hpp"
-#include "blas_deps.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,21 +11,11 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace actionet {
 namespace {
-
-// BLAS-based orthogonalization: Y -= X * (X' * Y), using scratch buffer T of size xn*yn.
-void irlb_orthog(double *X, double *Y, double *T, int xm, int xn, int yn) {
-    double a = 1, b = 1;
-    int inc = 1;
-    std::memset(T, 0, static_cast<size_t>(xn) * yn * sizeof(double));
-    cblas_dgemv(CblasColMajor, CblasTrans, xm, xn, a, X, xm, Y, inc, b, T, inc);
-    a = -1.0;
-    b = 1.0;
-    cblas_dgemv(CblasColMajor, CblasNoTrans, xm, xn, a, X, xm, T, inc, b, Y, inc);
-}
 
 // Convergence test for the IRLB outer iteration.
 void irlb_convtests(int Bsz, int n, double tol, double svtol, double Smax,
@@ -90,11 +80,12 @@ constexpr double kInvariantResidualRelTol = 1e-12;
 //     inputs so both dimensions fit in `INT_MAX`; this is enforced by the
 //     public overload below via `check_svd_axis_dimensions`.
 //   - Sparse `nnz > INT32_MAX` is fully supported: the sparse products run on the
-//     64-bit-clean kernels of `kernels/sparse_kernels.hpp`. The CBLAS calls
-//     inside this routine operate on the (dim+7)-column sketches and take
-//     only per-axis sizes and leading dimensions, so they stay inside the
-//     32-bit BLAS API. Sketch buffer sizes (`m * work`, `n * work`) and column
-//     offsets are computed in 64-bit.
+//     64-bit-clean kernels of `kernels/sparse_kernels.hpp`. Basis buffer sizes
+//     (`m * work`, `n * work`) and column offsets are computed in 64-bit.
+//
+// Threads: the vector operations run where the products of A run (`kernels/dense_kernels.hpp`).
+// With an operator on the OpenMP team, nothing here wakes the threads of a BLAS library, and the
+// result does not depend on the thread count.
 SVDResult svdIRLB_core(int m, int n, int dim, int iters,
                        int seed, bool verbose,
                        const MatrixOperator& A) {
@@ -122,6 +113,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
     check_irlb_workspace(m, n, work);
 
     std::int64_t n_matvec = 0;
+    const auto engine = A.products_use_blas() ? kernels::Engine::Blas : kernels::Engine::Team;
     const auto apply = [&](char transpose, const double* x, double* out) {
         cancellation_point();
         ++n_matvec;
@@ -135,7 +127,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
     const size_t m_work = static_cast<size_t>(m) * work;
     const size_t n_work = static_cast<size_t>(n) * work;
     const size_t work_sq = static_cast<size_t>(work) * work;
-    // irlb_orthog's scratch: one entry per basis column.
+    // project_out's scratch: one entry per basis column.
     const size_t lwork = static_cast<size_t>(work);
 
     std::vector<double> V_buf(n_work);
@@ -169,126 +161,93 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
     arma::vec BSvec(BS, work, false);
     arma::mat BVmat(BV, work, work, false);
 
-    double d, S, R, R_F, SS;
-    double* x;
+    double S = 0, R_F = 0;
+    // Norm of F, the residual of the last step.
+    double F_norm = 0;
     int jj, kk;
     int converged = 0;
     int j, k = 0;
     int iter = 0;
     double Smax = 0;
 
+    // Column c of a basis, and its first c columns.
+    const auto V_col = [&](int c) { return V + c * n_stride; };
+    const auto W_col = [&](int c) { return W + c * m_stride; };
+    const auto V_first = [&](int c) { return kernels::ColumnMajor(V, n, c); };
+    const auto W_first = [&](int c) { return kernels::ColumnMajor(W, m, c); };
+
     std::memset(B, 0, work_sq * sizeof(double));
     std::memset(svratio, 0, work * sizeof(double));
 
-    double alpha = 1, beta = 0;
-    int inc = 1;
-
-    std::mt19937_64 engine(seed);
-    fill_standard_normal(V, n, engine);
+    std::mt19937_64 rng(seed);
+    fill_standard_normal(V, n, rng);
 
     /* Main iteration */
     while (iter < iters) {
         j = 0;
 
-        if (iter == 0) {
-            d = cblas_dnrm2(n, V, inc);
-            d = 1 / d;
-            cblas_dscal(n, d, V, inc);
-        }
+        if (iter == 0)
+            kernels::scaled_copy(V, n, 1.0 / kernels::norm2(V, n, engine), V, engine);
         else
             j = k;
 
-        x = V + j * n_stride;
-        apply('n', x, W + j * m_stride);
-
-        if (iter > 0)
-            irlb_orthog(W, W + j * m_stride, T, m, j, 1);
-
-        S = cblas_dnrm2(m, W + j * m_stride, inc);
+        apply('n', V_col(j), W_col(j));
+        S = kernels::project_out(W_first(j), W_col(j), T, 0.0, nullptr, engine);
         b_max = std::max(b_max, S);
         if (is_breakdown(S)) {
-            fill_standard_normal(W + j * m_stride, m, engine);
-            if (j > 0)
-                irlb_orthog(W, W + j * m_stride, T, m, j, 1);
-            S = cblas_dnrm2(m, W + j * m_stride, inc);
-            SS = 1.0 / S;
-            cblas_dscal(m, SS, W + j * m_stride, inc);
+            fill_standard_normal(W_col(j), m, rng);
+            const double norm = kernels::project_out(W_first(j), W_col(j), T, 0.0, nullptr, engine);
+            kernels::scaled_copy(W_col(j), m, 1.0 / norm, W_col(j), engine);
             S = 0;
         } else {
-            SS = 1.0 / S;
-            cblas_dscal(m, SS, W + j * m_stride, inc);
+            kernels::scaled_copy(W_col(j), m, 1.0 / S, W_col(j), engine);
         }
 
         /* The Lanczos process */
         while (j < work) {
-            apply('t', W + j * m_stride, F);
-
-            SS = -S;
-            cblas_daxpy(n, SS, V + j * n_stride, inc, F, inc);
-            irlb_orthog(V, F, T, n, j + 1, 1);
+            apply('t', W_col(j), F);
+            F_norm = kernels::project_out(V_first(j + 1), F, T, -S, V_col(j), engine);
+            B[j * work_stride + j] = S;
 
             if (j + 1 < work) {
-                R_F = cblas_dnrm2(n, F, inc);
-                R = 1.0 / R_F;
+                R_F = F_norm;
                 b_max = std::max(b_max, R_F);
 
+                double norm = R_F;
                 if (is_breakdown(R_F)) {
-                    fill_standard_normal(F, n, engine);
-
-                    irlb_orthog(V, F, T, n, j + 1, 1);
-                    R_F = cblas_dnrm2(n, F, inc);
-                    R = 1.0 / R_F;
+                    fill_standard_normal(F, n, rng);
+                    norm = kernels::project_out(V_first(j + 1), F, T, 0.0, nullptr, engine);
                     R_F = 0;
                 }
 
-                std::memmove(V + (j + 1) * n_stride, F, n * sizeof(double));
-                cblas_dscal(n, R, V + (j + 1) * n_stride, inc);
-                B[j * work_stride + j] = S;
+                kernels::scaled_copy(F, n, 1.0 / norm, V_col(j + 1), engine);
                 B[(j + 1) * work_stride + j] = R_F;
 
-                x = V + (j + 1) * n_stride;
-                apply('n', x, W + (j + 1) * m_stride);
-
-                R = -R_F;
-                cblas_daxpy(m, R, W + j * m_stride, inc, W + (j + 1) * m_stride, inc);
-
-                irlb_orthog(W, W + (j + 1) * m_stride, T, m, j + 1, 1);
-                S = cblas_dnrm2(m, W + (j + 1) * m_stride, inc);
-                SS = 1.0 / S;
+                apply('n', V_col(j + 1), W_col(j + 1));
+                S = kernels::project_out(W_first(j + 1), W_col(j + 1), T, -R_F, W_col(j), engine);
                 b_max = std::max(b_max, S);
 
+                norm = S;
                 if (is_breakdown(S)) {
-                    fill_standard_normal(W + (j + 1) * m_stride, m, engine);
-
-                    irlb_orthog(W, W + (j + 1) * m_stride, T, m, j + 1, 1);
-                    S = cblas_dnrm2(m, W + (j + 1) * m_stride, inc);
-                    SS = 1.0 / S;
-                    cblas_dscal(m, SS, W + (j + 1) * m_stride, inc);
+                    fill_standard_normal(W_col(j + 1), m, rng);
+                    norm = kernels::project_out(W_first(j + 1), W_col(j + 1), T, 0.0, nullptr, engine);
                     S = 0;
                 }
-                else
-                    cblas_dscal(m, SS, W + (j + 1) * m_stride, inc);
-            }
-            else {
-                B[j * work_stride + j] = S;
+                kernels::scaled_copy(W_col(j + 1), m, 1.0 / norm, W_col(j + 1), engine);
             }
 
             j++;
         }
 
-        if (!arma::svd(BUmat, BSvec, BVmat, tmp, "dc")) {
+        const bool ok = engine == kernels::Engine::Blas ? arma::svd(BUmat, BSvec, BVmat, tmp, "dc")
+                                                        : svd_lanczos(tmp, iter == 0 ? 0 : k, BUmat, BSvec, BVmat);
+        if (!ok) {
             throw std::runtime_error("IRLB: small SVD failed at restart " + std::to_string(iter));
         }
-        BVmat = arma::trans(BVmat);
 
-        R_F = cblas_dnrm2(n, F, inc);
-        const double residual_norm = R_F;
-        if (is_breakdown(R_F)) {
-            R_F = 0;
-        } else {
-            R = 1.0 / R_F;
-            cblas_dscal(n, R, F, inc);
-        }
+        R_F = is_breakdown(F_norm) ? 0.0 : F_norm;
+        if (R_F != 0.0)
+            kernels::scaled_copy(F, n, 1.0 / R_F, F, engine);
 
         for (jj = 0; jj < j; ++jj) {
             if (BS[jj] > Smax)
@@ -306,7 +265,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
         // dim Ritz vectors costs accuracy on real data and time on flat spectra.
         if (k > dim)
             k = dim;
-        if (residual_norm <= kInvariantResidualRelTol * Smax)
+        if (F_norm <= kInvariantResidualRelTol * Smax)
             converged = 1;
         // The results are assembled from the live basis, so the last permitted iteration
         // must not restart.
@@ -317,11 +276,10 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
         for (jj = 0; jj < j; ++jj)
             svratio[jj] = BS[jj];
 
-        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasTrans, n, k, j, alpha, V, n,
-                    BV, work, beta, V1, n);
-
-        std::memmove(V, V1, static_cast<size_t>(n) * k * sizeof(double));
-        std::memmove(V + k * n_stride, F, n * sizeof(double));
+        // The leading k Ritz vectors replace the basis; the columns after them are refilled.
+        kernels::gemm_small(V_first(work), BVmat.head_cols(k), V1, engine);
+        std::swap(V, V1);
+        std::copy_n(F, n, V_col(k));
 
         std::memset(B, 0, work_sq * sizeof(double));
         for (jj = 0; jj < k; ++jj) {
@@ -329,10 +287,8 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
             B[k * work_stride + jj] = res[jj];
         }
 
-        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, k, j, alpha, W, m,
-                    BU, work, beta, U1, m);
-
-        std::memmove(W, U1, static_cast<size_t>(m) * k * sizeof(double));
+        kernels::gemm_small(W_first(work), BUmat.head_cols(k), U1, engine);
+        std::swap(W, U1);
         iter++;
     }
 
@@ -341,10 +297,8 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
     out.sigma = arma::vec(BS, dim);
     out.U.set_size(m, dim);
     out.V.set_size(n, dim);
-    cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, dim, work, alpha, W,
-                m, BU, work, beta, out.U.memptr(), m);
-    cblas_dgemm(CblasColMajor, CblasNoTrans, CblasTrans, n, dim, work, alpha, V,
-                n, BV, work, beta, out.V.memptr(), n);
+    kernels::gemm_small(W_first(work), BUmat.head_cols(dim), out.U.memptr(), engine);
+    kernels::gemm_small(V_first(work), BVmat.head_cols(dim), out.V.memptr(), engine);
 
     out.diagnostics.converged = (converged == 1);
     out.diagnostics.n_restarts = iter;

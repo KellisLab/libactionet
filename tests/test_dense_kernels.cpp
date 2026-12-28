@@ -1,0 +1,213 @@
+// Kernels for tall, narrow matrices (kernels/dense_kernels.hpp), against Armadillo.
+//
+// Engine::Team must also be bitwise identical for every thread count, with full teams
+// (min_parallel_work = 1) and with the default rule. IRLB is built on these kernels, so its
+// result on sparse input must be bitwise identical for every thread count too.
+//
+// Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_dense_kernels
+
+#include "decomposition/matrix_operator.hpp"
+#include "decomposition/right_filtered_operator.hpp"
+#include "decomposition/svd_irbla.hpp"
+#include "kernels/dense_kernels.hpp"
+#include "utils_internal/utils_decomp.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include <omp.h>
+
+namespace {
+
+namespace kn = actionet::kernels;
+using kn::Engine;
+
+int g_tests_run = 0;
+int g_tests_failed = 0;
+
+void report(bool ok, const std::string& name, const std::string& details = "") {
+    ++g_tests_run;
+    if (!ok) ++g_tests_failed;
+    std::fprintf(stderr, "  %s  %s%s\n", ok ? "PASS" : "FAIL", name.c_str(),
+                 ok || details.empty() ? "" : ("  [" + details + "]").c_str());
+}
+
+std::string num(double x) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.3e", x);
+    return buf;
+}
+
+double max_abs(const arma::mat& X) { return X.is_empty() ? 0.0 : arma::abs(X).max(); }
+
+bool bitwise(const arma::mat& a, const arma::mat& b) {
+    return arma::size(a) == arma::size(b) &&
+           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+}
+
+// 0: the default rule. Otherwise a team of n for every operation.
+actionet::ExecutionPolicy threads(int n) {
+    actionet::ExecutionPolicy pol;
+    pol.n_threads = n;
+    if (n > 0) pol.min_parallel_work = 1;
+    return pol;
+}
+const int kThreadCounts[] = {0, 1, 2, 7, 16};
+
+// f(out, engine, policy) must be close to want, and the same bits on every team.
+void check(const std::string& name, const arma::mat& want, double tol,
+           const std::function<void(arma::mat&, Engine, const actionet::ExecutionPolicy&)>& f, bool blas = true) {
+    arma::mat first;
+    bool same = true;
+    for (const int t : kThreadCounts) {
+        arma::mat out;
+        f(out, Engine::Team, threads(t));
+        if (t == 0) first = out;
+        same = same && bitwise(out, first);
+    }
+    double err = max_abs(first - want);
+    if (blas) {
+        arma::mat out;
+        f(out, Engine::Blas, {});
+        err = std::max(err, max_abs(out - want));
+    }
+    report(same && err <= tol, name, same ? num(err) : "depends on the thread count");
+}
+
+void test_kernels() {
+    // Below, at and above one block of 1024 rows, and several blocks.
+    for (const arma::uword m : {arma::uword(1), arma::uword(5), arma::uword(1023), arma::uword(1024), arma::uword(1025),
+                                arma::uword(20001)}) {
+        for (const arma::uword k : {arma::uword(0), arma::uword(1), arma::uword(3), arma::uword(4), arma::uword(37)}) {
+            const std::string shape = std::to_string(m) + " x " + std::to_string(k);
+            const arma::mat A = actionet::randNorm(m, k, 1 + m + k);
+            const arma::vec y = actionet::randNorm(m, 1, 2), x = actionet::randNorm(k, 1, 3), v = actionet::randNorm(m, 1, 4);
+            const arma::mat W = actionet::randNorm(k, 5, 5);
+            const double tol = 1e-13 * static_cast<double>(m + k + 1);
+
+            check("gemv_add " + shape, y + A * x, tol, [&](arma::mat& out, Engine, const auto& pol) {
+                out = y;
+                kn::gemv_add(A, x.memptr(), out.memptr(), pol);
+            }, false);
+            check("gemv_t " + shape, A.t() * y, tol, [&](arma::mat& out, Engine, const auto& pol) {
+                out.set_size(k, 1);
+                kn::gemv_t(A, y.memptr(), out.memptr(), pol);
+            }, false);
+            check("gemm_small " + shape, k == 0 ? arma::mat(m, 5, arma::fill::zeros) : arma::mat(A * W), tol,
+                  [&](arma::mat& out, Engine engine, const auto& pol) {
+                      out.set_size(m, 5);
+                      kn::gemm_small(A, W, out.memptr(), engine, pol);
+                  }, k > 0);
+            check("norm2, scaled_copy " + shape, arma::join_cols(arma::vec{arma::norm(y)}, -2.5 * y), tol,
+                  [&](arma::mat& out, Engine engine, const auto& pol) {
+                      out.set_size(m + 1, 1);
+                      out(0) = kn::norm2(y.memptr(), static_cast<std::int64_t>(m), engine, pol);
+                      kn::scaled_copy(y.memptr(), static_cast<std::int64_t>(m), -2.5, out.memptr() + 1, engine, pol);
+                  });
+            const arma::vec shifted = y + 0.75 * v;
+            const arma::vec t = A.t() * shifted;
+            const arma::vec rest = shifted - A * t;
+            check("project_out " + shape, arma::join_cols(arma::join_cols(arma::vec{arma::norm(rest)}, t), rest), 40 * tol * (1 + max_abs(t)),
+                  [&](arma::mat& out, Engine engine, const auto& pol) {
+                      out.set_size(1 + k + m, 1);
+                      std::copy_n(y.memptr(), m, out.memptr() + 1 + k);
+                      out(0) = kn::project_out(A, out.memptr() + 1 + k, out.memptr() + 1, 0.75, v.memptr(), engine, pol);
+                  });
+        }
+    }
+}
+
+void test_rotate_columns() {
+    for (const arma::uword m : {arma::uword(1), arma::uword(16), arma::uword(37), arma::uword(200)}) {
+        const arma::mat M = actionet::randNorm(m, 9, m);
+        const arma::vec angle = actionet::randNorm(50, 1, 2);
+        std::vector<kn::Rotation> rotations;
+        arma::mat want = M;
+        for (arma::uword i = 0; i < angle.n_elem; ++i) {
+            const arma::uword p = (5 * i) % 8;
+            const double c = std::cos(angle(i)), s = std::sin(angle(i));
+            rotations.push_back({static_cast<std::int64_t>(p), c, s});
+            want.cols(p, p + 1) = arma::mat(want.cols(p, p + 1) * arma::mat{{c, -s}, {s, c}});
+        }
+        check("rotate_columns, " + std::to_string(m) + " rows", want, 1e-13, [&](arma::mat& out, Engine, const auto& pol) {
+            out = M;
+            kn::rotate_columns(rotations, out, pol);
+        }, false);
+    }
+}
+
+void test_norm_range() {
+    const arma::vec y = actionet::randNorm(9000, 1, 7);
+    const double norm = arma::norm(y);
+    for (const double scale : {1e-300, 1e-170, 1e170, 1e300}) {
+        const arma::vec z = scale * y;
+        const double got = kn::norm2(z.memptr(), 9000);
+        report(std::abs(got / scale / norm - 1.0) < 1e-12, "norm2 of values around " + num(scale), num(got));
+    }
+    arma::vec bad(9000, arma::fill::zeros);
+    report(kn::norm2(bad.memptr(), 9000) == 0.0 && kn::norm2(bad.memptr(), 0) == 0.0, "norm2 of zeros and of nothing is 0");
+    bad(8000) = std::numeric_limits<double>::quiet_NaN();
+    report(std::isnan(kn::norm2(bad.memptr(), 9000)), "norm2 with a NaN is NaN");
+    bad(8000) = std::numeric_limits<double>::infinity();
+    report(!std::isfinite(kn::norm2(bad.memptr(), 9000)), "norm2 with an infinite value is not finite");
+}
+
+void test_irlb_thread_counts() {
+    // 9000 x 600: the vector operations need several blocks, and exceed the serial limit.
+    arma::sp_mat S = arma::sprandu<arma::sp_mat>(9000, 600, 0.05);
+    const arma::mat program = arma::abs(actionet::randNorm(9000, 3, 1)) * arma::abs(actionet::randNorm(3, 600, 2));
+    S = arma::sp_mat(S % program);
+    actionet::SparseMatrixOperator plain(S);
+    actionet::SparseMatrixOperator op(S);
+    op.cache_transpose();
+    const arma::mat A = actionet::orthonormal_basis(actionet::randNorm(600, 4, 9));
+    const actionet::RightFilteredOperator filtered(op, A, -A);
+    report(!op.products_use_blas() && !filtered.products_use_blas(), "sparse products run on the OpenMP team");
+
+    const int max_threads = omp_get_max_threads();
+    const auto solve = [&](const actionet::MatrixOperator& M, const std::string& name) {
+        actionet::SVDResult first;
+        bool same = true;
+        for (const int t : {1, 2, 5, 16}) {
+            omp_set_num_threads(t);
+            const actionet::SVDResult r = actionet::svdIRLB(M, 10, 1000, 0, false);
+            if (t == 1) first = r;
+            same = same && bitwise(r.U, first.U) && bitwise(r.V, first.V) && bitwise(r.sigma, first.sigma) &&
+                   r.diagnostics.n_matvec == first.diagnostics.n_matvec;
+        }
+        omp_set_num_threads(max_threads);
+        report(same, "IRLB, " + name + ": same bits for 1, 2, 5 and 16 threads");
+        return first;
+    };
+    const actionet::SVDResult r = solve(op, "sparse");
+    solve(filtered, "filtered sparse");
+
+    arma::vec exact = arma::svd(arma::mat(S));
+    report(max_abs(r.sigma / exact.head(10) - 1.0) < 1e-8 && r.diagnostics.converged, "IRLB, sparse: singular values",
+           num(max_abs(r.sigma / exact.head(10) - 1.0)));
+    const arma::mat D(S);
+    const actionet::DenseMatrixOperator dense(D);
+    report(dense.products_use_blas(), "dense products run in BLAS");
+    const actionet::SVDResult d = actionet::svdIRLB(dense, 10, 1000, 0, false);
+    report(max_abs(d.sigma / r.sigma - 1.0) < 1e-8 && max_abs(d.V - r.V) < 1e-5, "IRLB: dense and sparse agree",
+           num(max_abs(d.V - r.V)));
+}
+
+} // anonymous namespace
+
+int main() {
+    std::fprintf(stderr, "Running dense kernel tests\n");
+    arma::arma_rng::set_seed(1);
+    test_kernels();
+    test_rotate_columns();
+    test_norm_range();
+    test_irlb_thread_counts();
+    std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
+    return g_tests_failed == 0 ? 0 : 1;
+}

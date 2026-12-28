@@ -12,8 +12,10 @@
 // k >= 2 with k == (inner dimension of the product) / 100, outside an OpenMP
 // region.
 //
-// Small products use fewer threads than the policy allows: at most one per
-// ExecutionPolicy::work_per_thread multiply-adds (default 16384).
+// Products below ExecutionPolicy::min_parallel_work multiply-adds (default 32768) run on the
+// calling thread, larger ones on the whole team.  Sizes in between would cost more than they
+// save: libgomp ends and restarts threads when the team size changes between regions (2 ms from
+// 48 to 24 threads).
 //
 // Strategies:
 //   - same format (CSR A X, CSC A^T X): gather over the outer slices;

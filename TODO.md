@@ -73,6 +73,11 @@
   * The typed `orthogonalize*_Operator` and `orthogonalizeBatchEffect_Labels` are replaced by `orthogonalize`. No R wrapper calls them.
   * Verified in R (2026-12-27, macOS): `bfaf1e8` builds without warnings, testthat passes (94 expectations), kernel reductions and diffusion are identical.
 
+* `actionet-r` after bumping past D22 (IRLB threads, 2026-12-28; see `context/DECISIONS.md` "IRLB runs in one thread pool"):
+  * No code change is needed. Built against this core, testthat passes (94 expectations).
+  * Every IRLB result on sparse input changes in the last digits (about 1e-12 relative in `U`), so snapshots compared exactly need new values.
+  * Small reductions and corrections no longer need `OPENBLAS_NUM_THREADS=1` on machines with many threads.
+
 ## Secondary
 * Compile to Windows x86
 * Add formal test infrastructure (test/ directory)

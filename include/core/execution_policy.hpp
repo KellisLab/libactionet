@@ -22,7 +22,7 @@ struct ExecutionPolicy {
     size_t memory_budget_bytes = 0;  // 0 = kernel default
     const CancellationToken* cancel = nullptr;  // explicit token; wins over the thread-local bridge
     bool verbose = true;             // progress messages on stdout, in functions that print any
-    int64_t work_per_thread = 0;     // least work worth one more thread, in kernels that limit it; 0 = kernel default
+    int64_t min_parallel_work = 0;   // kernels run less work than this on the calling thread; 0 = kernel default
 
     // Threads for a new parallel region: 1 below any OpenMP region or inside an
     // OuterParallelRegionScope, otherwise n_threads resolved against cap
