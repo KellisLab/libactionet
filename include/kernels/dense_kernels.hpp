@@ -8,8 +8,8 @@
 // thread pool (OpenBLAS with pthreads), both pools wait actively on the same cores, and OpenBLAS's
 // threads keep polling for about 0.2 s after any threaded call.  On 48 hardware threads a small
 // solve then takes 100 times longer.  So everything between two products runs in one place:
-//   - Engine::Team (default): here, on the calling thread or on the whole OpenMP team.  gemm_small
-//     calls BLAS there, for products too small to wake OpenBLAS's threads;
+//   - Engine::Team (default): here, on the calling thread or on the OpenMP team, with pure C++
+//     SIMD loops (no BLAS calls);
 //   - Engine::Blas: in BLAS, for matrices whose products run there (dense ones).
 //
 // Engine::Team splits rows into fixed blocks and adds sums over rows in block order, so its results
@@ -46,8 +46,8 @@ void gemv_add(const ColumnMajor& A, const double* x, double* y, const ExecutionP
 // y = A' x
 void gemv_t(const ColumnMajor& A, const double* x, double* y, const ExecutionPolicy& pol = {});
 
-// Y = A W for a small A.cols x k matrix W.  Y is A.rows x k.
-void gemm_small(const ColumnMajor& A, const arma::mat& W, double* Y, Engine engine = Engine::Team,
+// Y = A W for a small A.cols x W.cols matrix W.  Y is A.rows x W.cols.
+void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, Engine engine = Engine::Team,
                 const ExecutionPolicy& pol = {});
 
 // Euclidean norm of the n values of x.

@@ -22,7 +22,9 @@ namespace actionet {
         arma::vec row_sum_sq(n, arma::fill::zeros);
         arma::vec row_max(n, arma::fill::zeros);
 
+        const CancellationScope scope(effective_token(pol));
         for (arma::uword col = 0; col < G.n_cols; ++col) {
+            if ((col & 1023) == 0) cancellation_point();
             for (arma::sp_mat::const_col_iterator it = G.begin_col(col);
                  it != G.end_col(col); ++it) {
                 const arma::uword row = it.row();
@@ -56,23 +58,27 @@ namespace actionet {
         // We compute this in-place over Obs to avoid separate Lambda,
         // Nu, Lambda_scaled, and logPvals_upper matrices.
         // -----------------------------------------------------------
-        const arma::rowvec p = arma::mean(scores, 0);
         const arma::uword n_labels = scores.n_cols;
-
-        const int threads_use = pol.resolved_threads(static_cast<int64_t>(n_labels));
-        #pragma omp parallel for num_threads(threads_use)
-        for (arma::uword j = 0; j < n_labels; ++j) {
-            const double pj = p(j);
-            for (arma::uword i = 0; i < n; ++i) {
-                double lambda = Obs(i, j) - row_sum(i) * pj;
-                if (lambda <= 0.0) {
-                    Obs(i, j) = 0.0;
-                } else {
-                    double nu = row_sum_sq(i) * pj;
-                    double denom = 2.0 * (nu + lambda * (row_max(i) / 3.0));
-                    Obs(i, j) = (denom > 0.0) ? (lambda * lambda) / denom : 0.0;
+        if (n > 0 && scores.n_rows > 0 && n_labels > 0) {
+            const arma::rowvec p = arma::mean(scores, 0);
+            ExecutionPolicy label_pol = pol;
+            label_pol.n_threads = pol.resolved_threads(static_cast<int64_t>(n_labels));
+            parallel_for_safe(0, static_cast<std::ptrdiff_t>(n_labels), label_pol, Schedule::Static(),
+                              [&](std::ptrdiff_t jj) {
+                const auto j = static_cast<arma::uword>(jj);
+                const double pj = p(j);
+                for (arma::uword i = 0; i < n; ++i) {
+                    if ((i & 4095) == 0) cancellation_point();
+                    double lambda = Obs(i, j) - row_sum(i) * pj;
+                    if (lambda <= 0.0) {
+                        Obs(i, j) = 0.0;
+                    } else {
+                        double nu = row_sum_sq(i) * pj;
+                        double denom = 2.0 * (nu + lambda * (row_max(i) / 3.0));
+                        Obs(i, j) = (denom > 0.0) ? (lambda * lambda) / denom : 0.0;
+                    }
                 }
-            }
+            });
         }
 
         return Obs;

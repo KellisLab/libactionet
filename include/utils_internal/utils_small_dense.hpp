@@ -10,6 +10,10 @@
 
 namespace actionet::utils_internal::small_dense {
 
+// Serial inline kernels for ACTION's outer OpenMP loop over archetype levels.
+// For team-parallel iterative solver kernels (IRLB, orthogonalization), see
+// include/kernels/dense_kernels.hpp.
+//
 // BLAS dispatch overhead and threaded-BLAS coordination dominate ACTION's
 // high-frequency skinny products.  Keep those products inside the outer
 // OpenMP decomposition; general dense matrices still use the configured BLAS.

@@ -466,7 +466,17 @@ struct Typed {
         const Compressed<I, Val> a = compressed<I, Val>(A);
         const int64_t work = (A.nnz + a.n_outer) * rhs.work_per_entry();
         ExecutionPolicy team = pol;
-        if (work < (pol.min_parallel_work > 0 ? pol.min_parallel_work : kMinParallelWork)) team.n_threads = 1;
+        const int64_t min_work = pol.min_parallel_work > 0 ? pol.min_parallel_work : kMinParallelWork;
+        if (work < min_work) {
+            team.n_threads = 1;
+        }
+#if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+        else if (pol.min_parallel_work == 0) {
+            const int resolved = pol.resolved_threads();
+            const int64_t scaled = std::max<int64_t>(1, work / 16384);
+            team.n_threads = static_cast<int>(std::min<int64_t>(resolved, scaled));
+        }
+#endif
         if (same_format) {
             outer_gather(a, rhs, out, team);
         } else {

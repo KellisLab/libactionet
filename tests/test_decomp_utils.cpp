@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -177,18 +178,36 @@ void test_orthonormalize_fallback() {
     report(threw, "orthonormalize rejects more columns than rows");
 }
 
+// Elementwise division avoiding 1.0 / scale overflow for subnormal scales.
+template <typename MatT>
+MatT scale_down(const MatT& M, double scale) {
+    MatT out = M;
+    for (arma::uword i = 0; i < out.n_elem; ++i) out[i] /= scale;
+    return out;
+}
+
+bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
+    return arma::size(a) == arma::size(b) &&
+           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+}
+
 // A = U diag(s) V' with orthogonal U and V, and the singular values of LAPACK.
-void check_svd_small(const arma::mat& A, const std::string& name) {
+void check_svd_small(const arma::mat& A, const std::string& name, double custom_tol = 0.0) {
     arma::mat U, V;
     arma::vec s;
     const bool ok = actionet::svd_small(A, U, s, V);
-    const double scale = A.is_empty() ? 1.0 : std::max(arma::abs(A).max(), std::numeric_limits<double>::min());
+    const double raw_scale = A.is_empty() ? 0.0 : arma::abs(A).max();
+    const double scale = raw_scale > 0.0 ? raw_scale : 1.0;
     const double n = static_cast<double>(std::max<arma::uword>(A.n_cols, 1));
-    const arma::vec exact = arma::svd(arma::mat(A / scale));
-    const double rebuilt = arma::abs(U * arma::diagmat(s / scale) * V.t() - A / scale).max();
-    const double values = arma::abs(s / scale - exact).max();
-    report(ok && orthonormality_error(U) < 1e-14 * (10 + n) && orthonormality_error(V) < 1e-14 * (10 + n) &&
-               rebuilt < 1e-14 * n * n && values < 1e-14 * n * n && s.is_sorted("descend"),
+    const arma::mat A_scaled = scale_down(A, scale);
+    const arma::vec s_scaled = scale_down(s, scale);
+    const arma::vec exact = arma::svd(A_scaled);
+    const double rebuilt = arma::abs(U * arma::diagmat(s_scaled) * V.t() - A_scaled).max();
+    const double values = arma::abs(s_scaled - exact).max();
+    const double orth_bound = 1e-14 * (10 + n);
+    const double val_bound = custom_tol > 0.0 ? custom_tol : 1e-14 * n * n;
+    report(ok && s.is_finite() && orthonormality_error(U) < orth_bound && orthonormality_error(V) < orth_bound &&
+               rebuilt < val_bound && values < val_bound && s.is_sorted("descend"),
            "svd_small: " + name, "U " + num(orthonormality_error(U)) + ", V " + num(orthonormality_error(V)) +
                ", A " + num(rebuilt) + ", s " + num(values));
 }
@@ -205,19 +224,55 @@ void test_svd_small() {
     check_svd_small(with_singular_values(12, arma::logspace<arma::vec>(0, -18, 12), 4), "singular values 1 to 1e-18");
     check_svd_small(1e-200 * G, "entries around 1e-200");
     check_svd_small(1e200 * G, "entries around 1e200");
+    check_svd_small(1e-310 * G, "entries around 1e-310", 1e-11);
+    check_svd_small(1e305 * G, "entries around 1e305");
     arma::mat zero_column = G;
     zero_column.col(4).zeros();
     zero_column.col(9) = zero_column.col(2);
     check_svd_small(zero_column, "a zero and a repeated column");
 
+    // Large n = 150 with tightly clustered, repeated, and zero singular values.
+    {
+        arma::vec clustered(150, arma::fill::zeros);
+        for (arma::uword i = 0; i < 30; ++i) clustered(i) = 10.0 - 1e-9 * static_cast<double>(i);
+        for (arma::uword i = 0; i < 30; ++i) clustered(30 + i) = 1.0 - 1e-8 * static_cast<double>(i);
+        for (arma::uword i = 0; i < 30; ++i) clustered(60 + i) = 1e-3 * (1.0 - 1e-6 * static_cast<double>(i));
+        for (arma::uword i = 0; i < 30; ++i) clustered(90 + i) = 1e-6;
+        check_svd_small(with_singular_values(150, clustered, 99), "clustered spectrum 150");
+    }
+
+    // 0 x 0 matrix.
+    {
+        arma::mat U, V;
+        arma::vec s;
+        const bool ok = actionet::svd_small(arma::mat(0, 0), U, s, V);
+        report(ok && U.is_empty() && V.is_empty() && s.is_empty(), "svd_small handles 0 x 0 matrix");
+    }
+
+    // Non-square rejection.
+    {
+        arma::mat U, V;
+        arma::vec s;
+        bool threw = false;
+        try {
+            actionet::svd_small(arma::mat(3, 4, arma::fill::ones), U, s, V);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        report(threw, "svd_small rejects non-square matrix");
+    }
+
     arma::mat U, V, bad = G;
     arma::vec s;
     bad(3, 3) = arma::datum::nan;
     report(!actionet::svd_small(bad, U, s, V), "svd_small reports NaN input");
+    bad(3, 3) = arma::datum::inf;
+    report(!actionet::svd_small(bad, U, s, V), "svd_small reports Inf input");
 }
 
 // svd_lanczos on a matrix with diagonal d, z above the diagonal of column z.n_elem, and e after it.
-void check_svd_lanczos(const arma::vec& d, const arma::vec& z, const arma::vec& e, const std::string& name) {
+void check_svd_lanczos(const arma::vec& d, const arma::vec& z, const arma::vec& e, const std::string& name,
+                       double custom_tol = 0.0) {
     const arma::uword n = d.n_elem, kept = z.n_elem;
     arma::mat B = arma::diagmat(d);
     for (arma::uword j = 0; j < kept; ++j) B(j, kept) = z(j);
@@ -225,12 +280,16 @@ void check_svd_lanczos(const arma::vec& d, const arma::vec& z, const arma::vec& 
     arma::mat U, V;
     arma::vec s;
     const bool ok = actionet::svd_lanczos(B, kept, U, s, V);
-    const double scale = std::max(arma::abs(B).max(), std::numeric_limits<double>::min());
-    const double bound = 1e-14 * (10 + static_cast<double>(n));
-    const double rebuilt = arma::abs(U * arma::diagmat(s / scale) * V.t() - B / scale).max();
-    const double values = arma::abs(s / scale - arma::svd(arma::mat(B / scale))).max();
-    report(ok && orthonormality_error(U) < bound && orthonormality_error(V) < bound && rebuilt < bound &&
-               values < bound && s.is_sorted("descend"),
+    const double raw_scale = arma::abs(B).max();
+    const double scale = raw_scale > 0.0 ? raw_scale : 1.0;
+    const double orth_bound = 1e-14 * (10 + static_cast<double>(n));
+    const double val_bound = custom_tol > 0.0 ? custom_tol : orth_bound;
+    const arma::mat B_scaled = scale_down(B, scale);
+    const arma::vec s_scaled = scale_down(s, scale);
+    const double rebuilt = arma::abs(U * arma::diagmat(s_scaled) * V.t() - B_scaled).max();
+    const double values = arma::abs(s_scaled - arma::svd(B_scaled)).max();
+    report(ok && s.is_finite() && orthonormality_error(U) < orth_bound && orthonormality_error(V) < orth_bound &&
+               rebuilt < val_bound && values < val_bound && s.is_sorted("descend"),
            "svd_lanczos: " + name, "U " + num(orthonormality_error(U)) + ", V " + num(orthonormality_error(V)) +
                ", B " + num(rebuilt) + ", s " + num(values));
 }
@@ -248,6 +307,25 @@ void test_svd_lanczos() {
             check_svd_lanczos(arma::reverse(decay), 1e-3 * z, 0.1 * e % decay, "increasing, " + name);
         }
     }
+
+    // Exact 4x4 counterexample that triggered period-2 cycling with the old 2x2 shift.
+    {
+        const double s2 = std::sqrt(0.5);
+        const vec dc{s2, 1e-12, s2, 1.0};
+        const vec ec{s2, s2, 1e-10};
+        arma::mat Bc = arma::diagmat(dc);
+        for (arma::uword j = 0; j < 3; ++j) Bc(j, j + 1) = ec(j);
+        arma::mat U, V;
+        vec s;
+        const bool ok = actionet::svd_lanczos(Bc, 0, U, s, V);
+        const double rebuilt = arma::abs(U * arma::diagmat(s) * V.t() - Bc).max();
+        const double values = arma::abs(s - arma::svd(Bc)).max();
+        const double orth = std::max(orthonormality_error(U), orthonormality_error(V));
+        report(ok && rebuilt < 1e-13 && orth < 1e-13 && values < 1e-13 && s.is_sorted("descend"),
+               "svd_lanczos: 4x4 counterexample (no cycling)",
+               "orth " + num(orth) + ", B " + num(rebuilt) + ", s " + num(values));
+    }
+
     const vec d = actionet::randNorm(30, 1, 1), z = actionet::randNorm(20, 1, 2), e = actionet::randNorm(30, 1, 3);
     const vec ones(30, arma::fill::ones), none(30, arma::fill::zeros);
     vec holes = d;
@@ -261,10 +339,47 @@ void test_svd_lanczos() {
     check_svd_lanczos(1e-200 * d, 1e-200 * z, 1e-200 * e, "entries around 1e-200");
     check_svd_lanczos(1e200 * d, 1e200 * z, 1e200 * e, "entries around 1e200");
 
+    // Extreme subnormal (1e-315) and near-overflow (1e305) scales.
+    {
+        const double dmax = std::max({arma::abs(d).max(), arma::abs(z).max(), arma::abs(e).max()});
+        const vec dn = d / dmax, zn = z / dmax, en = e / dmax;
+        check_svd_lanczos(1e-315 * dn, 1e-315 * zn, 1e-315 * en, "entries around 1e-315", 1e-7);
+        check_svd_lanczos(1e305 * dn, 1e305 * zn, 1e305 * en, "entries around 1e305");
+    }
+
+    // Multi-thread bitwise determinism via ExecutionPolicy.
+    {
+        const arma::uword n = 60, kept = 30;
+        const vec dt = actionet::randNorm(n, 1, 71), zt = actionet::randNorm(kept, 1, 72), et = actionet::randNorm(n, 1, 73);
+        arma::mat Bt = arma::diagmat(dt);
+        for (arma::uword j = 0; j < kept; ++j) Bt(j, kept) = zt(j);
+        for (arma::uword j = kept; j + 1 < n; ++j) Bt(j, j + 1) = et(j - kept);
+        arma::mat U1, V1;
+        vec s1;
+        bool same = true;
+        for (const int nt : {1, 2, 4, 8}) {
+            actionet::ExecutionPolicy pol;
+            pol.n_threads = nt;
+            pol.min_parallel_work = 1;
+            arma::mat Ut, Vt;
+            vec st;
+            const bool ok = actionet::svd_lanczos(Bt, kept, Ut, st, Vt, pol);
+            if (nt == 1) {
+                U1 = Ut;
+                V1 = Vt;
+                s1 = st;
+            }
+            same = same && ok && bitwise_equal(Ut, U1) && bitwise_equal(Vt, V1) && bitwise_equal(st, s1);
+        }
+        report(same, "svd_lanczos: bitwise identical across thread counts");
+    }
+
     arma::mat U, V, B = arma::diagmat(d);
     vec s;
     B(3, 20) = arma::datum::nan;
     report(!actionet::svd_lanczos(B, 20, U, s, V), "svd_lanczos reports NaN input");
+    B(3, 20) = arma::datum::inf;
+    report(!actionet::svd_lanczos(B, 20, U, s, V), "svd_lanczos reports Inf input");
 }
 
 void test_gram_schmidt_basis() {
@@ -317,6 +432,28 @@ void test_gram_schmidt_basis() {
         threw = true;
     }
     report(threw, "orthonormal_basis rejects infinite input");
+
+    // Extreme scales (1e-310 subnormal and 1e307 near-overflow) for gram_schmidt and orthonormal_basis.
+    {
+        const arma::mat X_gs = with_singular_values(40, arma::vec{1.0, 0.5, 0.25, 0.1, 0.05}, 77);
+        const arma::mat X_rank = with_singular_values(100, arma::vec{1.0, 0.5, 0.2, 0.05, 1e-13}, 78);
+        for (const double sc : {1e-310, 1e307}) {
+            const arma::mat X_sc = sc * X_gs;
+            arma::mat Q_sc = X_sc;
+            const arma::mat R_sc = actionet::gram_schmidt(Q_sc);
+            const double rec = arma::abs(Q_sc * scale_down(R_sc, sc) - scale_down(X_sc, sc)).max();
+            const double tol = sc < 1.0 ? 1e-11 : 1e-12;
+            report(Q_sc.is_finite() && R_sc.is_finite() && orthonormality_error(Q_sc) < 1e-13 && rec < tol,
+                   "gram_schmidt at scale " + num(sc),
+                   "orth " + num(orthonormality_error(Q_sc)) + ", rec " + num(rec));
+
+            const arma::mat basis_sc = actionet::orthonormal_basis(sc * X_rank);
+            report(basis_sc.is_finite() && basis_sc.n_rows == 100 && basis_sc.n_cols == 4 &&
+                       orthonormality_error(basis_sc) < 1e-13,
+                   "orthonormal_basis at scale " + num(sc),
+                   "rank " + std::to_string(basis_sc.n_cols) + ", orth " + num(orthonormality_error(basis_sc)));
+        }
+    }
 }
 
 bool is_oriented(const arma::mat& U, const arma::mat& V) {

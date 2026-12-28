@@ -43,7 +43,7 @@ Algorithm: orthogonalize(S, reduction {UΣ, V, A0, B0}, Z_raw)
 2. W     ← orth([A0, 1_g])                        // directions K no longer carries
 3. Z     ← (I − W W') Z_raw, applied twice
 4. Z     ← orth(Z) with rank detection            // drop dependent directions
-           (re-project, re-orthonormalize with CholeskyQR2, fix the signs)
+           (re-project, re-orthonormalize with Gram-Schmidt, fix the signs)
 5. if Z has no columns: return reduction unchanged
 6. B     ← −S Z                                   // = −K Z, see below
            check that B0 = S C0 in the same pass  // else: S is not the reduction's matrix
@@ -103,11 +103,12 @@ it.
 
 The columns of $Z$ are the left singular vectors of the projected $Z_{raw}$, in
 decreasing order, each with the sign that puts more of its norm on positive
-entries. The last re-orthonormalization uses `orthonormalize`, which stays next to
-the basis it is given. An SVD there would return any rotation: its singular values
-would all be 1. Until 2026-12-27 it was an SVD, and a change in the last digit of the
-data moved the stored columns by up to 0.5. The span, and so the corrected
-reduction, was the same.
+entries. The last re-orthonormalization uses `gram_schmidt` (team-parallel
+iterated classical Gram-Schmidt in `utils_decomp`), which stays next to the
+basis it is given without waking a separate BLAS thread pool. An SVD there
+would return any rotation: its singular values would all be 1. Until 2026-12-27
+it was an SVD, and a change in the last digit of the data moved the stored
+columns by up to 0.5. The span, and so the corrected reduction, was the same.
 
 ### Low-rank update (R)
 

@@ -247,6 +247,10 @@ namespace actionet {
         if (X.n_rows != n_var_) {
             throw std::runtime_error("BackedDenseMatrixOperator::matmat dimension mismatch");
         }
+        if (X.n_cols == 0) {
+            Y.zeros(n_obs_, 0);
+            return;
+        }
 
         Y.set_size(n_obs_, X.n_cols);
         arma::mat slab;
@@ -267,6 +271,10 @@ namespace actionet {
     void BackedDenseMatrixOperator::rmatmat(const arma::mat& X, arma::mat& Y) const {
         if (X.n_rows != n_obs_) {
             throw std::runtime_error("BackedDenseMatrixOperator::rmatmat dimension mismatch");
+        }
+        if (X.n_cols == 0) {
+            Y.zeros(n_var_, 0);
+            return;
         }
 
         Y.zeros(n_var_, X.n_cols);

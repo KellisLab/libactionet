@@ -95,6 +95,9 @@ namespace actionet {
         /// that take turns slow each other down (kernels/dense_kernels.hpp).
         virtual bool products_use_blas() const { return false; }
 
+        /// @brief Execution policy used by this operator's products and solvers running on it.
+        virtual ExecutionPolicy execution_policy() const { return {}; }
+
         /// @brief Compute Y = A' * D for one-hot designs D given as labels.
         ///
         /// Each column f of @p labels (m x F) is one factor: entry i is the level of row i, in
@@ -103,7 +106,12 @@ namespace actionet {
         ///
         /// The default forms D.  Sparse operators add their entries up without it.
         virtual void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const {
-            arma::mat D(rows(), check_indicator_(labels, n_levels), arma::fill::zeros);
+            const arma::uword n_out = check_indicator_(labels, n_levels);
+            if (n_out == 0) {
+                Y.zeros(cols(), 0);
+                return;
+            }
+            arma::mat D(rows(), n_out, arma::fill::zeros);
             arma::uword first = 0;
             for (arma::uword f = 0; f < labels.n_cols; ++f) {
                 for (arma::uword i = 0; i < labels.n_rows; ++i) {
@@ -210,6 +218,7 @@ namespace actionet {
 
         arma::uword rows() const override { return static_cast<arma::uword>(view_.rows); }
         arma::uword cols() const override { return static_cast<arma::uword>(view_.cols); }
+        ExecutionPolicy execution_policy() const override { return policy_; }
 
         void matvec(const arma::vec& x, arma::vec& y) const override {
             kernels::spmv(prefer_(SparseFormat::CSR), x, y, policy_);

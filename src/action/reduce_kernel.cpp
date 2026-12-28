@@ -14,7 +14,9 @@
 #include "core/parallel.hpp"
 #include "decomposition/right_filtered_operator.hpp"
 #include "decomposition/svd_main.hpp"
+#include "kernels/dense_kernels.hpp"
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -98,7 +100,9 @@ namespace actionet {
             S.rmatvec(ones_m, mu_sum);
             arma::vec mu = mu_sum / static_cast<double>(m);   // gene means, length = n
 
-            double mu_norm = arma::norm(mu, 2);
+            const auto engine = S.products_use_blas() ? kernels::Engine::Blas : kernels::Engine::Team;
+            const double mu_norm = kernels::norm2(mu.memptr(), static_cast<std::int64_t>(mu.n_elem), engine,
+                                                  S.execution_policy());
             if (mu_norm <= std::numeric_limits<double>::epsilon()) {
                 throw std::runtime_error("computeKernelPerturbationTerms: mean vector has zero norm");
             }

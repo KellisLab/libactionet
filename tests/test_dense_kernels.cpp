@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -103,7 +104,7 @@ void test_kernels() {
                   [&](arma::mat& out, Engine engine, const auto& pol) {
                       out.set_size(m, 5);
                       kn::gemm_small(A, W, out.memptr(), engine, pol);
-                  }, k > 0);
+                  });
             check("norm2, scaled_copy " + shape, arma::join_cols(arma::vec{arma::norm(y)}, -2.5 * y), tol,
                   [&](arma::mat& out, Engine engine, const auto& pol) {
                       out.set_size(m + 1, 1);
@@ -120,6 +121,46 @@ void test_kernels() {
                       out(0) = kn::project_out(A, out.memptr() + 1 + k, out.memptr() + 1, 0.75, v.memptr(), engine, pol);
                   });
         }
+    }
+
+    // Multi-tile gemm_small (A.cols > 48 and W.cols > 64, including column remainders 4/2/1 and ColumnMajor sub-views).
+    struct GemmShape {
+        arma::uword m, k, n;
+    };
+    for (const GemmShape shape_dim : std::vector<GemmShape>{{1300, 73, 70}, {2050, 100, 67}}) {
+        const arma::uword m = shape_dim.m, k = shape_dim.k, n = shape_dim.n;
+        const arma::mat A = actionet::randNorm(m, k, 101 + m + k);
+        const arma::mat W = actionet::randNorm(k, n + 3, 202 + k + n);
+        const arma::mat W_sub = W.head_cols(n);
+        const double tol = 1e-12 * static_cast<double>(k + 1);
+        const std::string shape = std::to_string(m) + " x " + std::to_string(k) + " x " + std::to_string(n);
+        check("gemm_small multi-tile " + shape, A * W_sub, tol, [&](arma::mat& out, Engine engine, const auto& pol) {
+            out.set_size(m, n);
+            kn::gemm_small(A, kn::ColumnMajor(W.memptr(), static_cast<std::int64_t>(k), static_cast<std::int64_t>(n)),
+                           out.memptr(), engine, pol);
+        });
+    }
+
+    // gemm_small inner-dimension mismatch throws std::invalid_argument.
+    {
+        const arma::mat A = actionet::randNorm(10, 4, 1);
+        const arma::mat W = actionet::randNorm(5, 3, 2);
+        arma::mat Y(10, 3);
+        bool threw = false;
+        try {
+            kn::gemm_small(A, W, Y.memptr(), Engine::Team);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        report(threw, "gemm_small rejects mismatched inner dimensions");
+    }
+
+    // project_out with X.rows == 0 and X.cols == 5 zeroes t and returns 0.0 for both engines.
+    for (const Engine engine : {Engine::Team, Engine::Blas}) {
+        arma::vec t(5, arma::fill::value(3.25));
+        const double norm = kn::project_out(kn::ColumnMajor(nullptr, 0, 5), nullptr, t.memptr(), 0.0, nullptr, engine);
+        const std::string ename = engine == Engine::Team ? "Team" : "Blas";
+        report(norm == 0.0 && max_abs(t) == 0.0, "project_out with 0 rows zeroes t (" + ename + ")");
     }
 }
 
@@ -140,6 +181,24 @@ void test_rotate_columns() {
             kn::rotate_columns(rotations, out, pol);
         }, false);
     }
+
+    // Empty rotations leave M unchanged; out-of-bounds col throws std::invalid_argument.
+    arma::mat M = actionet::randNorm(20, 4, 17);
+    const arma::mat orig = M;
+    kn::rotate_columns({}, M);
+    report(bitwise(M, orig), "rotate_columns with empty rotations leaves M unchanged");
+
+    bool oob_ok = true;
+    for (const std::int64_t bad_col : {std::int64_t(-1), std::int64_t(3), std::int64_t(4)}) {
+        bool threw = false;
+        try {
+            kn::rotate_columns({{bad_col, 1.0, 0.0}}, M);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        oob_ok = oob_ok && threw;
+    }
+    report(oob_ok, "rotate_columns rejects out-of-bounds column indices");
 }
 
 void test_norm_range() {
@@ -152,10 +211,22 @@ void test_norm_range() {
     }
     arma::vec bad(9000, arma::fill::zeros);
     report(kn::norm2(bad.memptr(), 9000) == 0.0 && kn::norm2(bad.memptr(), 0) == 0.0, "norm2 of zeros and of nothing is 0");
-    bad(8000) = std::numeric_limits<double>::quiet_NaN();
-    report(std::isnan(kn::norm2(bad.memptr(), 9000)), "norm2 with a NaN is NaN");
-    bad(8000) = std::numeric_limits<double>::infinity();
-    report(!std::isfinite(kn::norm2(bad.memptr(), 9000)), "norm2 with an infinite value is not finite");
+    for (const Engine engine : {Engine::Team, Engine::Blas}) {
+        const std::string ename = engine == Engine::Team ? "Team" : "Blas";
+        bad.zeros();
+        bad(8000) = std::numeric_limits<double>::quiet_NaN();
+        report(std::isnan(kn::norm2(bad.memptr(), 9000, engine)), "norm2 with a NaN is NaN (" + ename + ")");
+
+        bad.zeros();
+        bad(8000) = std::numeric_limits<double>::infinity();
+        const double got_inf = kn::norm2(bad.memptr(), 9000, engine);
+        report(std::isinf(got_inf) && got_inf > 0.0, "norm2 with +Inf is +Inf (" + ename + ")");
+
+        bad.zeros();
+        bad(1000) = std::numeric_limits<double>::infinity();
+        bad(8000) = std::numeric_limits<double>::quiet_NaN();
+        report(std::isnan(kn::norm2(bad.memptr(), 9000, engine)), "norm2 with [+Inf, NaN] is NaN (" + ename + ")");
+    }
 }
 
 void test_irlb_thread_counts() {

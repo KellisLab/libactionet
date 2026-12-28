@@ -7,6 +7,7 @@
 #include "utils_internal/utils_decomp.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -80,13 +81,14 @@ namespace {
     // Orthonormal basis of the gene-space directions the kernel no longer carries: every
     // column of the accumulated history A (for reduce_kernel output, the gene-mean
     // direction and the all-ones vector) plus the all-ones vector removed by row-centering.
-    arma::mat prior_gene_basis_(const actionet::KernelReductionResult& reduction) {
+    arma::mat prior_gene_basis_(const actionet::KernelReductionResult& reduction,
+                                const actionet::ExecutionPolicy& pol) {
         const arma::uword n_genes = reduction.U.n_rows;
         arma::mat prior = arma::ones<arma::mat>(n_genes, 1);
         if (reduction.A.n_elem != 0) {
             prior = arma::join_rows(reduction.A, prior);
         }
-        return actionet::orthonormal_basis(prior);
+        return actionet::orthonormal_basis(prior, 0.0, actionet::kRankRelTol, pol);
     }
 
     // Negate the columns whose negative entries carry more of the norm (the rule of orient_svd).
@@ -108,22 +110,24 @@ namespace {
     //
     // The columns are the left singular vectors of the projected Z_raw, in decreasing order, so
     // they are the same up to rounding for every platform and storage of the data.
-    arma::mat correction_basis_(const arma::mat& Z_raw, const arma::mat& prior) {
-        const double ref_norm = actionet::max_column_norm(Z_raw);
+    arma::mat correction_basis_(const arma::mat& Z_raw, const arma::mat& prior,
+                                actionet::kernels::Engine engine,
+                                const actionet::ExecutionPolicy& pol) {
+        const double ref_norm = actionet::max_column_norm(Z_raw, pol);
         arma::vec t(prior.n_cols);
         const auto remove_prior = [&](arma::mat& Z) {
             for (arma::uword j = 0; j < Z.n_cols; ++j) {
-                actionet::kernels::project_out(prior, Z.colptr(j), t.memptr());
+                actionet::kernels::project_out(prior, Z.colptr(j), t.memptr(), 0.0, nullptr, engine, pol);
             }
         };
         arma::mat Z = Z_raw;
         remove_prior(Z);
         remove_prior(Z);
-        Z = actionet::orthonormal_basis(Z, ref_norm);
+        Z = actionet::orthonormal_basis(Z, ref_norm, actionet::kRankRelTol, pol);
         remove_prior(Z);
         // Z is orthonormal up to rounding. Gram-Schmidt stays next to it, while an SVD, whose
         // singular values would all be 1, returns an arbitrary rotation.
-        actionet::gram_schmidt(Z);
+        actionet::gram_schmidt(Z, pol);
         orient_columns_(Z);
         return Z;
     }
@@ -146,7 +150,9 @@ namespace {
             throw std::runtime_error("orthogonalization: S_r rows must match the number of cells");
         }
 
-        arma::mat Z = correction_basis_(Z_raw, prior_gene_basis_(reduction));
+        const actionet::ExecutionPolicy pol = S.execution_policy();
+        const auto engine = S.products_use_blas() ? actionet::kernels::Engine::Blas : actionet::kernels::Engine::Team;
+        arma::mat Z = correction_basis_(Z_raw, prior_gene_basis_(reduction, pol), engine, pol);
         stdout_printf("\tCorrection rank: %llu of %llu requested directions\n",
                       static_cast<unsigned long long>(Z.n_cols),
                       static_cast<unsigned long long>(Z_raw.n_cols));
@@ -157,10 +163,15 @@ namespace {
         return Z;
     }
 
-    // A x, without waking the threads of BLAS before the solve (kernels/dense_kernels.hpp).
-    arma::vec times_(const arma::mat& A, const arma::vec& x) {
+    // A x, on the operator's engine so sparse solves do not wake BLAS before IRLB.
+    arma::vec times_(const arma::mat& A, const arma::vec& x,
+                     actionet::kernels::Engine engine,
+                     const actionet::ExecutionPolicy& pol) {
+        if (engine == actionet::kernels::Engine::Blas) {
+            return A * x;
+        }
         arma::vec y(A.n_rows, arma::fill::zeros);
-        actionet::kernels::gemv_add(A, x.memptr(), y.memptr());
+        actionet::kernels::gemv_add(A, x.memptr(), y.memptr(), pol);
         return y;
     }
 
@@ -171,30 +182,43 @@ namespace {
     // zeroed cell gives 5e-3, and another log base, target sum or raw counts at least 0.15.
     constexpr double kHistoryRelTol = 1e-3;
 
-    arma::vec history_weights_(const arma::mat& B, const arma::mat& C_prior, const arma::vec& sigma) {
+    arma::vec history_weights_(const arma::mat& B, const arma::mat& C_prior, const arma::vec& sigma,
+                               actionet::kernels::Engine engine,
+                               const actionet::ExecutionPolicy& pol) {
+        const auto b_rows = static_cast<std::int64_t>(B.n_rows);
+        const auto c_rows = static_cast<std::int64_t>(C_prior.n_rows);
+        arma::vec b_norms(B.n_cols, arma::fill::zeros);
+        arma::vec c_norms(B.n_cols, arma::fill::zeros);
         double ref_scale = sigma.is_empty() ? 0.0 : sigma.max();
         for (arma::uword j = 0; j < B.n_cols; ++j) {
-            const double c_norm = arma::norm(C_prior.col(j), 2);
+            const double c_norm = actionet::kernels::norm2(C_prior.colptr(j), c_rows, engine, pol);
+            c_norms(j) = c_norm;
             if (c_norm > 0.0) {
-                ref_scale = std::max(ref_scale, arma::norm(B.col(j), 2) / c_norm);
+                const double b_norm = actionet::kernels::norm2(B.colptr(j), b_rows, engine, pol);
+                b_norms(j) = b_norm;
+                ref_scale = std::max(ref_scale, b_norm / c_norm);
             }
         }
         arma::vec w(B.n_cols, arma::fill::zeros);
         for (arma::uword j = 0; j < B.n_cols; ++j) {
-            const double c_norm = arma::norm(C_prior.col(j), 2);
+            const double c_norm = c_norms(j);
             if (c_norm <= 0.0) continue;
             // Floor near-zero columns of B (e.g. row- or doubly-centered input) against the
             // operator scale so 1e-16 roundoff is not amplified by 1e15, and exact-zero B
             // columns still probe C_prior.  Unequal weights keep parallel errors from cancelling.
-            const double denom = std::max(arma::norm(B.col(j), 2), 1e-2 * ref_scale * c_norm);
+            const double denom = std::max(b_norms(j), 1e-2 * ref_scale * c_norm);
             w(j) = denom > 0.0 ? 1.0 / (denom * static_cast<double>(j + 1)) : 0.0;
         }
         return w;
     }
 
-    void check_history_(const arma::vec& expected, const arma::vec& stored) {
-        const double denom = std::max(1.0, arma::norm(stored, 2));
-        const double error = arma::norm(expected - stored, 2) / denom;
+    void check_history_(const arma::vec& expected, const arma::vec& stored,
+                        actionet::kernels::Engine engine,
+                        const actionet::ExecutionPolicy& pol) {
+        const auto n = static_cast<std::int64_t>(stored.n_elem);
+        const double denom = std::max(1.0, actionet::kernels::norm2(stored.memptr(), n, engine, pol));
+        const arma::vec diff = expected - stored;
+        const double error = actionet::kernels::norm2(diff.memptr(), n, engine, pol) / denom;
         if (error <= kHistoryRelTol) {
             return;
         }
@@ -261,14 +285,16 @@ namespace actionet {
         const arma::mat C_prior = historyFilter(reduction.A);
         const arma::uword p = C_prior.n_cols;
         const arma::uword q = Z.n_cols;
+        const ExecutionPolicy pol = S.execution_policy();
+        const auto engine = S.products_use_blas() ? kernels::Engine::Blas : kernels::Engine::Team;
 
         cancellation_point();
-        const arma::vec w = history_weights_(reduction.B, C_prior, reduction.sigma);
+        const arma::vec w = history_weights_(reduction.B, C_prior, reduction.sigma, engine, pol);
         if (q == 0) {
             if (p > 0) {
                 arma::vec expected(S.rows());
-                S.matvec(times_(C_prior, w), expected);
-                check_history_(expected, times_(reduction.B, w));
+                S.matvec(times_(C_prior, w, engine, pol), expected);
+                check_history_(expected, times_(reduction.B, w, engine, pol), engine, pol);
             }
             KernelReductionResult unchanged = reduction;
             unchanged.svd_diagnostics = {};
@@ -279,8 +305,8 @@ namespace actionet {
         arma::mat B_new;
         if (p > 0) {
             arma::mat projected;
-            S.matmat(arma::join_rows(Z, times_(C_prior, w)), projected);
-            check_history_(projected.col(q), times_(reduction.B, w));
+            S.matmat(arma::join_rows(Z, times_(C_prior, w, engine, pol)), projected);
+            check_history_(projected.col(q), times_(reduction.B, w, engine, pol), engine, pol);
             projected.shed_col(q);
             B_new = -projected;
         } else {

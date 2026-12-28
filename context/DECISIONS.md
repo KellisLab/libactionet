@@ -104,7 +104,7 @@ This document records **deliberate architectural and operational decisions** for
 
 - `randNorm(l, m, seed)` (`utils_internal/utils_decomp.hpp`) draws from `std::mt19937_64(seed)` with aarand Box-Muller pairs (`fill_standard_normal`, shared with IRLB), filled in column-major order. The sketch is the same on every platform up to libm rounding, and seeds 0 and 1 now differ.
 - The sketch is generated on the host. Accelerator backends upload it and never draw their own, so their sketches match the CPU's.
-- Halko orthonormalizes with `orthonormalize` (CholeskyQR2, with a sign-fixed `qr_econ` fallback when `chol` fails or `rcond(R) < 1e-7`). It has no absolute threshold. `gram_schmidt` is removed.
+- Halko orthonormalizes with `orthonormalize` (CholeskyQR2, with a sign-fixed `qr_econ` fallback when `chol` fails or `rcond(R) < 1e-7`). It has no absolute threshold. The old single-pass `gram_schmidt` with an absolute 1e-4 cutoff was removed (a separate team-parallel reorthogonalized `gram_schmidt` was later added in D22 for `orthonormal_basis` and `correction_basis_`).
 - `perturbedSVD` orients its output with `orient_svd` (the `orient_SVD` rule on `arma::mat` pairs), so `reduceKernel`, the orthogonalization entry points and R's `C_perturbedSVD` return sign-stable columns.
 
 **Rationale:**
@@ -217,15 +217,15 @@ This document records **deliberate architectural and operational decisions** for
 
 **Decision:**
 
-- Everything IRLB does between two products runs where the products run. `MatrixOperator::products_use_blas()` tells which: true for `DenseMatrixOperator`, false for sparse and backed operators, forwarded by `RightFilteredOperator`.
-- For sparse and backed operators the vector operations are `kernels/dense_kernels.hpp`, on the OpenMP team. Sums over rows use fixed blocks of 1024 rows, added in block order, so IRLB's result is bitwise the same for every thread count. Dense operators keep BLAS and LAPACK.
-- `gemm_small` calls `cblas_dgemm` on the team for tiles of 64 x 48 x 64. OpenBLAS runs products up to 2^18 multiply-adds on the calling thread, so its pool stays asleep.
-- LAPACK's SVD of the projected matrix can wake that pool, and its bits depend on the thread count. `svd_lanczos` replaces it: plane rotations to bidiagonal form, implicit QR, and all rotations applied by rows on the team. `svd_small` (one-sided Jacobi) and `gram_schmidt` do the same for the few columns of a correction's basis.
-- A kernel uses the calling thread or the whole team, never a part of it: libgomp needs 2.3 ms to go from 48 to 24 threads, and 7 us to start a region with the same team. The limit is `ExecutionPolicy::min_parallel_work` (was `work_per_thread`); 0 means the kernel's default, 32768 multiply-adds for sparse and 131072 for dense kernels.
+- Everything IRLB does between two products runs where the products run. `MatrixOperator::products_use_blas()` tells which: true for `DenseMatrixOperator` and `BackedDenseMatrixOperator`, false for sparse and backed-sparse operators, forwarded by `RightFilteredOperator`. `MatrixOperator::execution_policy()` forwards the operator's thread policy into IRLB, `RightFilteredOperator`, and `orthogonalize`.
+- For sparse and backed-sparse operators the vector operations are `kernels/dense_kernels.hpp`, on the OpenMP team. Sums over rows use fixed blocks of 1024 rows, added in block order, so IRLB's result is bitwise the same for every thread count. Dense operators keep BLAS and LAPACK.
+- `gemm_small` on `Engine::Team` uses register-blocked C++ SIMD microkernels over 64-row tiles, avoiding any `cblas_dgemm` calls inside OpenMP regions (zero BLAS thread-safety or vendor-threshold assumptions, and bitwise cross-BLAS determinism). `Engine::Blas` calls `cblas_dgemm` once outside OpenMP.
+- LAPACK's SVD of the projected matrix can wake that pool, and its bits depend on the thread count. `svd_lanczos` (broken-arrow Givens reduction) and `svd_small` (Golub-Kahan Householder bidiagonalization) share one internal bidiagonal implicit-QR engine (`svd_bidiagonal_` with full trailing 2x2 Wilkinson shifts of `B'B`, zero-diagonal splitting, and exceptional shifts) and apply rotations by rows on the team. `gram_schmidt` reorthogonalizes on the team for a correction's basis.
+- On GNU OpenMP (`libgomp`), a kernel uses the calling thread or the whole team, never a part of it: libgomp needs 2.3 ms to go from 48 to 24 threads, and 7 us to start a region with the same team. On LLVM (`libomp`) and Intel (`libiomp5`), where reducing `num_threads` does not tear down the pool, kernels cap threads to the available blocks/work units to avoid idle-thread and heterogeneous-core tail latency. The parallel threshold is `ExecutionPolicy::min_parallel_work` (was `work_per_thread`); 0 means the kernel's default, 32768 multiply-adds for sparse and 131072 for dense kernels.
 
 **Rationale:** OpenBLAS with pthreads keeps its threads polling for about 0.2 s after each threaded call, next to an OpenMP team that also waits actively. With 48 threads a correction of 1,000 cells took 4 s instead of 0.05 s. The runtime BLAS-thread guard stays rejected ("BLAS policy for ACTION").
 
-**Effect:** T1 for every IRLB result on sparse or backed input, with the same number of products and restarts. Dense input is unchanged. R follow-ups are in `TODO.md`.
+**Effect:** T1 for every IRLB result on sparse or backed-sparse input, with the same number of products and restarts. Dense input (in memory and backed) is unchanged. R follow-ups are in `TODO.md`.
 
 **Limits:**
 
@@ -446,7 +446,7 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 
 - `include/core/execution_policy.hpp` defines `ExecutionPolicy`
   (`n_threads`, `backend`, `deterministic`, `seed`, `memory_budget_bytes`,
-  `cancel`). It has no Armadillo dependency, so CUDA translation units can
+  `cancel`, `verbose`, `min_parallel_work`). It has no Armadillo dependency, so CUDA translation units can
   include it. `Backend` has `Cpu` only; `Cuda` is reserved.
   `resolved_threads(cap)` equals `get_num_threads_nested_safe(cap, n_threads)`.
 - New and migrated APIs take `const ExecutionPolicy&`. `int thread_no` entry

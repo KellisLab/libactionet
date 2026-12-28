@@ -34,6 +34,7 @@ namespace actionet {
         arma::uword rows() const override { return S_->rows(); }
         arma::uword cols() const override { return S_->cols(); }
         bool products_use_blas() const override { return S_->products_use_blas(); }
+        ExecutionPolicy execution_policy() const override { return S_->execution_policy(); }
 
         void matvec(const arma::vec& x, arma::vec& y) const override {
             if (A_.n_cols == 0) {
@@ -46,10 +47,12 @@ namespace actionet {
                 S_->matvec(filtered, y);
                 return;
             }
+            throw_if(x.n_elem != cols(), "RightFilteredOperator::matvec: x length mismatch");
+            const ExecutionPolicy pol = execution_policy();
             arma::vec coef(A_.n_cols, arma::fill::none);
-            kernels::gemv_t(A_, x.memptr(), coef.memptr());
+            kernels::gemv_t(A_, x.memptr(), coef.memptr(), pol);
             arma::vec filtered = x;
-            kernels::gemv_add(C_, coef.memptr(), filtered.memptr());
+            kernels::gemv_add(C_, coef.memptr(), filtered.memptr(), pol);
             S_->matvec(filtered, y);
         }
 
@@ -63,9 +66,10 @@ namespace actionet {
                 y += A_ * coef;
                 return;
             }
+            const ExecutionPolicy pol = execution_policy();
             arma::vec coef(C_.n_cols, arma::fill::none);
-            kernels::gemv_t(C_, y.memptr(), coef.memptr());
-            kernels::gemv_add(A_, coef.memptr(), y.memptr());
+            kernels::gemv_t(C_, y.memptr(), coef.memptr(), pol);
+            kernels::gemv_add(A_, coef.memptr(), y.memptr(), pol);
         }
 
         void matmat(const arma::mat& X, arma::mat& Y) const override {

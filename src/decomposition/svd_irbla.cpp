@@ -5,14 +5,13 @@
 #include "kernels/dense_kernels.hpp"
 #include "utils_internal/utils_decomp.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace actionet {
 namespace {
@@ -54,6 +53,17 @@ void operator_matvec(char transpose, const MatrixOperator& A,
         arma::vec x_vec(const_cast<double*>(x), A.rows(), false, true);
         arma::vec out_vec(out, A.cols(), false, true);
         A.rmatvec(x_vec, out_vec);
+    }
+}
+
+// dst = src / norm, avoiding 1.0 / norm overflow when norm is subnormal.
+void scale_inverse(const double* src, std::int64_t len, double norm, double* dst,
+                   kernels::Engine engine, const ExecutionPolicy& pol) {
+    const double inv = 1.0 / norm;
+    if (std::isfinite(inv)) {
+        kernels::scaled_copy(src, len, inv, dst, engine, pol);
+    } else {
+        for (std::int64_t i = 0; i < len; ++i) dst[i] = src[i] / norm;
     }
 }
 
@@ -113,6 +123,7 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
     check_irlb_workspace(m, n, work);
 
     std::int64_t n_matvec = 0;
+    const ExecutionPolicy pol = A.execution_policy();
     const auto engine = A.products_use_blas() ? kernels::Engine::Blas : kernels::Engine::Team;
     const auto apply = [&](char transpose, const double* x, double* out) {
         cancellation_point();
@@ -120,94 +131,67 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
         operator_matvec(transpose, A, x, out);
     };
 
-    // Column strides of the m x work, n x work and work x work buffers.
-    const std::ptrdiff_t m_stride = m;
-    const std::ptrdiff_t n_stride = n;
-    const std::ptrdiff_t work_stride = work;
-    const size_t m_work = static_cast<size_t>(m) * work;
-    const size_t n_work = static_cast<size_t>(n) * work;
-    const size_t work_sq = static_cast<size_t>(work) * work;
-    // project_out's scratch: one entry per basis column.
-    const size_t lwork = static_cast<size_t>(work);
+    const auto mu = static_cast<arma::uword>(m);
+    const auto nu = static_cast<arma::uword>(n);
+    const auto wu = static_cast<arma::uword>(work);
 
-    std::vector<double> V_buf(n_work);
-    std::vector<double> V1_buf(n_work);
-    std::vector<double> U1_buf(m_work);
-    std::vector<double> W_buf(m_work);
-    std::vector<double> F_buf(n);
-    std::vector<double> B_buf(work_sq);
-    std::vector<double> BU_buf(work_sq);
-    std::vector<double> BV_buf(work_sq);
-    std::vector<double> BS_buf(work);
-    std::vector<double> res_buf(work);
-    std::vector<double> T_buf(lwork);
-    std::vector<double> svratio_buf(work);
-
-    double* V = V_buf.data();
-    double* V1 = V1_buf.data();
-    double* U1 = U1_buf.data();
-    double* W = W_buf.data();
-    double* F = F_buf.data();
-    double* B = B_buf.data();
-    double* BU = BU_buf.data();
-    double* BV = BV_buf.data();
-    double* BS = BS_buf.data();
-    double* res = res_buf.data();
-    double* T = T_buf.data();
-    double* svratio = svratio_buf.data();
-
-    arma::mat tmp(B, work, work, false);
-    arma::mat BUmat(BU, work, work, false);
-    arma::vec BSvec(BS, work, false);
-    arma::mat BVmat(BV, work, work, false);
+    arma::mat V_mat(nu, wu, arma::fill::none);
+    arma::mat V1_mat(nu, wu, arma::fill::none);
+    arma::mat U1_mat(mu, wu, arma::fill::none);
+    arma::mat W_mat(mu, wu, arma::fill::none);
+    arma::vec F_vec(nu, arma::fill::none);
+    arma::mat B_mat(wu, wu, arma::fill::zeros);
+    arma::mat BU_mat(wu, wu, arma::fill::none);
+    arma::mat BV_mat(wu, wu, arma::fill::none);
+    arma::vec BS_vec(wu, arma::fill::none);
+    arma::vec res_vec(wu, arma::fill::none);
+    arma::vec T_vec(wu, arma::fill::none);
+    arma::vec svratio_vec(wu, arma::fill::zeros);
 
     double S = 0, R_F = 0;
     // Norm of F, the residual of the last step.
     double F_norm = 0;
-    int jj, kk;
     int converged = 0;
     int j, k = 0;
     int iter = 0;
     double Smax = 0;
 
     // Column c of a basis, and its first c columns.
-    const auto V_col = [&](int c) { return V + c * n_stride; };
-    const auto W_col = [&](int c) { return W + c * m_stride; };
-    const auto V_first = [&](int c) { return kernels::ColumnMajor(V, n, c); };
-    const auto W_first = [&](int c) { return kernels::ColumnMajor(W, m, c); };
-
-    std::memset(B, 0, work_sq * sizeof(double));
-    std::memset(svratio, 0, work * sizeof(double));
+    const auto V_col = [&](int c) { return V_mat.colptr(static_cast<arma::uword>(c)); };
+    const auto W_col = [&](int c) { return W_mat.colptr(static_cast<arma::uword>(c)); };
+    const auto V_first = [&](int c) { return kernels::ColumnMajor(V_mat.memptr(), n, c); };
+    const auto W_first = [&](int c) { return kernels::ColumnMajor(W_mat.memptr(), m, c); };
 
     std::mt19937_64 rng(seed);
-    fill_standard_normal(V, n, rng);
+    fill_standard_normal(V_mat.memptr(), nu, rng);
 
     /* Main iteration */
     while (iter < iters) {
         j = 0;
 
         if (iter == 0)
-            kernels::scaled_copy(V, n, 1.0 / kernels::norm2(V, n, engine), V, engine);
+            scale_inverse(V_mat.memptr(), n, kernels::norm2(V_mat.memptr(), n, engine, pol),
+                          V_mat.memptr(), engine, pol);
         else
             j = k;
 
         apply('n', V_col(j), W_col(j));
-        S = kernels::project_out(W_first(j), W_col(j), T, 0.0, nullptr, engine);
+        S = kernels::project_out(W_first(j), W_col(j), T_vec.memptr(), 0.0, nullptr, engine, pol);
         b_max = std::max(b_max, S);
         if (is_breakdown(S)) {
-            fill_standard_normal(W_col(j), m, rng);
-            const double norm = kernels::project_out(W_first(j), W_col(j), T, 0.0, nullptr, engine);
-            kernels::scaled_copy(W_col(j), m, 1.0 / norm, W_col(j), engine);
+            fill_standard_normal(W_col(j), mu, rng);
+            const double norm = kernels::project_out(W_first(j), W_col(j), T_vec.memptr(), 0.0, nullptr, engine, pol);
+            scale_inverse(W_col(j), m, norm, W_col(j), engine, pol);
             S = 0;
         } else {
-            kernels::scaled_copy(W_col(j), m, 1.0 / S, W_col(j), engine);
+            scale_inverse(W_col(j), m, S, W_col(j), engine, pol);
         }
 
         /* The Lanczos process */
         while (j < work) {
-            apply('t', W_col(j), F);
-            F_norm = kernels::project_out(V_first(j + 1), F, T, -S, V_col(j), engine);
-            B[j * work_stride + j] = S;
+            apply('t', W_col(j), F_vec.memptr());
+            F_norm = kernels::project_out(V_first(j + 1), F_vec.memptr(), T_vec.memptr(), -S, V_col(j), engine, pol);
+            B_mat(static_cast<arma::uword>(j), static_cast<arma::uword>(j)) = S;
 
             if (j + 1 < work) {
                 R_F = F_norm;
@@ -215,50 +199,55 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
 
                 double norm = R_F;
                 if (is_breakdown(R_F)) {
-                    fill_standard_normal(F, n, rng);
-                    norm = kernels::project_out(V_first(j + 1), F, T, 0.0, nullptr, engine);
+                    fill_standard_normal(F_vec.memptr(), nu, rng);
+                    norm = kernels::project_out(V_first(j + 1), F_vec.memptr(), T_vec.memptr(), 0.0, nullptr, engine, pol);
                     R_F = 0;
                 }
 
-                kernels::scaled_copy(F, n, 1.0 / norm, V_col(j + 1), engine);
-                B[(j + 1) * work_stride + j] = R_F;
+                scale_inverse(F_vec.memptr(), n, norm, V_col(j + 1), engine, pol);
+                B_mat(static_cast<arma::uword>(j), static_cast<arma::uword>(j + 1)) = R_F;
 
                 apply('n', V_col(j + 1), W_col(j + 1));
-                S = kernels::project_out(W_first(j + 1), W_col(j + 1), T, -R_F, W_col(j), engine);
+                S = kernels::project_out(W_first(j + 1), W_col(j + 1), T_vec.memptr(), -R_F, W_col(j), engine, pol);
                 b_max = std::max(b_max, S);
 
                 norm = S;
                 if (is_breakdown(S)) {
-                    fill_standard_normal(W_col(j + 1), m, rng);
-                    norm = kernels::project_out(W_first(j + 1), W_col(j + 1), T, 0.0, nullptr, engine);
+                    fill_standard_normal(W_col(j + 1), mu, rng);
+                    norm = kernels::project_out(W_first(j + 1), W_col(j + 1), T_vec.memptr(), 0.0, nullptr, engine, pol);
                     S = 0;
                 }
-                kernels::scaled_copy(W_col(j + 1), m, 1.0 / norm, W_col(j + 1), engine);
+                scale_inverse(W_col(j + 1), m, norm, W_col(j + 1), engine, pol);
             }
 
             j++;
         }
 
-        const bool ok = engine == kernels::Engine::Blas ? arma::svd(BUmat, BSvec, BVmat, tmp, "dc")
-                                                        : svd_lanczos(tmp, iter == 0 ? 0 : k, BUmat, BSvec, BVmat);
+        const bool ok = engine == kernels::Engine::Blas
+                            ? (arma::svd(BU_mat, BS_vec, BV_mat, B_mat, "dc") ||
+                               arma::svd(BU_mat, BS_vec, BV_mat, B_mat, "std"))
+                            : svd_lanczos(B_mat, iter == 0 ? 0 : static_cast<arma::uword>(k), BU_mat, BS_vec, BV_mat, pol);
         if (!ok) {
             throw std::runtime_error("IRLB: small SVD failed at restart " + std::to_string(iter));
         }
 
         R_F = is_breakdown(F_norm) ? 0.0 : F_norm;
         if (R_F != 0.0)
-            kernels::scaled_copy(F, n, 1.0 / R_F, F, engine);
+            scale_inverse(F_vec.memptr(), n, R_F, F_vec.memptr(), engine, pol);
 
-        for (jj = 0; jj < j; ++jj) {
-            if (BS[jj] > Smax)
-                Smax = BS[jj];
-            svratio[jj] = BS[jj] > 0.0 ? std::fabs(svratio[jj] - BS[jj]) / BS[jj] : 0.0;
+        for (int jj = 0; jj < j; ++jj) {
+            const auto ujj = static_cast<arma::uword>(jj);
+            if (BS_vec(ujj) > Smax)
+                Smax = BS_vec(ujj);
+            svratio_vec(ujj) = BS_vec(ujj) > 0.0 ? std::fabs(svratio_vec(ujj) - BS_vec(ujj)) / BS_vec(ujj) : 0.0;
         }
 
-        for (kk = 0; kk < j; ++kk)
-            res[kk] = R_F * BU[kk * work_stride + (j - 1)];
+        for (int kk = 0; kk < j; ++kk) {
+            const auto ukk = static_cast<arma::uword>(kk);
+            res_vec(ukk) = R_F * BU_mat(static_cast<arma::uword>(j - 1), ukk);
+        }
 
-        irlb_convtests(j, dim, tol, svtol, Smax, svratio, res, &k, &converged, S);
+        irlb_convtests(j, dim, tol, svtol, Smax, svratio_vec.memptr(), res_vec.memptr(), &k, &converged, S);
         if (k >= work)
             k = work - 1;
         // Not needed for memory safety (convtests caps k at j - 3): restarting with more than
@@ -273,32 +262,39 @@ SVDResult svdIRLB_core(int m, int n, int dim, int iters,
             break;
         }
 
-        for (jj = 0; jj < j; ++jj)
-            svratio[jj] = BS[jj];
-
-        // The leading k Ritz vectors replace the basis; the columns after them are refilled.
-        kernels::gemm_small(V_first(work), BVmat.head_cols(k), V1, engine);
-        std::swap(V, V1);
-        std::copy_n(F, n, V_col(k));
-
-        std::memset(B, 0, work_sq * sizeof(double));
-        for (jj = 0; jj < k; ++jj) {
-            B[jj * work_stride + jj] = BS[jj];
-            B[k * work_stride + jj] = res[jj];
+        for (int jj = 0; jj < j; ++jj) {
+            const auto ujj = static_cast<arma::uword>(jj);
+            svratio_vec(ujj) = BS_vec(ujj);
         }
 
-        kernels::gemm_small(W_first(work), BUmat.head_cols(k), U1, engine);
-        std::swap(W, U1);
+        // The leading k Ritz vectors replace the basis; the columns after them are refilled.
+        kernels::gemm_small(V_first(work), kernels::ColumnMajor(BV_mat.memptr(), work, k),
+                            V1_mat.memptr(), engine, pol);
+        std::swap(V_mat, V1_mat);
+        std::copy_n(F_vec.memptr(), nu, V_col(k));
+
+        B_mat.zeros();
+        for (int jj = 0; jj < k; ++jj) {
+            const auto ujj = static_cast<arma::uword>(jj);
+            B_mat(ujj, ujj) = BS_vec(ujj);
+            B_mat(ujj, static_cast<arma::uword>(k)) = res_vec(ujj);
+        }
+
+        kernels::gemm_small(W_first(work), kernels::ColumnMajor(BU_mat.memptr(), work, k),
+                            U1_mat.memptr(), engine, pol);
+        std::swap(W_mat, U1_mat);
         iter++;
     }
 
     /* Results */
     SVDResult out;
-    out.sigma = arma::vec(BS, dim);
-    out.U.set_size(m, dim);
-    out.V.set_size(n, dim);
-    kernels::gemm_small(W_first(work), BUmat.head_cols(dim), out.U.memptr(), engine);
-    kernels::gemm_small(V_first(work), BVmat.head_cols(dim), out.V.memptr(), engine);
+    out.sigma = BS_vec.head(static_cast<arma::uword>(dim));
+    out.U.set_size(mu, static_cast<arma::uword>(dim));
+    out.V.set_size(nu, static_cast<arma::uword>(dim));
+    kernels::gemm_small(W_first(work), kernels::ColumnMajor(BU_mat.memptr(), work, dim),
+                        out.U.memptr(), engine, pol);
+    kernels::gemm_small(V_first(work), kernels::ColumnMajor(BV_mat.memptr(), work, dim),
+                        out.V.memptr(), engine, pol);
 
     out.diagnostics.converged = (converged == 1);
     out.diagnostics.n_restarts = iter;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -57,14 +58,22 @@ public:
         : indptr_(indptr), indices_(indices), labels_(labels != nullptr ? labels->memptr() : nullptr), groups_(groups),
           cores_(groups.members.size()), pos_(groups.members.size()), vert_(groups.members.size()) {}
 
-    void count_degrees(const actionet::ExecutionPolicy& pol) {
+    void count_degrees(const actionet::ExecutionPolicy& pol, const char* who) {
         const auto n = static_cast<std::int64_t>(cores_.size());
         const std::int64_t n_tasks = (n + kRowsPerTask - 1) / kRowsPerTask;
         actionet::parallel_for_safe(0, n_tasks, pol, actionet::Schedule::Dynamic(1), [&](std::ptrdiff_t t) {
             const std::int64_t end = std::min(n, (t + 1) * kRowsPerTask);
             for (std::int64_t v = t * kRowsPerTask; v < end; ++v) {
                 Vertex degree = 0;
-                for (I p = indptr_[v]; p < indptr_[v + 1]; ++p) degree += same_group(v, indices_[p]);
+                for (I p = indptr_[v]; p < indptr_[v + 1]; ++p) {
+                    const I u = indices_[p];
+                    if constexpr (std::is_signed_v<I>) {
+                        actionet::throw_if(u < 0, who, ": column index ", u, " is out of range [0, ", n, ")");
+                    }
+                    actionet::throw_if(static_cast<std::uint64_t>(u) >= static_cast<std::uint64_t>(n), who,
+                                       ": column index ", u, " is out of range [0, ", n, ")");
+                    degree += same_group(v, static_cast<std::int64_t>(u));
+                }
                 cores_[v] = degree;
             }
         });
@@ -80,7 +89,7 @@ public:
         Vertex max_degree = 0;
         for (std::int64_t i = 0; i < m; ++i) max_degree = std::max(max_degree, cores_[members[i]]);
         std::vector<Vertex> bin(static_cast<std::size_t>(max_degree) + 2, 0);
-        for (std::int64_t i = 0; i < m; ++i) ++bin[cores_[members[i]] + 1];
+        for (std::int64_t i = 0; i < m; ++i) ++bin[static_cast<std::size_t>(cores_[members[i]]) + 1];
         std::partial_sum(bin.begin(), bin.end(), bin.begin());
         {
             std::vector<Vertex> next(bin.begin(), bin.end() - 1);
@@ -141,7 +150,7 @@ void with_coreness(const actionet::SparseView& G, const arma::uvec* labels, cons
     }
     actionet::with_indices(rows, who, [&](const auto* indptr, const auto* indices) {
         InducedCoreness engine(indptr, indices, labels, groups);
-        engine.count_degrees(pol);
+        engine.count_degrees(pol, who);
         f(engine);
     });
 }

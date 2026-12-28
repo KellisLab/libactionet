@@ -23,8 +23,7 @@ namespace actionet {
 
     /// @brief Normalize a graph for diffusion, in one pass over its edges.
     ///
-    /// @param G Graph adjacency matrix (square; CSR or CSC; canonical unless the product needs no
-    ///   transpose, see `kernels/sparse_kernels.hpp`).
+    /// @param G Graph adjacency matrix (square; CSR or CSC; must be canonical).
     /// @param norm_method 0: columns sum to 1. 1: rows sum to 1. 2: symmetric, each edge divided by the
     ///   square root of its row and column sums. Weights are meant to be non-negative; 0 and 1 use
     ///   absolute values.
@@ -60,7 +59,7 @@ namespace actionet {
     /// @param max_it Maximum iterations.
     /// @param thread_no Number of threads (0 = auto).
     /// @param approx Use approximate diffusion. (true: chebyshev, false = power iteration).
-    /// @param norm_method Normalization (0 = pagerank, 2 = sym_pagerank).
+    /// @param norm_method Normalization (0 = pagerank, 1 = row-normalize, 2 = sym_pagerank).
     /// @param tol Convergence tolerance.
     ///
     /// @return Diffused scores matrix (cells x features).

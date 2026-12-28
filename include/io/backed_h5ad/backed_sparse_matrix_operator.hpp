@@ -95,6 +95,11 @@ namespace actionet {
 
         arma::uword rows() const override { return n_obs_; } // rows = cells (obs)
         arma::uword cols() const override { return n_var_; } // cols = genes (var)
+        ExecutionPolicy execution_policy() const override {
+            ExecutionPolicy pol;
+            pol.n_threads = static_cast<int>(n_threads_);
+            return pol;
+        }
 
         void matvec(const arma::vec& x, arma::vec& y) const override;
         void rmatvec(const arma::vec& x, arma::vec& y) const override;

@@ -2,6 +2,7 @@
 #define ACTIONET_UTILS_DECOMP_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
 
 #include <cstdint>
 #include <random>
@@ -31,23 +32,24 @@ constexpr double kRankRelTol = 1e-10;
 
 /// @brief SVD of a small square matrix: `A = U diag(s) V'`, `s` decreasing, U and V orthogonal.
 ///
-/// One-sided Jacobi rotations on the calling thread. LAPACK's SVD of a matrix this small can wake
-/// the thread pool of OpenBLAS, which then slows down the OpenMP regions around it
-/// (kernels/dense_kernels.hpp).
+/// Householder bidiagonalization and implicit QR diagonalization, with rotations applied by rows
+/// on the OpenMP team (kernels/dense_kernels.hpp) so LAPACK's BLAS thread pool is never woken
+/// and results do not depend on the thread count.
 ///
-/// @return False if @p A has a NaN or infinite entry.
-bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V);
+/// @return False if @p A has a NaN or infinite entry, or if the QR iteration does not converge.
+bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V,
+               const ExecutionPolicy& pol = {});
 
 /// @brief SVD of the projected matrix of a restarted Lanczos bidiagonalization, as `svd_small`.
 ///
 /// @p B is zero except for its diagonal, the first @p kept entries of column @p kept, and the
 /// entries `(j, j + 1)` with `j >= kept`; other entries are not read. Plane rotations make it
 /// bidiagonal, and implicit QR steps make it diagonal. They are applied to U and V at the end,
-/// by rows on the OpenMP team, so the result does not depend on the thread count. This is several
-/// times faster than `svd_small` for 100 or more columns.
+/// by rows on the OpenMP team, so the result does not depend on the thread count.
 ///
 /// @return False if an entry is NaN or infinite, or if the QR iteration does not converge.
-bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& s, arma::mat& V);
+bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& s, arma::mat& V,
+                 const ExecutionPolicy& pol = {});
 
 /// @brief Replace the columns of @p Y by an orthonormal basis: `Y <- Q` with `Y = Q R` and
 /// `diag(R) >= 0`, by repeated Gram-Schmidt on the kernels of kernels/dense_kernels.hpp.
@@ -56,7 +58,7 @@ bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& 
 /// before it (relative residual at most 1e-14) becomes zero.
 ///
 /// @return R (upper triangular).
-arma::mat gram_schmidt(arma::mat& Y);
+arma::mat gram_schmidt(arma::mat& Y, const ExecutionPolicy& pol = {});
 
 /// @brief Orthonormal basis for the column space of @p X, dropping dependent directions.
 ///
@@ -67,7 +69,8 @@ arma::mat gram_schmidt(arma::mat& Y);
 /// @p X is a residual, so roundoff left after a projection is not mistaken for signal.
 ///
 /// @return Matrix with `X.n_rows` rows and one column per retained direction.
-arma::mat orthonormal_basis(const arma::mat& X, double ref_norm = 0.0, double rel_tol = kRankRelTol);
+arma::mat orthonormal_basis(const arma::mat& X, double ref_norm = 0.0, double rel_tol = kRankRelTol,
+                            const ExecutionPolicy& pol = {});
 
 /// @brief Rank-revealing thin factorization `X ≈ Q * R` with `Q` orthonormal or zero by column.
 ///
@@ -86,7 +89,7 @@ void orthonormal_factor(const arma::mat& X, double ref_norm, bool prefer_gram_sc
                         arma::mat& Q, arma::mat& R, double rel_tol = kRankRelTol);
 
 /// @brief Largest Euclidean column norm of @p X (0 for empty input).
-double max_column_norm(const arma::mat& X);
+double max_column_norm(const arma::mat& X, const ExecutionPolicy& pol = {});
 
 /// @brief Fill `v[0, n)` with standard normal draws: aarand Box-Muller pairs from @p engine.
 ///

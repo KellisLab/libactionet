@@ -1,13 +1,13 @@
-// Internal core kNN builder: accepts raw row-major float32 input, returns CSRGraph.
-// This is the performance-critical path used by the Python binding.
-// The legacy actionet::buildNetwork(arma::mat) API is preserved as a shim over this core.
+// Internal core kNN builder: returns CSRGraph with float32 weights.
+// The Python binding calls the DenseView + ExecutionPolicy overload (reading float32 or
+// float64 rows of any layout one at a time, with no full copy).
+// The raw row-major float32 pointer overload and actionet::buildNetwork(arma::mat) are
+// preserved as shims (e.g. for the R front-end).
 //
 // Design constraints:
 //   - No Armadillo dense matrix involved in the hot path.
-//   - Input: row-major float32 pointer (n_points x dim).  Each row is one point.
 //   - Output: CSRGraph — plain CSR buffers, no Armadillo dependency.
-//   - Thread safety: thread_no=0 means auto-detect.
-//   - The caller owns the input pointer; this function does not free it.
+//   - The caller owns the input buffers; these functions do not modify or free them.
 #ifndef ACTIONET_BUILD_NETWORK_CORE_HPP
 #define ACTIONET_BUILD_NETWORK_CORE_HPP
 

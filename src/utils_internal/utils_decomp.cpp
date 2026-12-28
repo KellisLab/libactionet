@@ -43,6 +43,16 @@ bool cholesky_qr_pass(arma::mat& Y, bool check_condition) {
     return true;
 }
 
+// Elementwise division without multiplying by 1.0 / scale (which overflows for subnormal scale).
+arma::mat divide_by_scale(const arma::mat& A, double scale) {
+    arma::mat out(A.n_rows, A.n_cols, arma::fill::none);
+    const double* src = A.memptr();
+    double* dst = out.memptr();
+    const arma::uword n = A.n_elem;
+    for (arma::uword i = 0; i < n; ++i) dst[i] = src[i] / scale;
+    return out;
+}
+
 } // namespace
 
 bool right_solve_triangular(arma::mat& Z, const arma::mat& R) {
@@ -126,107 +136,13 @@ void svd_factor(const arma::mat& X, double threshold, arma::mat& Q, arma::mat& R
     R.rows(0, rank - 1) = arma::diagmat(s.head(rank)) * V.cols(0, rank - 1).t();
 }
 
-} // namespace
-
-bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V) {
-    if (A.n_rows != A.n_cols) {
-        throw std::invalid_argument("svd_small: the matrix must be square");
-    }
-    if (!A.is_finite()) {
-        return false;
-    }
-    const arma::uword n = A.n_cols;
-    const double scale = n == 0 ? 0.0 : arma::abs(A).max();
-    U = scale > 0.0 ? arma::mat(A / scale) : A;  // so that squares neither over- nor underflow
-    V.eye(n, n);
-    s.zeros(n);
-
-    // Rotate pairs of columns of U = A V until all are orthogonal.
-    const auto dot = [n](const double* x, const double* y) {
-        double sum = 0.0;
-        #pragma omp simd reduction(+ : sum)
-        for (arma::uword i = 0; i < n; ++i) sum += x[i] * y[i];
-        return sum;
-    };
-    const auto rotate = [n](double* x, double* y, double c, double d) {
-        #pragma omp simd
-        for (arma::uword i = 0; i < n; ++i) {
-            const double t = x[i];
-            x[i] = c * t - d * y[i];
-            y[i] = d * t + c * y[i];
-        }
-    };
-    constexpr double eps = std::numeric_limits<double>::epsilon();
-    const double tol = eps * std::sqrt(static_cast<double>(n));
-    // A column this short is the rounding error of a zero singular value. Its angle to the other
-    // columns is noise, so it is not rotated, and no singular vector is taken from it.
-    const double zero = eps * static_cast<double>(n) * std::sqrt(arma::accu(arma::square(U)));
-    constexpr int kMaxSweeps = 60;  // about 6 to 10 are needed
-    bool converged = false;
-    std::vector<double> squares(n);  // squared column norms, updated by the rotations of a sweep
-    for (int sweep = 0; sweep < kMaxSweeps && !converged; ++sweep) {
-        converged = true;
-        for (arma::uword j = 0; j < n; ++j) squares[j] = dot(U.colptr(j), U.colptr(j));
-        for (arma::uword p = 0; p + 1 < n; ++p) {
-            for (arma::uword q = p + 1; q < n; ++q) {
-                double* up = U.colptr(p);
-                double* uq = U.colptr(q);
-                const double pp = squares[p], qq = squares[q], pq = dot(up, uq);
-                if (std::min(pp, qq) <= zero * zero || std::abs(pq) <= tol * std::sqrt(pp * qq)) continue;
-                converged = false;
-                const double zeta = (qq - pp) / (2.0 * pq);
-                const double t = std::copysign(1.0, zeta) / (std::abs(zeta) + std::hypot(1.0, zeta));
-                const double c = 1.0 / std::hypot(1.0, t);
-                rotate(up, uq, c, c * t);
-                rotate(V.colptr(p), V.colptr(q), c, c * t);
-                // Cancellation spoils the smaller one if it shrinks a lot: compute it again.
-                const double next_p = pp - t * pq, next_q = qq + t * pq;
-                squares[p] = next_p > 0.1 * pp ? next_p : dot(up, up);
-                squares[q] = next_q > 0.1 * qq ? next_q : dot(uq, uq);
-            }
-        }
-    }
-    if (!converged) {
-        throw std::runtime_error("svd_small: no convergence");
-    }
-
-    arma::vec norms(n);
-    for (arma::uword j = 0; j < n; ++j) norms(j) = std::sqrt(dot(U.colptr(j), U.colptr(j)));
-    std::vector<arma::uword> order(n);
-    std::iota(order.begin(), order.end(), arma::uword{0});
-    std::stable_sort(order.begin(), order.end(), [&](arma::uword a, arma::uword b) { return norms(a) > norms(b); });
-
-    const arma::mat columns = U, right = V;
-    U.zeros();
-    for (arma::uword j = 0; j < n; ++j) {
-        const arma::uword from = order[j];
-        V.col(j) = right.col(from);
-        s(j) = scale * norms(from);
-        if (norms(from) > zero) {
-            U.col(j) = columns.col(from) / norms(from);
-            continue;
-        }
-        // Complete U with the unit vector that is farthest from its columns.
-        const arma::vec residual = 1.0 - arma::sum(arma::square(U), 1);
-        arma::vec e(n, arma::fill::zeros);
-        e(residual.index_max()) = 1.0;
-        for (int pass = 0; pass < 2; ++pass) {
-            for (arma::uword i = 0; i < j; ++i) e -= dot(U.colptr(i), e.memptr()) * U.col(i);
-        }
-        U.col(j) = e / std::sqrt(dot(e.memptr(), e.memptr()));
-    }
-    return true;
-}
-
-namespace {
-
 // c and s with c f + s g = r and c g - s f = 0.
 struct Givens {
     double c = 1.0, s = 0.0, r = 0.0;
 
     Givens(double f, double g) {
         const double squares = f * f + g * g;
-        r = squares > 1e-280 ? std::sqrt(squares) : std::hypot(f, g);
+        r = (squares > 1e-280 && squares < 1e280) ? std::sqrt(squares) : std::hypot(f, g);
         if (r > 0.0) {
             c = f / r;
             s = g / r;
@@ -234,16 +150,333 @@ struct Givens {
     }
 };
 
-// Smaller singular value of [f g; 0 h].
-double smallest_singular_value(double f, double g, double h) {
-    const double sum = std::hypot(f + h, g), difference = std::hypot(f - h, g);
-    const double largest = 0.5 * (sum + difference);
-    return largest > 0.0 ? std::abs(f) / largest * std::abs(h) : 0.0;
+// Trailing 2x2 Wilkinson shift of B'B for an upper bidiagonal subblock [lo..hi]:
+// trailing 2x2 of B'B is [[dm^2 + ep^2, dm * em], [dm * em, dn^2 + em^2]].
+double bidiagonal_wilkinson_shift(double dm, double em, double dn, double ep) {
+    const double a = dm * dm + ep * ep;
+    const double b = dm * em;
+    const double c = dn * dn + em * em;
+    if (b == 0.0) return c;
+    const double delta = 0.5 * (a - c);
+    const double denom = delta + std::copysign(std::hypot(delta, b), delta);
+    const double mu = c - (b * b) / denom;
+    return std::max(0.0, mu);
+}
+
+// Implicit QR diagonalization of an n x n upper bidiagonal matrix with diagonal d[0..n-1]
+// and superdiagonal e[0..n-2] (already scaled so max(|d|, |e|) <= 1).
+// Appends left and right Givens rotations so B_initial = P * diag(d) * Q'.
+bool svd_bidiagonal_(std::vector<double>& d, std::vector<double>& e,
+                     std::vector<kernels::Rotation>& left,
+                     std::vector<kernels::Rotation>& right) {
+    const auto n = static_cast<std::int64_t>(d.size());
+    if (n <= 1) return true;
+
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    double largest = 0.0;
+    for (std::int64_t i = 0; i < n; ++i) largest = std::max(largest, std::abs(d[static_cast<std::size_t>(i)]));
+    for (std::int64_t i = 0; i + 1 < n; ++i) largest = std::max(largest, std::abs(e[static_cast<std::size_t>(i)]));
+    if (largest == 0.0) return true;
+
+    const double tol = eps * largest;
+    std::int64_t steps_left = std::max<std::int64_t>(60 * n, 100);
+    std::int64_t prev_hi = -1;
+    std::int64_t prev_lo = -1;
+    int stuck = 0;
+
+    for (std::int64_t hi = n - 1; hi > 0;) {
+        std::int64_t lo = hi;
+        for (; lo > 0; --lo) {
+            if (std::abs(e[static_cast<std::size_t>(lo - 1)]) <= tol) {
+                e[static_cast<std::size_t>(lo - 1)] = 0.0;
+                break;
+            }
+        }
+        if (lo == hi) {
+            --hi;
+            continue;
+        }
+        if (steps_left-- == 0) return false;
+
+        if (hi != prev_hi || lo != prev_lo) {
+            prev_hi = hi;
+            prev_lo = lo;
+            stuck = 0;
+        } else {
+            ++stuck;
+        }
+
+        // Zero any rounding-level diagonal entry so one zero-shift sweep splits the block immediately.
+        bool singular = false;
+        for (std::int64_t i = lo; i <= hi; ++i) {
+            if (std::abs(d[static_cast<std::size_t>(i)]) <= tol) {
+                d[static_cast<std::size_t>(i)] = 0.0;
+                singular = true;
+            }
+        }
+
+        bool use_zero_shift = singular;
+        double shift = 0.0;
+        if (!use_zero_shift) {
+            if (stuck > 0 && stuck % 10 == 0) {
+                // Exceptional shift to break any slow-convergence or symmetry cycle.
+                if (stuck % 20 == 10) {
+                    use_zero_shift = true;
+                } else {
+                    const double d_lo_abs = std::abs(d[static_cast<std::size_t>(lo)]);
+                    const double d_hi_abs = std::abs(d[static_cast<std::size_t>(hi)]);
+                    shift = 0.37 * d_hi_abs + 0.13 * d_lo_abs;
+                    if (std::abs(shift - d_lo_abs) <= 0.1 * d_lo_abs) {
+                        shift *= 0.5;
+                    }
+                }
+            } else {
+                const double ep = (hi - lo >= 2) ? e[static_cast<std::size_t>(hi - 2)] : 0.0;
+                const double mu = bidiagonal_wilkinson_shift(
+                    d[static_cast<std::size_t>(hi - 1)], e[static_cast<std::size_t>(hi - 1)],
+                    d[static_cast<std::size_t>(hi)], ep);
+                shift = std::sqrt(mu);
+                const double ratio = shift / d[static_cast<std::size_t>(lo)];
+                if (ratio * ratio < eps) {
+                    use_zero_shift = true;
+                }
+            }
+        }
+
+        if (use_zero_shift) {
+            double c = 1.0, c_old = 1.0, s_old = 0.0;
+            for (std::int64_t i = lo; i < hi; ++i) {
+                const auto ui = static_cast<std::size_t>(i);
+                const Givens col(d[ui] * c, e[ui]);
+                if (i > lo) e[ui - 1] = s_old * col.r;
+                const Givens row(c_old * col.r, d[ui + 1] * col.s);
+                d[ui] = row.r;
+                right.push_back({i, col.c, col.s});
+                left.push_back({i, row.c, row.s});
+                c = col.c;
+                c_old = row.c;
+                s_old = row.s;
+            }
+            const auto uhi = static_cast<std::size_t>(hi);
+            const double last = d[uhi] * c;
+            d[uhi] = last * c_old;
+            e[uhi - 1] = last * s_old;
+            continue;
+        }
+
+        const auto ulo = static_cast<std::size_t>(lo);
+        double f = (std::abs(d[ulo]) - shift) * (std::copysign(1.0, d[ulo]) + shift / d[ulo]);
+        double g = e[ulo];
+        for (std::int64_t i = lo; i < hi; ++i) {
+            const auto ui = static_cast<std::size_t>(i);
+            const Givens col(f, g);
+            if (i > lo) e[ui - 1] = col.r;
+            f = col.c * d[ui] + col.s * e[ui];
+            e[ui] = col.c * e[ui] - col.s * d[ui];
+            g = col.s * d[ui + 1];
+            d[ui + 1] *= col.c;
+            const Givens row(f, g);
+            d[ui] = row.r;
+            f = row.c * e[ui] + row.s * d[ui + 1];
+            d[ui + 1] = row.c * d[ui + 1] - row.s * e[ui];
+            if (i + 1 < hi) {
+                g = row.s * e[ui + 1];
+                e[ui + 1] *= row.c;
+            }
+            right.push_back({i, col.c, col.s});
+            left.push_back({i, row.c, row.s});
+        }
+        e[static_cast<std::size_t>(hi - 1)] = f;
+    }
+    return true;
+}
+
+// Householder reflector H = I - tau * v * v^T with v[0] = 1 (v[1..m-1] written into x[1..m-1])
+// such that H * x = [alpha, 0, ..., 0]^T.  x[0] is overwritten with alpha.
+void make_householder(double* x, std::int64_t m, double& alpha, double& tau) {
+    if (m <= 1) {
+        alpha = (m == 1) ? x[0] : 0.0;
+        tau = 0.0;
+        return;
+    }
+    double tail_max = 0.0;
+    for (std::int64_t i = 1; i < m; ++i) tail_max = std::max(tail_max, std::abs(x[i]));
+    if (tail_max == 0.0) {
+        alpha = x[0];
+        tau = 0.0;
+        return;
+    }
+    double tail_sq = 0.0;
+    for (std::int64_t i = 1; i < m; ++i) {
+        const double r = x[i] / tail_max;
+        tail_sq += r * r;
+    }
+    const double tail_norm = tail_max * std::sqrt(tail_sq);
+    const double x0 = x[0];
+    const double beta = -std::copysign(std::hypot(x0, tail_norm), x0);
+    const double denom = x0 - beta;
+    tau = denom / (-beta);
+    for (std::int64_t i = 1; i < m; ++i) x[i] /= denom;
+    alpha = beta;
+    x[0] = alpha;
 }
 
 } // namespace
 
-bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& s, arma::mat& V) {
+bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V, const ExecutionPolicy& pol) {
+    if (A.n_rows != A.n_cols) {
+        throw std::invalid_argument("svd_small: the matrix must be square");
+    }
+    if (!A.is_finite()) {
+        return false;
+    }
+    const arma::uword n_u = A.n_cols;
+    if (n_u == 0) {
+        U.set_size(0, 0);
+        V.set_size(0, 0);
+        s.set_size(0);
+        return true;
+    }
+    const double scale = arma::abs(A).max();
+    if (scale == 0.0) {
+        U.eye(n_u, n_u);
+        V.eye(n_u, n_u);
+        s.zeros(n_u);
+        return true;
+    }
+
+    const auto n = static_cast<std::int64_t>(n_u);
+    arma::mat W = divide_by_scale(A, scale);
+    std::vector<double> d(n_u, 0.0), e(n_u, 0.0), tau_u(n_u, 0.0), tau_v(n_u, 0.0);
+    std::vector<double> row_buf(n_u), p_buf(n_u);
+
+    // Golub-Kahan Householder bidiagonalization: W = U_h * B * V_h^T.
+    for (std::int64_t k = 0; k < n; ++k) {
+        const auto uk = static_cast<arma::uword>(k);
+        const std::int64_t m = n - k;
+        double* col_k = W.colptr(uk) + k;
+        make_householder(col_k, m, d[static_cast<std::size_t>(k)], tau_u[static_cast<std::size_t>(k)]);
+
+        const double tu = tau_u[static_cast<std::size_t>(k)];
+        if (tu != 0.0) {
+            for (std::int64_t j = k + 1; j < n; ++j) {
+                double* wj = W.colptr(static_cast<arma::uword>(j)) + k;
+                double dot = wj[0];
+                #pragma omp simd reduction(+ : dot)
+                for (std::int64_t i = 1; i < m; ++i) dot += col_k[i] * wj[i];
+                const double sc = tu * dot;
+                wj[0] -= sc;
+                #pragma omp simd
+                for (std::int64_t i = 1; i < m; ++i) wj[i] -= sc * col_k[i];
+            }
+        }
+
+        if (k + 1 < n) {
+            const std::int64_t r = n - (k + 1);
+            for (std::int64_t j = 0; j < r; ++j) {
+                row_buf[static_cast<std::size_t>(j)] = W(uk, static_cast<arma::uword>(k + 1 + j));
+            }
+            make_householder(row_buf.data(), r, e[static_cast<std::size_t>(k)], tau_v[static_cast<std::size_t>(k)]);
+            for (std::int64_t j = 0; j < r; ++j) {
+                W(uk, static_cast<arma::uword>(k + 1 + j)) = row_buf[static_cast<std::size_t>(j)];
+            }
+
+            const double tv = tau_v[static_cast<std::size_t>(k)];
+            if (tv != 0.0) {
+                const double* w0 = W.colptr(uk + 1) + (k + 1);
+                std::copy_n(w0, r, p_buf.data());
+                for (std::int64_t j = 1; j < r; ++j) {
+                    const double vj = row_buf[static_cast<std::size_t>(j)];
+                    const double* wj = W.colptr(static_cast<arma::uword>(k + 1 + j)) + (k + 1);
+                    #pragma omp simd
+                    for (std::int64_t i = 0; i < r; ++i) p_buf[static_cast<std::size_t>(i)] += vj * wj[i];
+                }
+                double* w0_mut = W.colptr(uk + 1) + (k + 1);
+                #pragma omp simd
+                for (std::int64_t i = 0; i < r; ++i) w0_mut[i] -= tv * p_buf[static_cast<std::size_t>(i)];
+                for (std::int64_t j = 1; j < r; ++j) {
+                    const double tv_vj = tv * row_buf[static_cast<std::size_t>(j)];
+                    double* wj = W.colptr(static_cast<arma::uword>(k + 1 + j)) + (k + 1);
+                    #pragma omp simd
+                    for (std::int64_t i = 0; i < r; ++i) wj[i] -= tv_vj * p_buf[static_cast<std::size_t>(i)];
+                }
+            }
+        }
+    }
+
+    // Accumulate U_h and V_h backwards.
+    arma::mat P(n_u, n_u, arma::fill::eye);
+    for (std::int64_t k = n - 1; k >= 0; --k) {
+        const double tu = tau_u[static_cast<std::size_t>(k)];
+        if (tu == 0.0) continue;
+        const std::int64_t m = n - k;
+        const double* vu = W.colptr(static_cast<arma::uword>(k)) + k;
+        for (std::int64_t j = k; j < n; ++j) {
+            double* pj = P.colptr(static_cast<arma::uword>(j)) + k;
+            double dot = pj[0];
+            #pragma omp simd reduction(+ : dot)
+            for (std::int64_t i = 1; i < m; ++i) dot += vu[i] * pj[i];
+            const double sc = tu * dot;
+            pj[0] -= sc;
+            #pragma omp simd
+            for (std::int64_t i = 1; i < m; ++i) pj[i] -= sc * vu[i];
+        }
+    }
+
+    arma::mat Q(n_u, n_u, arma::fill::eye);
+    for (std::int64_t k = n - 2; k >= 0; --k) {
+        const double tv = tau_v[static_cast<std::size_t>(k)];
+        if (tv == 0.0) continue;
+        const auto uk = static_cast<arma::uword>(k);
+        const std::int64_t r = n - (k + 1);
+        for (std::int64_t i = 1; i < r; ++i) {
+            row_buf[static_cast<std::size_t>(i)] = W(uk, static_cast<arma::uword>(k + 1 + i));
+        }
+        for (std::int64_t j = k + 1; j < n; ++j) {
+            double* qj = Q.colptr(static_cast<arma::uword>(j)) + (k + 1);
+            double dot = qj[0];
+            #pragma omp simd reduction(+ : dot)
+            for (std::int64_t i = 1; i < r; ++i) dot += row_buf[static_cast<std::size_t>(i)] * qj[i];
+            const double sc = tv * dot;
+            qj[0] -= sc;
+            #pragma omp simd
+            for (std::int64_t i = 1; i < r; ++i) qj[i] -= sc * row_buf[static_cast<std::size_t>(i)];
+        }
+    }
+
+    std::vector<kernels::Rotation> left, right;
+    const auto expected = static_cast<std::size_t>(2 * n * n);
+    left.reserve(expected);
+    right.reserve(expected);
+    if (!svd_bidiagonal_(d, e, left, right)) {
+        return false;
+    }
+
+    kernels::rotate_columns(left, P, pol);
+    kernels::rotate_columns(right, Q, pol);
+
+    std::vector<arma::uword> order(n_u);
+    std::iota(order.begin(), order.end(), arma::uword{0});
+    std::stable_sort(order.begin(), order.end(),
+                     [&](arma::uword a, arma::uword b) { return std::abs(d[a]) > std::abs(d[b]); });
+    U.set_size(n_u, n_u);
+    V.set_size(n_u, n_u);
+    s.set_size(n_u);
+    for (arma::uword j = 0; j < n_u; ++j) {
+        const arma::uword from = order[j];
+        s(j) = scale * std::abs(d[from]);
+        U.col(j) = P.col(from);
+        if (d[from] < 0.0) {
+            V.col(j) = -Q.col(from);
+        } else {
+            V.col(j) = Q.col(from);
+        }
+    }
+    return true;
+}
+
+bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& s, arma::mat& V,
+                 const ExecutionPolicy& pol) {
     if (B.n_rows != B.n_cols || B.is_empty() || kept >= B.n_cols) {
         throw std::invalid_argument("svd_lanczos: the matrix must be square with more than `kept` columns");
     }
@@ -260,9 +493,9 @@ bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& 
         scale = std::max(scale, std::abs(x));
         return x;
     };
-    for (std::int64_t j = 0; j < n; ++j) d[j] = read(j, j);
-    for (std::int64_t j = 0; j < k; ++j) z[j] = read(j, k);
-    for (std::int64_t j = k; j + 1 < n; ++j) e[j] = read(j, j + 1);
+    for (std::int64_t j = 0; j < n; ++j) d[static_cast<std::size_t>(j)] = read(j, j);
+    for (std::int64_t j = 0; j < k; ++j) z[static_cast<std::size_t>(j)] = read(j, k);
+    for (std::int64_t j = k; j + 1 < n; ++j) e[static_cast<std::size_t>(j)] = read(j, j + 1);
     if (!finite) return false;
     if (scale > 0.0) {
         for (auto* values : {&d, &e, &z}) {
@@ -279,104 +512,45 @@ bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& 
     // Move column k's entries down into its last one, z[k - 1] = B(k - 1, k). Each step leaves an
     // entry below the diagonal, which is chased up and out at the top.
     for (std::int64_t i = 0; i + 1 < k; ++i) {
-        if (z[i] == 0.0) continue;
-        const Givens down(z[i + 1], -z[i]);
+        const auto ui = static_cast<std::size_t>(i);
+        if (z[ui] == 0.0) continue;
+        const Givens down(z[ui + 1], -z[ui]);
         left.push_back({i, down.c, down.s});
-        z[i + 1] = down.r;
-        double below = -down.s * d[i];
-        d[i] *= down.c;
-        e[i] = down.s * d[i + 1];
-        d[i + 1] *= down.c;
+        z[ui + 1] = down.r;
+        double below = -down.s * d[ui];
+        d[ui] *= down.c;
+        e[ui] = down.s * d[ui + 1];
+        d[ui + 1] *= down.c;
         for (std::int64_t j = i; below != 0.0; --j) {
-            const Givens col(d[j + 1], -below);
+            const auto uj = static_cast<std::size_t>(j);
+            const Givens col(d[uj + 1], -below);
             right.push_back({j, col.c, col.s});
-            d[j + 1] = col.r;
-            const double diagonal = col.c * d[j] + col.s * e[j];
-            e[j] = col.c * e[j] - col.s * d[j];
-            d[j] = diagonal;
+            d[uj + 1] = col.r;
+            const double diagonal = col.c * d[uj] + col.s * e[uj];
+            e[uj] = col.c * e[uj] - col.s * d[uj];
+            d[uj] = diagonal;
             if (j == 0) break;
-            const double above = -col.s * e[j - 1];
-            e[j - 1] *= col.c;
-            const Givens row(e[j], -above);
+            const double above = -col.s * e[uj - 1];
+            e[uj - 1] *= col.c;
+            const Givens row(e[uj], -above);
             left.push_back({j - 1, row.c, row.s});
-            e[j] = row.r;
-            below = -row.s * d[j - 1];
-            d[j - 1] *= row.c;
-            const double super = row.c * e[j - 1] + row.s * d[j];
-            d[j] = row.c * d[j] - row.s * e[j - 1];
-            e[j - 1] = super;
+            e[uj] = row.r;
+            below = -row.s * d[uj - 1];
+            d[uj - 1] *= row.c;
+            const double super = row.c * e[uj - 1] + row.s * d[uj];
+            d[uj] = row.c * d[uj] - row.s * e[uj - 1];
+            e[uj - 1] = super;
         }
     }
-    if (k > 0) e[k - 1] = z[k - 1];
+    if (k > 0) e[static_cast<std::size_t>(k - 1)] = z[static_cast<std::size_t>(k - 1)];
 
-    // Implicit QR steps on the last block without a zero in e, until e is zero. Entries at the
-    // rounding level of the matrix count as zero.
-    constexpr double eps = std::numeric_limits<double>::epsilon();
-    double largest = 0.0;
-    for (std::int64_t i = 0; i < n; ++i) largest = std::max({largest, std::abs(d[i]), std::abs(e[i])});
-    std::int64_t steps_left = 60 * n;
-    for (std::int64_t hi = n - 1; hi > 0;) {
-        std::int64_t lo = hi;
-        for (; lo > 0; --lo) {
-            if (std::abs(e[lo - 1]) <= eps * largest) {
-                e[lo - 1] = 0.0;
-                break;
-            }
-        }
-        if (lo == hi) {
-            --hi;
-            continue;
-        }
-        if (steps_left-- == 0) return false;
-
-        // With a zero on the diagonal, a step without shift splits the block.
-        bool singular = false;
-        for (std::int64_t i = lo; i <= hi; ++i) singular = singular || std::abs(d[i]) <= eps * largest;
-        const double shift = singular ? 0.0 : smallest_singular_value(d[hi - 1], e[hi - 1], d[hi]);
-        if (singular || (shift / d[lo]) * (shift / d[lo]) < eps) {
-            double c = 1.0, c_old = 1.0, s_old = 0.0;
-            for (std::int64_t i = lo; i < hi; ++i) {
-                const Givens col(d[i] * c, e[i]);
-                if (i > lo) e[i - 1] = s_old * col.r;
-                const Givens row(c_old * col.r, d[i + 1] * col.s);
-                d[i] = row.r;
-                right.push_back({i, col.c, col.s});
-                left.push_back({i, row.c, row.s});
-                c = col.c;
-                c_old = row.c;
-                s_old = row.s;
-            }
-            const double last = d[hi] * c;
-            d[hi] = last * c_old;
-            e[hi - 1] = last * s_old;
-            continue;
-        }
-        double f = (std::abs(d[lo]) - shift) * (std::copysign(1.0, d[lo]) + shift / d[lo]);
-        double g = e[lo];
-        for (std::int64_t i = lo; i < hi; ++i) {
-            const Givens col(f, g);
-            if (i > lo) e[i - 1] = col.r;
-            f = col.c * d[i] + col.s * e[i];
-            e[i] = col.c * e[i] - col.s * d[i];
-            g = col.s * d[i + 1];
-            d[i + 1] *= col.c;
-            const Givens row(f, g);
-            d[i] = row.r;
-            f = row.c * e[i] + row.s * d[i + 1];
-            d[i + 1] = row.c * d[i + 1] - row.s * e[i];
-            if (i + 1 < hi) {
-                g = row.s * e[i + 1];
-                e[i + 1] *= row.c;
-            }
-            right.push_back({i, col.c, col.s});
-            left.push_back({i, row.c, row.s});
-        }
-        e[hi - 1] = f;
+    if (!svd_bidiagonal_(d, e, left, right)) {
+        return false;
     }
 
     arma::mat P(B.n_rows, B.n_cols, arma::fill::eye), Q(B.n_rows, B.n_cols, arma::fill::eye);
-    kernels::rotate_columns(left, P);
-    kernels::rotate_columns(right, Q);
+    kernels::rotate_columns(left, P, pol);
+    kernels::rotate_columns(right, Q, pol);
 
     std::vector<arma::uword> order(B.n_cols);
     std::iota(order.begin(), order.end(), arma::uword{0});
@@ -389,47 +563,88 @@ bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& 
         const arma::uword from = order[j];
         s(j) = scale * std::abs(d[from]);
         U.col(j) = P.col(from);
-        V.col(j) = std::signbit(d[from]) ? arma::vec(-Q.col(from)) : arma::vec(Q.col(from));
+        if (d[from] < 0.0) {
+            V.col(j) = -Q.col(from);
+        } else {
+            V.col(j) = Q.col(from);
+        }
     }
     return true;
 }
 
-arma::mat gram_schmidt(arma::mat& Y) {
+arma::mat gram_schmidt(arma::mat& Y, const ExecutionPolicy& pol) {
     constexpr double kDependent = 1e-14;
     const arma::uword n = Y.n_cols;
+    const auto n_rows = static_cast<std::int64_t>(Y.n_rows);
     arma::mat R(n, n, arma::fill::zeros);
     arma::vec t(n);
     for (arma::uword j = 0; j < n; ++j) {
         double* y = Y.colptr(j);
-        const double start = kernels::norm2(y, static_cast<std::int64_t>(Y.n_rows));
-        const kernels::ColumnMajor before(Y.memptr(), static_cast<std::int64_t>(Y.n_rows), static_cast<std::int64_t>(j));
-        // Two passes are enough unless the second one still removes much of the column.
+        double start = kernels::norm2(y, n_rows, kernels::Engine::Team, pol);
+        if (start == 0.0) {
+            Y.col(j).zeros();
+            continue;
+        }
+
+        // Pre-scale extreme columns (subnormals or near-overflow) to O(1) so inner products
+        // and norms neither lose subnormal precision nor overflow DBL_MAX.
+        double col_scale = 1.0;
+        if (!(start > 1e-100 && start < 1e100)) {
+            double max_abs = 0.0;
+            bool finite = true;
+            for (arma::uword i = 0; i < Y.n_rows; ++i) {
+                if (!std::isfinite(y[i])) {
+                    finite = false;
+                    break;
+                }
+                max_abs = std::max(max_abs, std::abs(y[i]));
+            }
+            if (finite && max_abs > 0.0) {
+                col_scale = max_abs;
+                for (arma::uword i = 0; i < Y.n_rows; ++i) y[i] /= col_scale;
+                start = kernels::norm2(y, n_rows, kernels::Engine::Team, pol);
+            }
+        }
+
         double norm = start;
-        for (int pass = 0; pass < 4 && norm > kDependent * start; ++pass) {
-            const double previous = norm;
-            norm = kernels::project_out(before, y, t.memptr());
-            for (arma::uword i = 0; i < j; ++i) R(i, j) += t(i);
-            if (pass > 0 && norm > 0.5 * previous) break;
+        if (j > 0) {
+            const kernels::ColumnMajor before(Y.memptr(), n_rows, static_cast<std::int64_t>(j));
+            // Two passes are enough unless the second one still removes much of the column.
+            for (int pass = 0; pass < 4 && norm > kDependent * start; ++pass) {
+                const double previous = norm;
+                norm = kernels::project_out(before, y, t.memptr(), 0.0, nullptr, kernels::Engine::Team, pol);
+                for (arma::uword i = 0; i < j; ++i) R(i, j) += t(i);
+                if (pass > 0 && norm > 0.5 * previous) break;
+            }
+        }
+        if (col_scale != 1.0) {
+            for (arma::uword i = 0; i < j; ++i) R(i, j) *= col_scale;
         }
         if (!(norm > kDependent * start)) {
             Y.col(j).zeros();
             continue;
         }
-        R(j, j) = norm;
-        kernels::scaled_copy(y, static_cast<std::int64_t>(Y.n_rows), 1.0 / norm, y);
+        R(j, j) = col_scale * norm;
+        const double inv_norm = 1.0 / norm;
+        if (std::isfinite(inv_norm)) {
+            kernels::scaled_copy(y, n_rows, inv_norm, y, kernels::Engine::Team, pol);
+        } else {
+            for (arma::uword i = 0; i < Y.n_rows; ++i) y[i] /= norm;
+        }
     }
     return R;
 }
 
-double max_column_norm(const arma::mat& X) {
+double max_column_norm(const arma::mat& X, const ExecutionPolicy& pol) {
     double out = 0.0;
+    const auto n_rows = static_cast<std::int64_t>(X.n_rows);
     for (arma::uword j = 0; j < X.n_cols; ++j) {
-        out = std::max(out, arma::norm(X.col(j), 2));
+        out = std::max(out, kernels::norm2(X.colptr(j), n_rows, kernels::Engine::Team, pol));
     }
     return out;
 }
 
-arma::mat orthonormal_basis(const arma::mat& X, double ref_norm, double rel_tol) {
+arma::mat orthonormal_basis(const arma::mat& X, double ref_norm, double rel_tol, const ExecutionPolicy& pol) {
     if (X.n_rows == 0 || X.n_cols == 0) {
         return arma::mat(X.n_rows, 0);
     }
@@ -437,15 +652,26 @@ arma::mat orthonormal_basis(const arma::mat& X, double ref_norm, double rel_tol)
     if (!X.is_finite()) {
         throw std::runtime_error("orthonormal_basis: input contains NaN or Inf");
     }
-    // X = Q R, and R = U diag(s) V', so the left singular vectors of X are Q U.
-    arma::mat Q = X;
+    const double scale = arma::abs(X).max();
+    if (scale == 0.0) {
+        return arma::mat(X.n_rows, 0);
+    }
+    // X = scale * Q_raw; Q_raw = Q R; R = U diag(s) V', so the left singular vectors of X are Q U.
+    arma::mat Q = divide_by_scale(X, scale);
+    const double scaled_ref = ref_norm / scale;
+    const arma::mat R = gram_schmidt(Q, pol);
     arma::mat U, V;
     arma::vec s;
-    svd_small(gram_schmidt(Q), U, s, V);
-    const arma::uword rank = count_above(s, rel_tol * std::max(ref_norm, s(0)));
+    if (!svd_small(R, U, s, V, pol)) {
+        throw std::runtime_error("orthonormal_basis: small SVD failed");
+    }
+    const double threshold = (s.is_empty() || rel_tol <= 0.0) ? 0.0 : rel_tol * std::max(scaled_ref, s(0));
+    const arma::uword rank = s.is_empty() ? 0 : count_above(s, threshold);
     arma::mat basis(X.n_rows, rank, arma::fill::none);
     if (rank > 0) {
-        kernels::gemm_small(Q, U.head_cols(rank), basis.memptr());
+        const kernels::ColumnMajor U_kept(U.memptr(), static_cast<std::int64_t>(U.n_rows),
+                                          static_cast<std::int64_t>(rank));
+        kernels::gemm_small(Q, U_kept, basis.memptr(), kernels::Engine::Team, pol);
     }
     return basis;
 }

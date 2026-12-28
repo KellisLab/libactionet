@@ -8,12 +8,14 @@
 
 #include "action/reduce_kernel.hpp"
 #include "decomposition/orthogonalization.hpp"
+#include "decomposition/svd_irbla.hpp"
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -81,7 +83,13 @@ Data make_data() {
 void check_direct(const arma::mat& S, const KernelReductionResult& r, bool rounded, const std::string& name) {
     arma::mat U, V;
     arma::vec s;
-    arma::svd_econ(U, s, V, S + r.B * r.A.t());
+    const arma::mat target = S + r.B * r.A.t();
+    if (!arma::svd_econ(U, s, V, target)) {
+        if (!arma::svd_econ(U, s, V, target, "both", "std")) {
+            report(false, name + ": reference svd_econ failed");
+            return;
+        }
+    }
     const arma::uword k = r.sigma.n_elem;
     check_small(max_abs(r.sigma / s.head(k) - 1.0), 1e-8, name + ": sigma matches the dense SVD");
     double vectors = 0.0;
@@ -149,7 +157,14 @@ void test_indicator(const Data& d) {
     dense.rmatmat_indicator(labels, n_levels, Y);
     check_small(max_abs(Y - expected), 1e-10, "indicator product, dense");
     sparse.rmatmat_indicator(arma::imat(kCells, 0), arma::uvec(), Y);
-    report(Y.n_rows == kGenes && Y.n_cols == 0, "indicator product without factors is empty");
+    report(Y.n_rows == kGenes && Y.n_cols == 0, "indicator product without factors is empty (sparse)");
+    dense.rmatmat_indicator(arma::imat(kCells, 0), arma::uvec(), Y);
+    report(Y.n_rows == kGenes && Y.n_cols == 0, "indicator product without factors is empty (dense)");
+    const arma::imat all_missing(kCells, 2, arma::fill::value(-1));
+    sparse.rmatmat_indicator(all_missing, arma::uvec{0, 0}, Y);
+    report(Y.n_rows == kGenes && Y.n_cols == 0, "indicator product with 0 total levels is empty (sparse)");
+    dense.rmatmat_indicator(all_missing, arma::uvec{0, 0}, Y);
+    report(Y.n_rows == kGenes && Y.n_cols == 0, "indicator product with 0 total levels is empty (dense)");
 
     const actionet::MatrixOperator* const ops[] = {&dense, &sparse};
     for (const actionet::MatrixOperator* op : ops) {
@@ -295,6 +310,55 @@ void test_field_entry_points(const Data& d, const T& S, const std::string& stora
     }
 }
 
+bool bitwise(const arma::mat& a, const arma::mat& b) {
+    return arma::size(a) == arma::size(b) &&
+           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+}
+
+void test_operator_policy_determinism(const Data& d) {
+    actionet::ExecutionPolicy pol1;
+    pol1.n_threads = 1;
+    actionet::ExecutionPolicy pol2;
+    pol2.n_threads = 2;
+    pol2.min_parallel_work = 1;
+
+    // Exercise multi-block parallel paths (> 2 * kBlockRows = 2048 rows) as well as d.sparse.
+    const arma::uword tall_cells = 2500;
+    arma::mat X_tall = arma::abs(actionet::randNorm(tall_cells, 4, 11)) * arma::abs(actionet::randNorm(4, kGenes, 12));
+    arma::Col<arma::sword> tall_labels(tall_cells);
+    for (arma::uword i = 0; i < tall_cells; ++i) tall_labels(i) = static_cast<arma::sword>(i % 4);
+    X_tall.elem(arma::find(X_tall < 1.5)).zeros();
+    const arma::sp_mat S_tall(X_tall);
+
+    const auto check_pair = [&](const arma::sp_mat& S, const arma::Col<arma::sword>& labels, const std::string& tag) {
+        const actionet::SparseMatrixOperator op1(actionet::view_of(S), pol1);
+        const actionet::SparseMatrixOperator op2(actionet::view_of(S), pol2);
+        report(op1.execution_policy().n_threads == 1 && op2.execution_policy().n_threads == 2,
+               "SparseMatrixOperator exposes execution_policy (" + tag + ")");
+
+        const actionet::SVDResult svd1 = actionet::svdIRLB(op1, kK, 1000, 0, false);
+        const actionet::SVDResult svd2 = actionet::svdIRLB(op2, kK, 1000, 0, false);
+        report(bitwise(svd1.U, svd2.U) && bitwise(svd1.V, svd2.V) && bitwise(svd1.sigma, svd2.sigma) &&
+                   svd1.diagnostics.n_matvec == svd2.diagnostics.n_matvec,
+               "svdIRLB bitwise matches n_threads=1 vs n_threads=2 (" + tag + ")");
+
+        const KernelReductionResult r1 = actionet::reduceKernel_Operator(op1, kK, actionet::ALG_IRLB, 0, 0, false);
+        const KernelReductionResult r2 = actionet::reduceKernel_Operator(op2, kK, actionet::ALG_IRLB, 0, 0, false);
+        arma::mat Z1, Z2;
+        op1.rmatmat_indicator(labels, arma::uvec{4}, Z1);
+        op2.rmatmat_indicator(labels, arma::uvec{4}, Z2);
+        const KernelReductionResult b1 = actionet::orthogonalize(op1, r1, Z1, actionet::ALG_IRLB);
+        const KernelReductionResult b2 = actionet::orthogonalize(op2, r2, Z2, actionet::ALG_IRLB);
+        report(bitwise(b1.S_r, b2.S_r) && bitwise(b1.sigma, b2.sigma) && bitwise(b1.U, b2.U) &&
+                   bitwise(b1.A, b2.A) && bitwise(b1.B, b2.B) &&
+                   b1.svd_diagnostics.n_matvec == b2.svd_diagnostics.n_matvec,
+               "orthogonalize bitwise matches n_threads=1 vs n_threads=2 (" + tag + ")");
+    };
+
+    check_pair(d.sparse, d.labels, "150x60");
+    check_pair(S_tall, tall_labels, "2500x60");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -307,6 +371,7 @@ int main() {
     test_history_check(d);
     test_field_entry_points(d, d.dense, "dense");
     test_field_entry_points(d, d.sparse, "sparse");
+    test_operator_policy_determinism(d);
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

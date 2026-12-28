@@ -75,6 +75,7 @@ public:
             ParallelGuard::Worker w(guard);
             std::vector<float> scratch;
             Candidates candidates;
+            candidates.reserve(query_k);
             #pragma omp for nowait schedule(dynamic, 64)
             for (long long i = 0; i < n; ++i) {
                 w.run([&] {

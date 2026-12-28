@@ -25,7 +25,7 @@
   * Halko results change (T3): `C_runSVDSparse` / `C_runSVDDense` with `algorithm = 1` and `C_reduceKernelSparse` / `C_reduceKernelDense` with `svd_alg = 1`. Regenerate R reference outputs that include Halko. Seeds 0 and 1 now give different results; before, both used the same sketch.
   * `C_perturbedSVD`, `C_reduceKernel*` and the orthogonalization wrappers can return columns with flipped signs (`U` and `V` negated together); values are otherwise unchanged. Update tests that compare signed columns.
   * Halko no longer loses rank on small-scale input (entries around 1e-3 and below).
-  * `gram_schmidt` is removed from `utils_internal/utils_decomp.hpp`, and `randNorm` now takes `(arma::uword, arma::uword, std::uint64_t)`. Nothing in `actionet-r` calls either (checked at `bfaf1e8`).
+  * The old single-pass `gram_schmidt` (with an absolute 1e-4 cutoff) was removed from `utils_internal/utils_decomp.hpp` (D22 later added a team-parallel reorthogonalized `gram_schmidt`), and `randNorm` now takes `(arma::uword, arma::uword, std::uint64_t)`. Nothing in `actionet-r` calls either (checked at `bfaf1e8`).
   * Verified in R (2026-12-26, Linux, R 4.6.1): the rebuild has no warnings and testthat passes (24 tests, 94 expectations).
 * `actionet-r` after bumping this submodule past P4 slice B (2026-12-15; see `context/DECISIONS.md` "IRLB iteration limit, basis width and SVD diagnostics"):
   * Results change only where IRLB was invalid before (T3): when it stops at `max_it` without converging, and when `dim + 7 > min(nrow, ncol)`. Converged results are bitwise unchanged.

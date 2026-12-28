@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace actionet {
@@ -149,16 +150,25 @@ CSRGraph union_graph(NeighborRows& rows, const ExecutionPolicy& pol) {
             g.data[reverse] = weight;
         }
     });
-    for_cells(n, pol, [&](std::size_t cell) {
-        const CSROffset begin = g.indptr[cell];
-        const CSROffset size = g.indptr[cell + 1] - begin;
-        if (size == rows.size(cell)) return;  // nothing was added
-        std::vector<Neighbor> row(size);
-        for (CSROffset p = 0; p < size; ++p) row[p] = {g.indices[begin + p], g.data[begin + p]};
-        std::sort(row.begin(), row.end(), by_id);
-        for (CSROffset p = 0; p < size; ++p) {
-            g.indices[begin + p] = row[p].id;
-            g.data[begin + p] = row[p].value;
+    const auto n_i64 = static_cast<std::int64_t>(n);
+    parallel_for_safe(0, (n_i64 + kCellsPerTask - 1) / kCellsPerTask, pol, Schedule::Dynamic(1),
+                      [&](std::ptrdiff_t t) {
+        const std::int64_t end = std::min(n_i64, (t + 1) * kCellsPerTask);
+        std::vector<Neighbor> row;
+        for (std::int64_t c = t * kCellsPerTask; c < end; ++c) {
+            const auto cell = static_cast<std::size_t>(c);
+            const CSROffset begin = g.indptr[cell];
+            const CSROffset size = g.indptr[cell + 1] - begin;
+            if (size == rows.size(cell)) continue;  // nothing was added
+            row.resize(static_cast<std::size_t>(size));
+            for (CSROffset p = 0; p < size; ++p) {
+                row[static_cast<std::size_t>(p)] = {g.indices[begin + p], g.data[begin + p]};
+            }
+            std::sort(row.begin(), row.end(), by_id);
+            for (CSROffset p = 0; p < size; ++p) {
+                g.indices[begin + p] = row[static_cast<std::size_t>(p)].id;
+                g.data[begin + p] = row[static_cast<std::size_t>(p)].value;
+            }
         }
     });
     return g;
@@ -170,7 +180,12 @@ NeighborRows::NeighborRows(std::size_t n_cells, int n_writers)
     : begin_(n_cells, nullptr), size_(n_cells, 0), writers_(static_cast<std::size_t>(std::max(n_writers, 1))) {}
 
 void NeighborRows::set(std::size_t cell, std::vector<Neighbor>& row, int writer) {
+    throw_if(cell >= n_cells(), "NeighborRows: cell ", cell, " is outside the valid range [0, ", n_cells(), ")");
+    throw_if(writer < 0 || static_cast<std::size_t>(writer) >= writers_.size(), "NeighborRows: writer ", writer,
+             " is outside the valid range [0, ", writers_.size(), ")");
     if (row.empty()) return;
+    throw_if(row.size() > std::numeric_limits<std::uint32_t>::max(), "NeighborRows: row of cell ", cell, " has ",
+             row.size(), " entries, exceeding uint32_t range");
     std::sort(row.begin(), row.end(), by_id);
     throw_if(row.back().id >= n_cells(), "NeighborRows: neighbor ", row.back().id, " of cell ", cell,
              " is outside the valid range [0, ", n_cells(), ")");

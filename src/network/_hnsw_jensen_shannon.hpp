@@ -44,13 +44,13 @@ namespace hnswlib {
         DISTFUNC<float> distance;
     };
 
-    constexpr std::int32_t kJsdBias = 0x3f800000 + 0x00800000;
+    constexpr std::uint32_t kJsdBias = 0x3f800000u + 0x00800000u;
 
     inline float jsd_term(float p, float q) {
         const float t = p + q;
-        std::int32_t bits;
+        std::uint32_t bits;
         std::memcpy(&bits, &t, sizeof(bits));
-        return t * static_cast<float>(bits - kJsdBias);
+        return t * static_cast<float>(static_cast<std::int32_t>(bits - kJsdBias));
     }
 
     inline float jsd_from_sum(const float* p, const float* q, std::size_t n, float sum) {
@@ -75,11 +75,12 @@ namespace hnswlib {
 #if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
 
 // S += t (bits(t) - bias) for one vector of elements, starting at i + OFFSET.
+// Subtract kJsdBias in unsigned 32-bit to avoid signed integer overflow UB on -0.0f.
 #define ACTIONET_JSD_STEP(S, OFFSET)                                                    \
     std::memcpy(&t, p + i + (OFFSET), sizeof(V));                                       \
     std::memcpy(&u, q + i + (OFFSET), sizeof(V));                                       \
     t += u;                                                                             \
-    S += t * __builtin_convertvector((I)t - kJsdBias, V);
+    S += t * __builtin_convertvector((I)((U)t - kJsdBias), V);
 
 // A macro and not a template: each version has to be compiled for its own target from the
 // start, since GCC splits vectors that the target lacks before it inlines.
@@ -87,6 +88,7 @@ namespace hnswlib {
     TARGET inline float NAME##_sum(const float* p, const float* q, std::size_t n) {     \
         typedef float V __attribute__((vector_size(BYTES)));                            \
         typedef std::int32_t I __attribute__((vector_size(BYTES)));                     \
+        typedef std::uint32_t U __attribute__((vector_size(BYTES)));                    \
         constexpr std::size_t W = (BYTES) / sizeof(float);                              \
         V s0 = {}, s1 = {}, s2 = {}, s3 = {}, t, u;                                     \
         std::size_t i = 0;                                                              \
@@ -126,11 +128,12 @@ namespace hnswlib {
     inline std::vector<JSDKernel> available_jsd_kernels() {
         std::vector<JSDKernel> kernels;
 #if defined(__x86_64__)
+        __builtin_cpu_init();
         kernels.push_back({"sse2", jsd_distance_128_sum, jsd_distance_128});
         if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
             kernels.push_back({"avx2", jsd_distance_avx2_sum, jsd_distance_avx2});
         }
-        if (__builtin_cpu_supports("avx512f")) {
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma")) {
             kernels.push_back({"avx512", jsd_distance_avx512_sum, jsd_distance_avx512});
         }
 #elif defined(__ARM_NEON)

@@ -199,6 +199,7 @@ public:
 
     // Throws std::invalid_argument if a value is NaN or not finite as float32.
     void check_finite(const ExecutionPolicy& pol) const {
+        if (X_.rows == 0) return;
         constexpr int64_t kRowsPerTask = 1024;
         const int64_t n_tasks = (X_.rows + kRowsPerTask - 1) / kRowsPerTask;
         actionet::parallel_for_safe(0, n_tasks, pol, actionet::Schedule::Static(), [&](std::ptrdiff_t t) {
@@ -235,7 +236,11 @@ private:
         }
         if (sum <= 0.0f) return false;
         const float inv = 1.0f / sum;
-        for (std::size_t d = 0; d < dim_; ++d) row[d] *= inv;
+        if (std::isfinite(inv)) {
+            for (std::size_t d = 0; d < dim_; ++d) row[d] *= inv;
+        } else {
+            for (std::size_t d = 0; d < dim_; ++d) row[d] /= sum;
+        }
         return true;
     }
 
@@ -284,9 +289,9 @@ actionet::CSRGraph build_graph(const DenseView& X, const actionet::BuildNetworkP
     const std::size_t hnsw_dim =
         checked_hnsw_dim(compute_hnsw_storage_dim(dim + (jsd ? hnswlib::kJsdExtraDims : 0), h.M));
     const RowReader reader(X, hnsw_dim, jsd);
-    reader.check_finite(pol);
 
-    actionet::NeighborRows rows(n, pol.resolved_threads(static_cast<int64_t>(n)));
+    const int query_threads = pol.resolved_threads(static_cast<int64_t>(n));
+    actionet::NeighborRows rows(n, query_threads);
     {
         say(pol, "\tBuilding index ... ");
         actionet::NeighborSearch search(p.distance_metric, n, dim, hnsw_dim, h.M, h.ef_construction, h.ef);
@@ -299,10 +304,17 @@ actionet::CSRGraph build_graph(const DenseView& X, const actionet::BuildNetworkP
         say(pol, p.algorithm == "knn" ? "\tConstructing kNN edges ... "
                                       : "\tConstructing adaptive-nearest neighbor graph ... ");
         PhaseTimer _t("query");
-        search.for_each_query(reader, query_k, pol, [&](std::size_t cell, const actionet::Candidates& nearest,
-                                                        int thread) {
+        ExecutionPolicy query_pol = pol;
+        query_pol.n_threads = query_threads;
+        struct alignas(64) ThreadRow {
+            std::vector<Neighbor> row;
+        };
+        std::vector<ThreadRow> row_scratch(static_cast<std::size_t>(query_threads));
+        search.for_each_query(reader, query_k, query_pol, [&](std::size_t cell, const actionet::Candidates& nearest,
+                                                              int thread) {
             const std::size_t count = n_keep(nearest);
-            std::vector<Neighbor> row(count);
+            std::vector<Neighbor>& row = row_scratch[static_cast<std::size_t>(thread)].row;
+            row.resize(count);
             for (std::size_t j = 0; j < count; ++j) {
                 row[j] = {static_cast<VertexIndex>(nearest[j].second), nearest[j].first};
             }
@@ -325,7 +337,6 @@ actionet::CSRGraph buildNetworkCore_KstarNN(const DenseView& X, const actionet::
                       p.density, h.M, h.ef_construction, h.ef);
         FLUSH;
     }
-    if (!(p.density > 0.0)) throw std::runtime_error("density must be positive for k*nn");
 
     const auto n = static_cast<std::size_t>(X.rows);
     if (n < 2) return make_empty_graph(n);
@@ -386,11 +397,15 @@ CSRGraph buildNetworkCore(const DenseView& X, const BuildNetworkParams& params, 
     }
     validate(X, "buildNetworkCore");
     throw_if(!is_floating(X.dtype), "buildNetworkCore: needs float32 or float64 input, got ", dtype_name(X.dtype));
-    if (X.rows > static_cast<int64_t>(std::numeric_limits<VertexIndex>::max())) {
+    if (X.rows > static_cast<int64_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("Point count exceeds the supported HNSW vertex range");
     }
 
     const ResolvedHnswParams hnsw = resolve_hnsw_params(params, static_cast<std::size_t>(X.rows));
+    if (params.algorithm == "k*nn" && !(params.density > 0.0)) {
+        throw std::runtime_error("density must be positive for k*nn");
+    }
+    RowReader(X, static_cast<std::size_t>(X.cols), false).check_finite(pol);
     return params.algorithm == "k*nn" ? buildNetworkCore_KstarNN(X, params, hnsw, pol)
                                       : buildNetworkCore_KNN(X, params, hnsw, pol);
 }
@@ -444,13 +459,6 @@ buildNetwork(const arma::mat& H, std::string algorithm, std::string distance_met
              double density, int thread_no, double M, double ef_construction,
              double ef, bool mutual_edges_only, int k)
 {
-    if (distance_metrics.find(distance_metric) == distance_metrics.end()) {
-        throw std::runtime_error("Invalid distance metric specified for hnswlib; must be one of jsd, l2, ip");
-    }
-    if (nn_approaches.find(algorithm) == nn_approaches.end()) {
-        throw std::runtime_error("Invalid nearest neighbors approach specified;  must be one of k*nn or knn");
-    }
-
     BuildNetworkParams params;
     params.algorithm = std::move(algorithm);
     params.distance_metric = std::move(distance_metric);

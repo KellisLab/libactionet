@@ -156,16 +156,19 @@ public:
         multiply(x0_, alpha, iterates[0]);
         add(iterates[0], 0.0, x0_, teleport, nullptr);
 
-        double mu_pp = 1.0;
-        double mu_p = 1.0 / alpha;
+        // Track the bounded ratio r_k = mu_{k-1} / mu_k instead of mu_k = T_k(1 / alpha),
+        // which overflows double for small alpha or large max_it.
+        double r_prev = alpha;  // mu_0 / mu_1 = 1 / (1 / alpha)
         for (int it = 0; it < max_it; ++it) {
-            const double mu = 2.0 / alpha * mu_p - mu_pp;
+            // mu = (2 / alpha) * mu_p - mu_pp  =>  mu_p / mu = alpha / (2 - alpha * r_prev)
+            const double inv = 1.0 / (2.0 - alpha * r_prev);
+            const double r = alpha * inv;        // mu_p / mu
+            const double ratio_pp = r_prev * r;  // mu_pp / mu
             const double* current = iterates[at].memptr();
             arma::mat& next = iterates[(at + 1) % 3];
-            multiply(current, 2.0 * (mu_p / mu), next);
-            const double change = add(next, -mu_pp / mu, previous, 2.0 * mu_p / (alpha * mu) * teleport, current);
-            mu_pp = mu_p;
-            mu_p = mu;
+            multiply(current, 2.0 * r, next);
+            const double change = add(next, -ratio_pp, previous, 2.0 * inv * teleport, current);
+            r_prev = r;
             previous = current;
             at = (at + 1) % 3;
             if (change < tol) break;
@@ -265,12 +268,15 @@ namespace actionet {
     arma::mat diffuse(const PreparedGraph& P, const DenseView& X0, const DiffusionParams& params,
                       const ExecutionPolicy& pol) {
         validate(X0, "diffuse");
+        throw_if(P.G.rows != P.G.cols, "diffuse: the graph must be square, got ", P.G.rows, " x ", P.G.cols);
         throw_if(X0.rows != P.G.rows, "diffuse: the scores have ", X0.rows, " rows, but the graph has ", P.G.rows,
                  " nodes");
+        const auto n = static_cast<arma::uword>(X0.rows);
+        throw_if(P.left.n_elem != n || P.right.n_elem != n, "diffuse: PreparedGraph scaling vectors (", P.left.n_elem,
+                 ", ", P.right.n_elem, ") do not match graph size ", n);
         throw_if(!(params.alpha >= 0.0 && params.alpha <= 1.0), "'alpha' must be in [0, 1]");
 
         const auto k = static_cast<arma::uword>(X0.cols);
-        const auto n = static_cast<arma::uword>(X0.rows);
         if (k == 0 || n == 0 || params.alpha == 0.0) return materialize(X0.t(), pol);
 
         arma::mat owned;
