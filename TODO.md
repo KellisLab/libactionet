@@ -1,5 +1,7 @@
 ## Primary
 * Replace remaining GPL-3 `include/extern/uwot/` and `include/extern/umappp/` layout headers before public MIT release (tracked in `plans/core_cleanup/PL_umap_layout.md`; dead unused GPL/LGPL headers `uwot/rng.h`, `uwot/rparallel.h`, `uwot/smooth_knn.h`, `RcppPerpendicular.h`, and `_EXCLUDE/extern/asa241.cc` were removed in `880be74`).
+* Replace IRLB (`src/decomposition/svd_irbla.cpp`) with a clean-room implementation before the public MIT release: it is derived from the GPL-3 R package irlba. Scope, provenance rules and contracts: actionet-python `plans/core_cleanup/PI_irlb_cleanroom.md`.
+* Submit the hnswlib race fixes upstream (draft: actionet-python `plans/core_cleanup/HNSWLIB_UPSTREAM_PR.md`), then drop the patches in `vendor/patches/hnswlib/` that a release makes unnecessary.
 * Legacy arma::field vs typed structs
   * dual return system across frontends
   * inconsistent return types
