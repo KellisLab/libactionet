@@ -21,11 +21,11 @@ note = "Python and standalone builds only; R builds use RcppArmadillo's copy."
 "include/extern/armadillo/NOTICE.txt" = "NOTICE.txt"
 
 [hnswlib]
-version = "0.8.0"
+version = "0.9.0"
 url = "https://github.com/nmslib/hnswlib"
-archive = "https://github.com/nmslib/hnswlib/archive/refs/tags/v0.8.0.tar.gz"
+archive = "https://github.com/nmslib/hnswlib/archive/refs/tags/v0.9.0.tar.gz"
 license = "Apache-2.0"
-sha256 = "cc44b429597570720e204758fcd2b32d3118312e4fa92ba54e3567dc7a8e7c72"
+sha256 = "eef51dcf85709cdb96512192b0e9c430aa7fc2af3f96bdf4424166093662de02"
 patches = [
     "hnswlib/0001-level-generator-lock.patch",
     "hnswlib/0002-entry-point-under-lock.patch",
