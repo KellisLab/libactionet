@@ -38,11 +38,11 @@ used_by = ["src/network/_hnsw_imp.hpp"]
 "include/extern/hnswlib/LICENSE" = "LICENSE"
 
 [aarand]
-version = "f61f6b0 (2022-08-28)"
+version = "1.1.0"
 url = "https://github.com/LTLA/aarand"
-archive = "https://github.com/LTLA/aarand/archive/f61f6b08453cfa8d2681f32b795626f8cd21c724.tar.gz"
+archive = "https://github.com/LTLA/aarand/archive/refs/tags/v1.1.0.tar.gz"
 license = "MIT"
-sha256 = "644ea4dad30bf96c9289d33d50ad8422cc6d5d36dfb2fb6ed482b1f00414339c"
+sha256 = "faca4ee2aa16c00164ca8d79629673b49971f2d1986f3aa4fafe1679f5a57bcf"
 used_by = ["src/utils_internal/utils_decomp.cpp", "src/tools/xicor.cpp"]
 note = "The random streams of IRLB, Halko and XICOR depend on it (tests/test_decomp_utils.cpp pins them)."
 

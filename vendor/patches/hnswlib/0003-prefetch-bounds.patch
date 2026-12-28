@@ -4,6 +4,11 @@ The USE_SSE prefetches in searchBaseLayer, searchBaseLayerST and
 repairConnectionsForUpdate read the link after the current one without a bound.
 On a full upper-level list that is past the end of the allocation. On a full
 level-0 list it reads vector data as a node ID.
+AddressSanitizer reports a heap-buffer-overflow in searchBaseLayer without this patch:
+
+  c++ -std=c++17 -O1 -g -fsanitize=address -Iinclude/extern tests/test_hnsw_insert.cpp && ./a.out
+
+(on x86-64, or on an Apple silicon Mac with -arch x86_64).
 
 Results: unchanged, prefetches are only hints.
 Upstream: not fixed in v0.9.0 or v0.10.0-rc.2 (checked 2026-12-28). In v0.10,
