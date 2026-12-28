@@ -1,0 +1,128 @@
+# Third-party code in include/extern and src/extern. vendor.py checks and updates it.
+#
+# files    committed path = path in the archive, without its top-level directory
+#          (a trailing "/" means the whole directory)
+# sha256   hash of the upstream files, before patches (vendor.py computes it)
+# patches  local changes, applied in this order; each file states its reason
+# used_by  first-party files that include it
+
+[armadillo]
+version = "15.2.3"
+url = "https://arma.sourceforge.net"
+archive = "https://sourceforge.net/projects/arma/files/armadillo-15.2.3.tar.xz/download"
+license = "Apache-2.0"
+sha256 = "8b80b55d9c578c72ecae2c39a0c181809756a384f3b54774c5ee0e39aeee48ab"
+used_by = ["include/libactionet_config.hpp"]
+note = "Python and standalone builds only; R builds use RcppArmadillo's copy."
+
+[armadillo.files]
+"include/extern/armadillo/" = "include/"
+"include/extern/armadillo/LICENSE.txt" = "LICENSE.txt"
+"include/extern/armadillo/NOTICE.txt" = "NOTICE.txt"
+
+[hnswlib]
+version = "0.8.0"
+url = "https://github.com/nmslib/hnswlib"
+archive = "https://github.com/nmslib/hnswlib/archive/refs/tags/v0.8.0.tar.gz"
+license = "Apache-2.0"
+sha256 = "cc44b429597570720e204758fcd2b32d3118312e4fa92ba54e3567dc7a8e7c72"
+patches = [
+    "hnswlib/0001-level-generator-lock.patch",
+    "hnswlib/0002-entry-point-under-lock.patch",
+    "hnswlib/0003-prefetch-bounds.patch",
+]
+used_by = ["src/network/_hnsw_imp.hpp"]
+
+[hnswlib.files]
+"include/extern/hnswlib/" = "hnswlib/"
+"include/extern/hnswlib/LICENSE" = "LICENSE"
+
+[aarand]
+version = "f61f6b0 (2022-08-28)"
+url = "https://github.com/LTLA/aarand"
+archive = "https://github.com/LTLA/aarand/archive/f61f6b08453cfa8d2681f32b795626f8cd21c724.tar.gz"
+license = "MIT"
+sha256 = "644ea4dad30bf96c9289d33d50ad8422cc6d5d36dfb2fb6ed482b1f00414339c"
+used_by = ["src/utils_internal/utils_decomp.cpp", "src/tools/xicor.cpp"]
+note = "The random streams of IRLB, Halko and XICOR depend on it (tests/test_decomp_utils.cpp pins them)."
+
+[aarand.files]
+"include/extern/aarand/aarand.hpp" = "include/aarand/aarand.hpp"
+"include/extern/aarand/LICENSE" = "LICENSE"
+
+[pcg]
+version = "b1e0797 (2014-12-02)"
+url = "https://github.com/imneme/pcg-cpp"
+archive = "https://github.com/imneme/pcg-cpp/archive/b1e0797e0a3ac7b548826cf6a4b954f0c3d25b1d.tar.gz"
+license = "Apache-2.0"
+sha256 = "e4f4f3749d2ce36e030220e66869548159e8601cfba52cbc0be79a3196887533"
+used_by = ["src/visualization/_uwot_rng.hpp"]
+note = "Not upgraded: only the uwot layout uses it, and both go with phase PL."
+
+[pcg.files]
+"include/extern/pcg/pcg_extras.hpp" = "include/pcg_extras.hpp"
+"include/extern/pcg/pcg_random.hpp" = "include/pcg_random.hpp"
+"include/extern/pcg/pcg_uint128.hpp" = "include/pcg_uint128.hpp"
+"include/extern/pcg/LICENSE.txt" = "LICENSE.txt"
+
+[fastapprox]
+version = "259f553"
+url = "https://github.com/pmineiro/fastapprox"
+archive = "https://github.com/pmineiro/fastapprox/archive/259f553d6f8463e4cb4ad5d0275bf2960ae98e41.tar.gz"
+license = "BSD-3-Clause (in the headers)"
+sha256 = "be990a7a9ae5a32a223b72bf653209e7b77bf3ca07eedcc981db0f0c84775645"
+used_by = [
+    "include/io/backed_h5ad/backed_sparse_matrix_operator.hpp",
+    "src/io/backed_h5ad/backed_dense_matrix_operator.cpp",
+]
+note = "Goes with phase P8 (exact log1p). Its notice must stay: src/network/_hnsw_jensen_shannon.hpp uses its fasterlog2 formula."
+
+[fastapprox.files]
+"include/extern/fastapprox/fastlog.h" = "fastapprox/src/fastlog.h"
+"include/extern/fastapprox/sse.h" = "fastapprox/src/sse.h"
+
+[colorspace]
+version = "2010, reformatted"
+url = "https://getreuer.info/posts/colorspace/"
+license = "BSD-2-Clause (in the files)"
+sha256 = "63888a1e22548ac24e5797a56ccd151bd0c06afd868b57b42ed18268669625bd"
+used_by = ["src/visualization/color_map.cpp"]
+note = "No archive to update from: the files were reformatted, and their license text was restored in 2026-12."
+
+[colorspace.files]
+"include/extern/colorspace.h" = ""
+"src/extern/colorspace.cpp" = ""
+
+[StatsLib]
+version = "3.4.0"
+url = "https://github.com/kthohr/stats"
+archive = "https://github.com/kthohr/stats/archive/refs/tags/v3.4.0.tar.gz"
+license = "Apache-2.0"
+sha256 = "121a9e526c06ca67eae901ccd69d774a282f8f2d6d07b7e0f4420b03e7365d8b"
+used_by = []
+
+[StatsLib.files]
+"include/extern/StatsLib/" = "include/"
+
+[gcem]
+version = "1.18.0"
+url = "https://github.com/kthohr/gcem"
+archive = "https://github.com/kthohr/gcem/archive/refs/tags/v1.18.0.tar.gz"
+license = "Apache-2.0"
+sha256 = "f84771ba66d48677ed96653e4b86d56f5cedb3bba242ba6449372cd92d1c4c64"
+used_by = []
+note = "Needed by StatsLib only."
+
+[gcem.files]
+"include/extern/gcem/" = "include/"
+
+[uwot]
+version = "0.2.4, modified"
+url = "https://github.com/jlmelville/uwot"
+license = "GPL-3.0"
+unchecked = true
+used_by = ["src/visualization/uwot_actionet.cpp"]
+note = "GPL-3 and removed by phase PL; not checked."
+
+[uwot.files]
+"include/extern/uwot/" = ""

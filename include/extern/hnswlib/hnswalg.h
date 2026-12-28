@@ -60,7 +60,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     std::unordered_map<labeltype, tableint> label_lookup_;
 
     std::default_random_engine level_generator_;
-    std::mutex level_generator_lock_;  // ACTIONet patch 1 (VENDORED_PATCHES.md)
+    std::mutex level_generator_lock_;  // ACTIONet patch 1 (vendor/patches/hnswlib)
     std::default_random_engine update_probability_generator_;
 
     mutable std::atomic<long> metric_distance_computations{0};
@@ -266,7 +266,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             size_t size = getListCount((linklistsizeint*)data);
             tableint *datal = (tableint *) (data + 1);
 #ifdef USE_SSE
-            // ACTIONet patch 3 (VENDORED_PATCHES.md): guard lookahead prefetches against link-list bounds
+            // ACTIONet patch 3: guard lookahead prefetches against link-list bounds
             if (size > 0) {
                 _mm_prefetch((char *) (visited_array + *datal), _MM_HINT_T0);
                 _mm_prefetch((char *) (visited_array + *datal + 64), _MM_HINT_T0);
@@ -377,7 +377,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
 
 #ifdef USE_SSE
-            // ACTIONet patch 3 (VENDORED_PATCHES.md): guard lookahead prefetches against link-list bounds
+            // ACTIONet patch 3: guard lookahead prefetches against link-list bounds
             if (size > 0) {
                 _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
                 _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
@@ -1106,7 +1106,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                     int size = getListCount(data);
                     tableint *datal = (tableint *) (data + 1);
 #ifdef USE_SSE
-                    // ACTIONet patch 3 (VENDORED_PATCHES.md): guard lookahead prefetches against link-list bounds
+                    // ACTIONet patch 3: guard lookahead prefetches against link-list bounds
                     if (size > 0) {
                         _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
                     }

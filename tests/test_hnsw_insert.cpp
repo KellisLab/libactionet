@@ -1,6 +1,6 @@
 // Parallel insertion into the vendored hnswlib index: every point ends up in the
 // index and finds itself.  It uses std::thread, not OpenMP, so that ThreadSanitizer
-// can check the vendored patches (include/extern/hnswlib/VENDORED_PATCHES.md)
+// can check the vendored patches (vendor/patches/hnswlib)
 // without an instrumented OpenMP runtime:
 //
 //   c++ -std=c++17 -O1 -g -fsanitize=thread -Iinclude/extern tests/test_hnsw_insert.cpp && ./a.out

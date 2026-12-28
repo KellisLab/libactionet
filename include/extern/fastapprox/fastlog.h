@@ -44,7 +44,7 @@
 #include <stdint.h>
 #include "sse.h"
 
-static inline float
+static inline float 
 fastlog2 (float x)
 {
   union { float f; uint32_t i; } vx = { x };
@@ -53,7 +53,7 @@ fastlog2 (float x)
   y *= 1.1920928955078125e-7f;
 
   return y - 124.22551499f
-           - 1.498030302f * mx.f
+           - 1.498030302f * mx.f 
            - 1.72587999f / (0.3520887068f + mx.f);
 }
 
@@ -63,7 +63,7 @@ fastlog (float x)
   return 0.69314718f * fastlog2 (x);
 }
 
-static inline float
+static inline float 
 fasterlog2 (float x)
 {
   union { float f; uint32_t i; } vx = { x };
@@ -99,7 +99,7 @@ vfastlog2 (v4sf x)
   const v4sf c_0_3520087068 = v4sfl (0.3520887068f);
 
   return y - c_124_22551499
-           - c_1_498030302 * mx.f
+           - c_1_498030302 * mx.f 
            - c_1_725877999 / (c_0_3520087068 + mx.f);
 }
 
@@ -111,7 +111,7 @@ vfastlog (v4sf x)
   return c_0_69314718 * vfastlog2 (x);
 }
 
-static inline v4sf
+static inline v4sf 
 vfasterlog2 (v4sf x)
 {
   union { v4sf f; v4si i; } vx = { x };

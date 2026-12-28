@@ -1,0 +1,99 @@
+Keep the lookahead prefetches inside the link lists (x86 only)
+
+The USE_SSE prefetches in searchBaseLayer, searchBaseLayerST and
+repairConnectionsForUpdate read the link after the current one without a bound.
+On a full upper-level list that is past the end of the allocation. On a full
+level-0 list it reads vector data as a node ID.
+
+Results: unchanged, prefetches are only hints.
+Upstream: not fixed in v0.9.0 or v0.10.0-rc.2 (checked 2026-12-28). In v0.10,
+HNSWLIB_USE_PREFETCH=0 turns the prefetches off instead.
+
+diff --git a/include/extern/hnswlib/hnswalg.h b/include/extern/hnswlib/hnswalg.h
+--- a/include/extern/hnswlib/hnswalg.h
++++ b/include/extern/hnswlib/hnswalg.h
+@@ -266,18 +266,25 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+             size_t size = getListCount((linklistsizeint*)data);
+             tableint *datal = (tableint *) (data + 1);
+ #ifdef USE_SSE
+-            _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
+-            _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
+-            _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
+-            _mm_prefetch(getDataByInternalId(*(datal + 1)), _MM_HINT_T0);
++            // ACTIONet patch 3: guard lookahead prefetches against link-list bounds
++            if (size > 0) {
++                _mm_prefetch((char *) (visited_array + *datal), _MM_HINT_T0);
++                _mm_prefetch((char *) (visited_array + *datal + 64), _MM_HINT_T0);
++                _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
++                if (size > 1) {
++                    _mm_prefetch(getDataByInternalId(*(datal + 1)), _MM_HINT_T0);
++                }
++            }
+ #endif
+ 
+             for (size_t j = 0; j < size; j++) {
+                 tableint candidate_id = *(datal + j);
+ //                    if (candidate_id == 0) continue;
+ #ifdef USE_SSE
+-                _mm_prefetch((char *) (visited_array + *(datal + j + 1)), _MM_HINT_T0);
+-                _mm_prefetch(getDataByInternalId(*(datal + j + 1)), _MM_HINT_T0);
++                if (j + 1 < size) {
++                    _mm_prefetch((char *) (visited_array + *(datal + j + 1)), _MM_HINT_T0);
++                    _mm_prefetch(getDataByInternalId(*(datal + j + 1)), _MM_HINT_T0);
++                }
+ #endif
+                 if (visited_array[candidate_id] == visited_array_tag) continue;
+                 visited_array[candidate_id] = visited_array_tag;
+@@ -370,19 +377,26 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+             }
+ 
+ #ifdef USE_SSE
+-            _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
+-            _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
+-            _mm_prefetch(data_level0_memory_ + (*(data + 1)) * size_data_per_element_ + offsetData_, _MM_HINT_T0);
+-            _mm_prefetch((char *) (data + 2), _MM_HINT_T0);
++            // ACTIONet patch 3: guard lookahead prefetches against link-list bounds
++            if (size > 0) {
++                _mm_prefetch((char *) (visited_array + *(data + 1)), _MM_HINT_T0);
++                _mm_prefetch((char *) (visited_array + *(data + 1) + 64), _MM_HINT_T0);
++                _mm_prefetch(data_level0_memory_ + (*(data + 1)) * size_data_per_element_ + offsetData_, _MM_HINT_T0);
++                if (size > 1) {
++                    _mm_prefetch((char *) (data + 2), _MM_HINT_T0);
++                }
++            }
+ #endif
+ 
+             for (size_t j = 1; j <= size; j++) {
+                 int candidate_id = *(data + j);
+ //                    if (candidate_id == 0) continue;
+ #ifdef USE_SSE
+-                _mm_prefetch((char *) (visited_array + *(data + j + 1)), _MM_HINT_T0);
+-                _mm_prefetch(data_level0_memory_ + (*(data + j + 1)) * size_data_per_element_ + offsetData_,
+-                                _MM_HINT_T0);  ////////////
++                if (j < size) {
++                    _mm_prefetch((char *) (visited_array + *(data + j + 1)), _MM_HINT_T0);
++                    _mm_prefetch(data_level0_memory_ + (*(data + j + 1)) * size_data_per_element_ + offsetData_,
++                                    _MM_HINT_T0);  ////////////
++                }
+ #endif
+                 if (!(visited_array[candidate_id] == visited_array_tag)) {
+                     visited_array[candidate_id] = visited_array_tag;
+@@ -1092,11 +1106,16 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
+                     int size = getListCount(data);
+                     tableint *datal = (tableint *) (data + 1);
+ #ifdef USE_SSE
+-                    _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
++                    // ACTIONet patch 3: guard lookahead prefetches against link-list bounds
++                    if (size > 0) {
++                        _mm_prefetch(getDataByInternalId(*datal), _MM_HINT_T0);
++                    }
+ #endif
+                     for (int i = 0; i < size; i++) {
+ #ifdef USE_SSE
+-                        _mm_prefetch(getDataByInternalId(*(datal + i + 1)), _MM_HINT_T0);
++                        if (i + 1 < size) {
++                            _mm_prefetch(getDataByInternalId(*(datal + i + 1)), _MM_HINT_T0);
++                        }
+ #endif
+                         tableint cand = datal[i];
+                         dist_t d = fstdistfunc_(dataPoint, getDataByInternalId(cand), dist_func_param_);
