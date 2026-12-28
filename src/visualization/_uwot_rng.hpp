@@ -62,8 +62,7 @@ inline std::uint64_t pack_seeds(std::uint32_t hi, std::uint32_t lo) noexcept {
 }
 
 // Draw a uniformly distributed value from a std::mt19937_64. Using
-// std::uniform_int_distribution here (rather than StatsLib) keeps the seed
-// factories self-contained and free of Armadillo/StatsLib pulls.
+// std::uniform_int_distribution keeps the seed factories self-contained.
 inline std::uint64_t draw_u64(std::mt19937_64& engine) {
     std::uniform_int_distribution<std::uint64_t> dist(
         0, (std::numeric_limits<std::uint64_t>::max)());

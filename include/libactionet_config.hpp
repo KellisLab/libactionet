@@ -41,17 +41,10 @@
 
 ////////////////////////////////////////////////////////////////
 
-// StatsLib build configuration
-#define STATS_ENABLE_ARMA_WRAPPERS
-#define STATS_GO_INLINE
-
 //#define LIBACTIONET_BUILD_R // For testing
 
 // Configurations for R and Python interface
 #if defined(LIBACTIONET_BUILD_R)
-
-    // Use RcppArmadillo for StatsLib
-    #define USE_RCPP_ARMADILLO
 
     // #define ARMA_32BIT_WORD // Automatically set by RcppArmadillo
     #include <RcppArmadillo.h>

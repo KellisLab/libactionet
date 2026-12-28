@@ -93,29 +93,6 @@ note = "No archive to update from: the files were reformatted, and their license
 "include/extern/colorspace.h" = ""
 "src/extern/colorspace.cpp" = ""
 
-[StatsLib]
-version = "3.4.0"
-url = "https://github.com/kthohr/stats"
-archive = "https://github.com/kthohr/stats/archive/refs/tags/v3.4.0.tar.gz"
-license = "Apache-2.0"
-sha256 = "121a9e526c06ca67eae901ccd69d774a282f8f2d6d07b7e0f4420b03e7365d8b"
-used_by = []
-
-[StatsLib.files]
-"include/extern/StatsLib/" = "include/"
-
-[gcem]
-version = "1.18.0"
-url = "https://github.com/kthohr/gcem"
-archive = "https://github.com/kthohr/gcem/archive/refs/tags/v1.18.0.tar.gz"
-license = "Apache-2.0"
-sha256 = "f84771ba66d48677ed96653e4b86d56f5cedb3bba242ba6449372cd92d1c4c64"
-used_by = []
-note = "Needed by StatsLib only."
-
-[gcem.files]
-"include/extern/gcem/" = "include/"
-
 [uwot]
 version = "0.2.4, modified"
 url = "https://github.com/jlmelville/uwot"

@@ -209,7 +209,6 @@ endif()
 ## Add included headers
 target_include_directories(
         actionet
-        PRIVATE "${actionet_SOURCE_DIR}/include/extern/gcem"
         PUBLIC "${actionet_SOURCE_DIR}/include/extern"
         PUBLIC "${actionet_SOURCE_DIR}/include"
 )

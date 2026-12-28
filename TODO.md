@@ -116,7 +116,6 @@
 * Duplicate JSD functions (wtf?) in "network_construction" and hnsw (space_js.h)
     * Moved to "network_construction_ext"
 * Replace and remove inlined "ParallelFor" in build_network.
-* Update StatsLib
 * Fix duplicate PCG headers
 * Fix threading (RcppThread, mini_thread, inline, OpenMP)
   * OpenMP is now the threading model.
