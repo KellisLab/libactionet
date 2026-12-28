@@ -6,7 +6,7 @@
 //
 // Every output element is owned by one thread and accumulated in float64 in
 // increasing inner index, the order of Armadillo's serial sparse-dense products
-// (15.2.3, glue_times_sparse_dense).  Results are therefore identical for every
+// (15.8.1, glue_times_sparse_dense).  Results are therefore identical for every
 // thread count, and bitwise equal to Armadillo's sp_mat * mat, sp_mat * vec and
 // sp_mat.t() * mat/vec for float64 data, except where Armadillo calls BLAS gemv:
 // k >= 2 with k == (inner dimension of the product) / 100, outside an OpenMP

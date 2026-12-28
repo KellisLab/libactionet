@@ -489,7 +489,7 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
   accumulation is float64.
   - Every output is owned by one thread and accumulated in increasing inner
     index, so results are identical for every thread count.
-  - float64 products are bitwise equal to Armadillo 15.2.3's sparse-dense
+  - float64 products are bitwise equal to Armadillo 15.8.1's sparse-dense
     products, except where Armadillo calls BLAS `gemv` (`k >= 2` and `k`
     equal to the inner dimension / 100, outside a parallel region; T2 at
     `rtol=1e-12`).
@@ -636,10 +636,39 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 - Diffusion does not copy the graph: `PreparedGraph` holds a view and two scaling vectors. Scores are
   stored by cell. Sums over cells are formed over fixed blocks, so results do not depend on the thread count.
 - Coreness runs on the graph itself and skips neighbors with another label.
-- hnswlib carries two local patches (`include/extern/hnswlib/VENDORED_PATCHES.md`).
+- hnswlib carries three local patches ("Third-party code" below).
 
 **Rationale and evidence:** `../../../context/DECISIONS.md` ("Network construction parameters"),
 `../../../plans/core_cleanup/P6_network_downstream.md`.
+
+---
+
+## Third-party code
+
+### Vendored files equal upstream plus listed patches (2026-12-28)
+
+**Decision:**
+
+- Third-party code stays committed in `include/extern` and `src/extern`. `vendor/vendored.toml` records the version,
+  source, license, users and upstream hash of each library.
+- Local changes are patch files in `vendor/patches/`, each with its reason and upstream status. No other edits.
+  `vendor/vendor.py check` enforces this offline, and CI runs it. uwot is not checked, because phase PL removes it.
+- `vendor/vendor.py update <library>` installs the recorded version and applies the patches. It stops if one no longer
+  applies.
+- hnswlib is at 0.9.0 with three patches: a lock around the level generator, the entry point read under its lock, and
+  bounds on the x86 prefetches.
+- StatsLib and gcem are removed: nothing used them. pcg goes with phase PL and fastapprox with P8.
+
+**Rationale:**
+
+- R, HPC and offline builds need the files in the repository, already patched. Patching at build time or a fork of hnswlib
+  would complicate them.
+- hnswlib 0.10.0-rc.2 fixes none of the three problems. It mainly adds an API without exceptions. It also makes the label
+  store safe when misaligned, which `build_network` already avoids by padding. Revisit it when it is released.
+- Without the patches, the sanitizers report a data race (patch 1) and an out-of-bounds read on x86 (patch 3) with
+  `tests/test_hnsw_insert.cpp`. Patch 2 was found by reading the code.
+
+**Effect:** T0 for hnswlib 0.8.0 to 0.9.0, aarand to 1.1.0 and Armadillo 15.2.3 to 15.8.1. R uses RcppArmadillo's Armadillo.
 
 ---
 

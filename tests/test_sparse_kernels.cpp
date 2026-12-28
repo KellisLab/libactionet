@@ -1,4 +1,4 @@
-// Sparse kernels against Armadillo 15.2.3 (the vendored copy).
+// Sparse kernels against Armadillo 15.8.1 (the vendored copy).
 //
 // Tiers:
 //   - float64 values and implicit ones: bitwise (T0) against sp_mat * mat,

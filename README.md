@@ -40,9 +40,10 @@ include/             Public C++ headers (API surface consumed by bindings)
   tools/             Matrix transforms, aggregation, autocorrelation, enrichment, MWM, XICOR
   visualization/     UMAP/layout optimization, node coloring
   utils_internal/    Internal helpers (not part of public API)
-  extern/            Third-party headers (drop-in, do not modify)
+  extern/            Third-party headers (change them only through vendor/)
 src/                 Core implementations (mirrors include/ structure)
   extern/            Third-party source files
+vendor/              Catalog, patches and check of the third-party code
 cmake/               CMake modules (Apple, BLAS, OpenMP, R configuration)
 docs/                Algorithm and API documentation
 context/             Agent context and project decision records

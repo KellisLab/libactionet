@@ -319,7 +319,7 @@ void into_sp_mat_(const SparseView& v, arma::sp_mat& out, const ExecutionPolicy&
 // canonical when the input is; CSR input also comes out with sorted row
 // indices.  Shapes, dtypes and index ranges are checked (std::invalid_argument).
 //
-// Storage contract (Armadillo 15.2.3, SpMat_meat.hpp init_cold): the reserve
+// Storage contract (Armadillo 15.8.1, SpMat_meat.hpp init_cold): the reserve
 // constructor allocates col_ptrs with n_cols + 2 entries, the last being the
 // iterator sentinel it sets, and values and row_indices with nnz + 1 entries
 // whose last one it zeroes; a new matrix has no element cache to invalidate.

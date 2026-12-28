@@ -7,11 +7,11 @@
 # used_by  first-party files that include it
 
 [armadillo]
-version = "15.2.3"
+version = "15.8.1"
 url = "https://arma.sourceforge.net"
-archive = "https://sourceforge.net/projects/arma/files/armadillo-15.2.3.tar.xz/download"
+archive = "https://sourceforge.net/projects/arma/files/armadillo-15.8.1.tar.xz/download"
 license = "Apache-2.0"
-sha256 = "8b80b55d9c578c72ecae2c39a0c181809756a384f3b54774c5ee0e39aeee48ab"
+sha256 = "f79b0c9af20785a2cee99fbcae550e23b458ed5000602fefadab67382d163aec"
 used_by = ["include/libactionet_config.hpp"]
 note = "Python and standalone builds only; R builds use RcppArmadillo's copy."
 
