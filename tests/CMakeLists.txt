@@ -82,6 +82,11 @@ add_executable(test_svd_lanczos test_svd_lanczos.cpp)
 target_link_libraries(test_svd_lanczos PRIVATE actionet)
 add_test(NAME svd_lanczos COMMAND test_svd_lanczos)
 
+# Header-only and free of HDF5: built in every configuration.
+add_executable(test_block_planner test_block_planner.cpp)
+target_link_libraries(test_block_planner PRIVATE actionet)
+add_test(NAME block_planner COMMAND test_block_planner)
+
 # Benchmark, not a test: ./bench_sparse_kernels --help
 add_executable(bench_sparse_kernels bench_sparse_kernels.cpp)
 target_link_libraries(bench_sparse_kernels PRIVATE actionet)
