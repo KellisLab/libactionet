@@ -122,10 +122,11 @@ boundary:
 The precise chunk representation, buffering strategy, and transform placement
 are implementation details to be decided by spikes and benchmarks.
 
-## Seams Available After P3 and P4
+## Seams Available After P3, P4, and PI
 
-The core-cleanup phase P3 (2026-12-07,
-`../../../plans/core_cleanup/P3_shared_cpp_seams.md`) added CPU-side seams
+The core-cleanup phases P3 (2026-12-07,
+`../../../plans/core_cleanup/P3_shared_cpp_seams.md`), P4, and PI (2026-12-28,
+`../../../plans/core_cleanup/PI_irlb_cleanroom.md`) added CPU-side seams
 that a CUDA backend can build on:
 
 - `ExecutionPolicy::backend` (`include/core/execution_policy.hpp`) reserves
@@ -136,14 +137,23 @@ that a CUDA backend can build on:
   Armadillo dependency, so CUDA translation units can include them.
   `DenseView` and `SparseView` describe host buffers (dtype, shape, strides,
   CSR/CSC index and value arrays) without owning them.
-- `MatrixOperator::normal_matmat(P, Y, Z)` computes `Y = A P` and
-  `Z = A^T Y`. It is the seam for fused passes: the unified Halko driver uses
-  it (P4), and backed operators override it with one pass over the data (P8).
-- `halko(backend, options)` in `include/decomposition/halko_driver.hpp` (P4) is the only randomized SVD
-  driver, and its Backend concept is the CUDA implementation target. A CUDA backend supplies the block
-  type, the products (`A`, `At`, `AtA`), `orthonormalize`, `unscale`, `expand`, and the `upload` /
-  `download` transfers; the header lists the exact contract, and `CpuOperatorBackend` is the reference.
-  The sketch is generated on the host (`randNorm`) and uploaded, so CPU and GPU results are comparable.
+- `MatrixOperator` (`include/decomposition/matrix_operator.hpp`) is block-only
+  (`matmat` / `rmatmat` pure virtual; `matvec` / `rmatvec` are non-virtual
+  1-column wrappers), and `MatrixOperator::normal_matmat(P, Y, Z)` computes
+  `Y = A P` and `Z = A^T Y` as the seam for fused passes: the unified Halko
+  driver uses it (P4), and backed operators override it with one pass over the
+  data (P8).
+- `CpuOperatorBackend` (`include/decomposition/svd_backend.hpp`, PI) is the
+  shared CPU backend for both `halko(backend, options)` (`halko_driver.hpp`,
+  `ALG_HALKO`) and `lanczos(backend, options)` (`lanczos_driver.hpp`,
+  `ALG_LANCZOS`). A CUDA backend implements the same Backend concept (block
+  type, `A`, `At`, `AtA`, `orthonormalize`, `unscale`, `expand`, plus
+  `project_out_block`, `compact_basis`, `svd_projected` if also targeting Block
+  Lanczos, and `upload` / `download` transfers); `svd_backend.hpp` and
+  `halko_driver.hpp` list the exact contract, and `CpuOperatorBackend` is the
+  reference. Initial sketches/starting blocks are generated on the host
+  (`randNorm` / `fill_standard_normal`) and uploaded, so CPU and GPU results
+  are comparable.
 - The kernels in `include/kernels/sparse_kernels.hpp` (`spmm`, `spmm_t`,
   `spmv`, `spmv_t`, `group_sum`, row and column sums) take a `SparseView` and
   an `ExecutionPolicy`. They are the CPU product backend, and a parity
@@ -201,9 +211,10 @@ This is intentionally high-level. Detailed phase plans should be written only
 when the relevant design choices are settled.
 
 1. Clean up SVD strategy.
-   - Completed for Python: public SVD algorithms are `auto`, `irlb`, and
-     `halko`; PRIMME/Feng have been fully deleted from the C++ core and no
-     hidden backed IRLB dispatch remains.
+   - Completed for Python: public SVD algorithms are `auto`, `lanczos`, and
+     `halko`; GPL-3 IRLB has been replaced by clean-room Thick-Restart Block
+     Lanczos (`ALG_LANCZOS`, `svdLanczos`), PRIMME/Feng have been fully deleted
+     from the C++ core, and no hidden backed Lanczos dispatch remains.
 
 2. Define the shared SVD/product abstraction.
    - Keep the randomized SVD algorithm independent of storage and execution

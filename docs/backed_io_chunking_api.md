@@ -104,7 +104,7 @@ Integrated benchmark summary artifact:
 On that dataset, relative to prior backed defaults:
 
 - Halko: about `+4%` wall-time, about `-61%` peak RSS
-- IRLB: about `+4%` wall-time, about `-61%` peak RSS
+- Retired IRLB (replaced in PI by clean-room Block Lanczos): about `+4%` wall-time, about `-61%` peak RSS
 
 Given the memory-first objective for backed atlas-scale workloads, `0.5` is the
 default auto-target fraction.
@@ -131,7 +131,7 @@ The dense operator uses a distinct chunking model:
 
 `n_threads` has the same semantics as for the sparse operator: it controls the
 OpenMP thread count used by the internal compute loops (per-row scaling,
-log1p pass, gather/scatter for `matvec`/`rmatvec`).  `0` = auto, `1` = serial.
+log1p pass, gather/scatter for `matmat`/`rmatmat`).  `0` = auto, `1` = serial.
 
 Both sparse and dense operators apply the lazy transform in-place on the
 cached chunk/slab (never on the on-disk data), so switching `row_scale` or

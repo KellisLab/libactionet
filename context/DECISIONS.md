@@ -73,17 +73,17 @@ This document records **deliberate architectural and operational decisions** for
 
 ## SVD algorithm strategy
 
-### Public Python SVD surface: IRLB, Halko (Feng and PRIMME removed)
+### Public Python SVD surface: Lanczos, Halko (IRLB replaced; Feng and PRIMME removed)
 
 **Decision:**
 
-- The public Python SVD API exposes only `"irlb"` and `"halko"` plus `"auto"`.
-- `"auto"` selects IRLB for sparse in-memory inputs, Halko for dense in-memory inputs, and Halko for backed operator inputs.
-- The core SVD entry points expose two algorithm codes at the C++ level (`ALG_IRLB` = 0, `ALG_HALKO` = 1). The Python pybind layer rejects any other raw algorithm ID.
-- The backed `IRLB -> PRIMME` fast path in `runSVD_Operator` has been removed. Backed operators requesting `ALG_IRLB` now use the honest `svdIRLB(MatrixOperator&, ...)` overload unconditionally.
+- The public Python SVD API exposes only `"lanczos"` and `"halko"` plus `"auto"`.
+- `"auto"` selects Lanczos for sparse in-memory inputs, Halko for dense in-memory inputs, and Halko for backed operator inputs.
+- The core SVD entry points expose two algorithm codes at the C++ level (`ALG_LANCZOS` = 0, `ALG_HALKO` = 1; `ALG_IRLB` and `svdIRLB` were replaced by `ALG_LANCZOS` and `svdLanczos` in PI). The Python pybind layer (`_core.run_svd`, `_core.reduce_kernel`, `_core.reduce_kernel_from_svd`) rejects any other raw algorithm ID.
+- The backed `IRLB -> PRIMME` fast path in `runSVD_Operator` has been removed. Backed operators requesting `ALG_LANCZOS` now use the honest `svdLanczos(const MatrixOperator&, ...)` overload unconditionally.
 - The `MatrixOperator::prefer_block_solver_for_irlb()` virtual hint and its overrides in `BackedSparseMatrixOperator` / `BackedDenseMatrixOperator` have been deleted.
-- `svd_primme.{cpp,hpp}`, `runSVD_PRIMME_Operator`, the vendored `src/extern/primme/` tree, `cmake/ConfigurePRIMME.cmake`, `svd_feng.{cpp,hpp}`, `ALG_FENG`/`ALG_PRIMME`, and the corresponding C++ dispatch cases have all been deleted.
-- The standalone `actionet-r` package still exposes `algorithm=2` (Feng) and `algorithm=3` (PRIMME) bindings and needs a matching cleanup patch; see `TODO.md`. The `wrappers_r/` files inside this repository are reference-only copies and were intentionally left untouched.
+- `svd_irbla.{cpp,hpp}` (GPL-3 `irlba`-derived), the single-vector broken-arrow helper `svd_lanczos` in `utils_decomp.{hpp,cpp}`, `svd_primme.{cpp,hpp}`, `runSVD_PRIMME_Operator`, the vendored `src/extern/primme/` tree, `cmake/ConfigurePRIMME.cmake`, `svd_feng.{cpp,hpp}`, `ALG_FENG`/`ALG_PRIMME`, and the corresponding C++ dispatch cases have all been deleted.
+- The standalone `actionet-r` package still exposes `algorithm=2` (Feng) and `algorithm=3` (PRIMME) bindings and needs a matching cleanup patch for Feng/PRIMME removal and the PI rename (`ALG_IRLB -> ALG_LANCZOS`, `svdIRLB -> svdLanczos`, `"irlb" -> "lanczos"`); see `TODO.md`. The `wrappers_r/` files inside this repository are reference-only copies and were intentionally left untouched.
 
 **Rationale:**
 
@@ -95,8 +95,29 @@ This document records **deliberate architectural and operational decisions** for
 **Related:**
 
 - Python-front-end decision record: `../../../context/DECISIONS.md`.
+- Clean-room Block Lanczos spec and provenance audit: `../../../plans/core_cleanup/PI_lanczos_spec.md`.
 - GPU-backed SVD launchpad: `../../../plans/GPU_BACKED_SVD_AGENT_LAUNCHPAD.md`.
 - C++/build GPU roadmap: `../plans/GPU_BACKEND_PLAN.md`.
+
+### Clean-room Block Lanczos SVD, shared backend & module consolidation (PI, 2026-12-28)
+
+**Decision:**
+
+- **Clean-room replacement:** Deleted GPL-3 `irlba`-derived `include/decomposition/svd_irbla.hpp` and `src/decomposition/svd_irbla.cpp`, plus the single-vector broken-arrow helper `svd_lanczos` in `utils_decomp.{hpp,cpp}`. Implemented **Thick-Restart Block Golub-Kahan-Lanczos** (`include/decomposition/lanczos_driver.hpp`, `include/decomposition/svd_lanczos.hpp`, `src/decomposition/svd_lanczos.cpp`; default `block_size = 8`, `w = 64` at `k = 30`, full two-sided per-column DGKS reorthogonalization, scale-invariant breakdown recovery, non-locked cluster-guarded thick restarts) under the PL clean-room firewall (spec derived from `[GK65]`, `[GLO81]`, `[DGKS76]`, `[WS00]`, `[BR05]` published equations, `[HRT08]`; independently audited before implementation; implemented by a fresh agent from the spec alone after deletion).
+- **Canonical C++ API:** `ALG_IRLB = 0` -> `ALG_LANCZOS = 0`, `svdIRLB` -> `svdLanczos` (`MatrixOperator`, `arma::mat`, `arma::sp_mat`, and `LanczosOptions` overloads).
+- **Shared `CpuOperatorBackend` (`include/decomposition/svd_backend.hpp`):** Serves both `lanczos_driver.hpp` (`ALG_LANCZOS`) and `halko_driver.hpp` (`ALG_HALKO`). Sparse and backed-sparse operators (`products_use_blas() == false`) run all between-product block work on `kernels::Engine::Team` (zero BLAS/LAPACK calls, bitwise thread-count determinism); dense operators (`products_use_blas() == true`) stay on `kernels::Engine::Blas` (preserving `T0` bitwise parity for dense Halko).
+- **Block-only `MatrixOperator`:** `matvec` and `rmatvec` are now non-virtual 1-column convenience wrappers over `matmat` and `rmatmat`, removing 10 single-vector overrides across `DenseMatrixOperator`, `SparseMatrixOperator`, `RightFilteredOperator`, `BackedSparseMatrixOperator`, and `BackedDenseMatrixOperator`. `RightFilteredOperator` block filters honor `Engine::Team`.
+- **Deleted `SparseMatrixOperator::cache_transpose()` and `mirror_`:** Block Lanczos (`block_size = 8`) amortizes cross-format `spmm_t` in L2 tiles and same-format `spmm` in `outer_block<8>` registers across ~16 block passes instead of 150-200 single-vector passes, running faster without a transpose copy at `200k` (`3.92-4.10 s` vs `5.14 s`) while cutting peak RAM overhead from `+1.03-1.10x` to `+0.04-0.08x`.
+- **Removed `k_solve = k + 2` in `orthogonalization.cpp`:** Guarded thick restarts (`r >= k + max(8, b)`) natively retain guard Ritz vectors across restarts.
+
+**Rationale:**
+
+- Removes GPL-3 `irlba`-derived code from `libactionet`. Independence audit (`../../../plans/core_cleanup/PI_lanczos_spec.md` §10.2) confirmed zero algorithmic overlap: against original GPL-3 import `5785927:svd_irbla.cpp`, `lanczos_driver.hpp` shares only 27 5-grams (Jaccard `0.0048`) and 2 8-grams (`i = 0 ; i < n ;`, `std :: min ( m , n )`); against pre-deletion `HEAD`, pooled 5-gram Jaccard `0.0343` / 8-gram `0.0107`, all public API signatures, Armadillo/C++ boilerplate, or in-house MIT helpers from `5b8d87c`/`2080449`; zero matches for `irlba`, `irbla`, `bwlewis`, `irlb_`, `ALG_IRLB`, `svdIRLB`, `Len_res`, `svratio` in active source.
+- Faster and lower-memory than retired IRLB across every benchmarked regime (2.0-2.6x faster on `scale_200k` sparse with 5.9 GB less RAM on `reduce_kernel`; 10.2x faster at `scale_25k` `k = 50`; 18-19x faster on synthetic flat spectra; 2.2x faster on dense `25k`; 4.0-4.6x faster on backed HDF5 sparse).
+
+**Effect:** T3 for every `ALG_LANCZOS` (formerly `ALG_IRLB`) solve, including the field-returning R shims; dense Halko is T0. R follow-ups are in `TODO.md`.
+
+**Related:** `../../../plans/core_cleanup/PI_lanczos_spec.md`, `../../../plans/core_cleanup/RESULTS.md` (PI), `../../../docs/svd_algorithm_benchmark.md`, `tests/test_svd_lanczos.cpp`.
 
 ### Portable Halko sketch, block orthonormalization and oriented perturbed SVD (2026-12-15)
 
@@ -120,15 +141,15 @@ This document records **deliberate architectural and operational decisions** for
 - Python-front-end decision record and evidence: `../../../context/DECISIONS.md`; `../../../plans/core_cleanup/P4_kernel_reduction_svd.md`.
 - `tests/test_decomp_utils.cpp`.
 
-### IRLB iteration limit, basis width and SVD diagnostics (2026-12-15)
+### Lanczos (formerly IRLB) iteration limit, basis width and SVD diagnostics (2026-12-15; updated in PI, 2026-12-28)
 
 **Decision:**
 
-- `svdIRLB` and `svdHalko` return `SVDResult` (`decomposition/svd_main.hpp`): `U`, `sigma`, `V` and `SVDDiagnostics` (`converged`, `n_restarts`, `n_matvec`, the last counted per vector). `runSVD_InMemory` and `reduceKernel_Operator` return the structs, and `KernelReductionResult` carries `svd_diagnostics`. `runSVD` and `reduceKernel` stay as `arma::field` shims for R and drop the diagnostics.
-- When IRLB reaches its iteration limit, it stops before restarting, so `U` and `V` come from the live Lanczos basis. The result is then a valid partial SVD: `U` and `V` are orthonormal and `U' A V = diag(sigma)`. The non-convergence message prints only under `verbose`.
-- The Lanczos basis width is `min(dim + 7, min(m, n))`. IRLB also counts as converged when the residual norm is at most `1e-12 * sigma_max`, which is what an exhausted basis gives.
-- A failed small SVD of the bidiagonal matrix throws `std::runtime_error`.
-- The restart keeps at most `dim` Ritz vectors (`if (k > dim) k = dim`).
+- `svdLanczos` (formerly `svdIRLB`) and `svdHalko` return `SVDResult` (`decomposition/svd_main.hpp`): `U`, `sigma`, `V` and `SVDDiagnostics` (`converged`, `n_restarts`, `n_matvec`, the last counted per vector). `runSVD_InMemory` and `reduceKernel_Operator` return the structs, and `KernelReductionResult` carries `svd_diagnostics`. `runSVD` and `reduceKernel` stay as `arma::field` shims for R and drop the diagnostics.
+- When Lanczos (formerly IRLB) reaches its iteration limit, it stops before restarting, so `U` and `V` come from the live Krylov basis. The result is then a valid partial SVD: `U` and `V` are orthonormal and `U' A V = diag(sigma)`. The non-convergence message prints only under `verbose`.
+- The Krylov basis width is capped at `min(m, n)` (exact full-space exit in Cycle 0 for small matrices).
+- A failed small SVD of the projected matrix throws `std::runtime_error`.
+- *(Historical — superseded by PI, 2026-12-28:)* IRLB previously restarted with at most `dim` Ritz vectors (`if (k > dim) k = dim`); PI's Block Lanczos uses guarded thick restarts (`r >= k + max(8, b)`, with cluster-split protection).
 
 **Rationale:**
 
@@ -154,13 +175,13 @@ This document records **deliberate architectural and operational decisions** for
 
 **Related:** `../../../context/DECISIONS.md`, "Halko oversampling is 10"; `tests/test_decomp_utils.cpp`.
 
-### SVD requests, breakdowns and cancellation (2026-12-25)
+### SVD requests, breakdowns and cancellation (2026-12-25; updated in PI, 2026-12-28)
 
 **Decision:**
 
 - `runSVD`, `runSVD_InMemory`, `runSVD_Operator`, `reduceKernel` and `reduceKernel_Operator` throw `std::invalid_argument` when `k < 1` or a dimension is below 2 (`check_svd_request`), for both algorithms. A `k` above what the matrix allows is still clamped.
-- IRLB treats a new Lanczos vector as a breakdown when its norm is below `3e-13 * min(1, b_max)`, where `b_max` is the largest entry of the bidiagonal matrix so far.
-- IRLB and Halko call `cancellation_point()` before every product with the matrix, and the setup passes of reductions and corrections do so between passes. Backed solves stop after the pass they are in.
+- Block Lanczos (PI) uses a strictly scale-invariant breakdown threshold `max(eps^(3/4), 10 * sqrt(d) * eps) * sigma_scale` with pre-scaled CholeskyQR2 and column-wise DGKS + random/canonical orthogonal replacement across the full IEEE-754 float64 dynamic range (superseding IRLB's `3e-13 * min(1, b_max)`).
+- Lanczos and Halko call `cancellation_point()` before every product with the matrix, and the setup passes of reductions and corrections do so between passes. Backed solves stop after the pass they are in.
 - `perturbedSVD` throws `std::runtime_error` when its inner SVD fails.
 
 **Rationale:**
@@ -171,24 +192,20 @@ This document records **deliberate architectural and operational decisions** for
 
 **Related:** `tests/test_decomp_utils.cpp`; `../../../tests/test_svd_robustness.py`, `../../../tests/test_parallel_safety.py`.
 
-### Transposed copy of sparse input (2026-12-25)
+### Transposed copy of sparse input (2026-12-25; deleted in PI, 2026-12-28)
 
 **Decision:**
 
-- `SparseMatrixOperator::cache_transpose()` stores `kernels::other_format(A)`: the source's value type (or implicit ones), and int32 indices when `nnz` and both dimensions fit. That is 8 bytes per nonzero for float32 and 12 for float64; the previous copy was a float64 `sp_mat` at 16.
-- The caller decides. The Python bindings build it for IRLB only.
+- *(Superseded & removed in PI, 2026-12-28:)* `SparseMatrixOperator::cache_transpose()` and `mirror_` have been deleted.
+- Previously (P4 audit, 2026-12-25), single-vector IRLB built `kernels::other_format(A)` (8 bytes/nnz float32, 12 bytes/nnz float64) to accelerate 150-200 single-vector products. With PI's Block Lanczos (`block_size = 8`, ~16 block passes), cross-format `spmm_t` is amortized in L2 tiles and same-format `spmm` in `outer_block<8>` registers, making transpose mirroring both slower at `200k` cells (`5.14 s` vs `3.92-4.10 s`) and unnecessary (`+0.04-0.08x` RAM overhead instead of `+1.03-1.10x`, saving 5.9 GB on `reduce_kernel`). `kernels::other_format` remains in `kernels/sparse_kernels.hpp` as a utility.
 
-**Rationale:** IRLB makes 150 or more single-vector products, and the copy makes it 1.7x faster at 25k and 200k cells. Halko makes 12 block products: the copy saved 0.1 s at 25k cells and cost 4 s and 6.2 GB at 200k (macOS, 14 cores).
+**Related:** `tests/test_decomp_utils.cpp` (`test_other_format`); `../../../docs/svd_algorithm_benchmark.md`.
 
-**Effect:** T0. The kernels accumulate in the same order in either format.
-
-**Related:** `tests/test_decomp_utils.cpp` (`test_cache_transpose`, `test_other_format`); `../../../docs/svd_algorithm_benchmark.md`.
-
-### One Halko driver and direct solves for reductions and corrections (2026-12-24)
+### One Halko driver, shared `CpuOperatorBackend` and direct solves for reductions and corrections (2026-12-24; updated in PI, 2026-12-28)
 
 **Decision:**
 
-- `halko(be, opt)` (`decomposition/halko_driver.hpp`) is the only Halko implementation. It works on a backend that supplies the products; `CpuOperatorBackend` wraps any `MatrixOperator`. `fused_power` uses `normal_matmat` and is off by default.
+- `halko(be, opt)` (`decomposition/halko_driver.hpp`) is the only Halko implementation, and `lanczos(be, opt)` (`decomposition/lanczos_driver.hpp`, PI) is the only Lanczos implementation. Both work on the shared `CpuOperatorBackend` (`decomposition/svd_backend.hpp`), which wraps any `MatrixOperator`. `fused_power` uses `normal_matmat` and is off by default.
 - `RightFilteredOperator` applies `S (I + C A')` for any `MatrixOperator`. `historyFilter(A)` gives the `C` with `B = S C` for a reduction history.
 - `reduceKernel_Operator` and `orthogonalize` solve for the truncated SVD of `S + B A'`. `orthogonalize` takes `(svd_alg, max_it, seed)`, returns diagnostics, and throws `std::invalid_argument` when the stored history does not match `S`. (Until 2026-12-27 it was three functions; see "One orthogonalize function" below.)
 - `reduceKernelFromSVD_Operator` and the field-returning functions (`reduceKernel<T>`, `orthogonalizeBatchEffect<T>`, `orthogonalizeBatchEffect_sparse_labels`, `orthogonalizeBasal<T>`) keep the `perturbedSVD` update.
@@ -213,14 +230,14 @@ This document records **deliberate architectural and operational decisions** for
 
 **Related:** `../../../context/DECISIONS.md`, "Batch correction"; `../../../plans/core_cleanup/P7_batch_correction_imputation.md`; `docs/batch_orthogonalization_algorithm.md`; `tests/test_kernel_correction.cpp`, `tests/test_sparse_kernels.cpp`.
 
-### IRLB runs in one thread pool (D22, 2026-12-28)
+### Sparse SVD runs in one thread pool (D22, 2026-12-28; generalized in PI)
 
 **Decision:**
 
-- Everything IRLB does between two products runs where the products run. `MatrixOperator::products_use_blas()` tells which: true for `DenseMatrixOperator` and `BackedDenseMatrixOperator`, false for sparse and backed-sparse operators, forwarded by `RightFilteredOperator`. `MatrixOperator::execution_policy()` forwards the operator's thread policy into IRLB, `RightFilteredOperator`, and `orthogonalize`.
-- For sparse and backed-sparse operators the vector operations are `kernels/dense_kernels.hpp`, on the OpenMP team. Sums over rows use fixed blocks of 1024 rows, added in block order, so IRLB's result is bitwise the same for every thread count. Dense operators keep BLAS and LAPACK.
+- Everything between two sparse matrix products runs where the products run (`CpuOperatorBackend` in `decomposition/svd_backend.hpp`, shared by both `lanczos_driver.hpp` and `halko_driver.hpp` since PI). `MatrixOperator::products_use_blas()` tells which: true for `DenseMatrixOperator` and `BackedDenseMatrixOperator`, false for sparse and backed-sparse operators, forwarded by `RightFilteredOperator`. `MatrixOperator::execution_policy()` forwards the operator's thread policy into Lanczos, Halko, `RightFilteredOperator`, and `orthogonalize`.
+- For sparse and backed-sparse operators the vector and block operations are `kernels/dense_kernels.hpp`, on the OpenMP team (`Engine::Team`). Sums over rows use fixed blocks of 1024 rows, added in block order, so Lanczos's result is bitwise the same for every thread count. Dense operators keep BLAS and LAPACK (`Engine::Blas`).
 - `gemm_small` on `Engine::Team` uses register-blocked C++ SIMD microkernels over 64-row tiles, avoiding any `cblas_dgemm` calls inside OpenMP regions (zero BLAS thread-safety or vendor-threshold assumptions, and bitwise cross-BLAS determinism). `Engine::Blas` calls `cblas_dgemm` once outside OpenMP.
-- LAPACK's SVD of the projected matrix can wake that pool, and its bits depend on the thread count. `svd_lanczos` (broken-arrow Givens reduction) and `svd_small` (Golub-Kahan Householder bidiagonalization) share one internal bidiagonal implicit-QR engine (`svd_bidiagonal_` with full trailing 2x2 Wilkinson shifts of `B'B`, zero-diagonal splitting, and exceptional shifts) and apply rotations by rows on the team. `gram_schmidt` reorthogonalizes on the team for a correction's basis.
+- LAPACK's SVD of the projected matrix can wake that pool, and its bits depend on the thread count. `svd_small` (Golub-Kahan Householder bidiagonalization + `svd_bidiagonal_` implicit-QR engine with full trailing 2x2 Wilkinson shifts of `B'B`, zero-diagonal splitting, and exceptional shifts) runs on the team behind `CpuOperatorBackend::svd_projected`. *(The single-vector broken-arrow helper `svd_lanczos` in `utils_decomp` was deleted in PI.)* `gram_schmidt` reorthogonalizes on the team for a correction's basis and `Engine::Team` rank-deficient orthonormalization fallback.
 - On GNU OpenMP (`libgomp`), a kernel uses the calling thread or the whole team, never a part of it: libgomp needs 2.3 ms to go from 48 to 24 threads, and 7 us to start a region with the same team. On LLVM (`libomp`) and Intel (`libiomp5`), where reducing `num_threads` does not tear down the pool, kernels cap threads to the available blocks/work units to avoid idle-thread and heterogeneous-core tail latency. The parallel threshold is `ExecutionPolicy::min_parallel_work` (was `work_per_thread`); 0 means the kernel's default, 32768 multiply-adds for sparse and 131072 for dense kernels.
 
 **Rationale:** OpenBLAS with pthreads keeps its threads polling for about 0.2 s after each threaded call, next to an OpenMP team that also waits actively. With 48 threads a correction of 1,000 cells took 4 s instead of 0.05 s. The runtime BLAS-thread guard stays rejected ("BLAS policy for ACTION").

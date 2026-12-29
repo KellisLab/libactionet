@@ -64,9 +64,11 @@ and its transpose with one product by $S$ each, plus small dense terms. $S$
 can be dense, sparse or backed, and the dense matrix $S + B A^\top$ is never
 formed. `reduce_kernel` solves the same form with $Z$ empty.
 
-IRLB is asked for $k + 2$ components, of which $k$ are kept: removing batch
-directions tends to leave components $k$ and $k + 1$ close, and the spare
-components roughly halve its iterations. Halko oversamples by itself.
+Block Lanczos (`ALG_LANCZOS`, PI) solves for $k$ components directly: its
+guarded thick restarts ($r \ge k + \max(8, b)$ with cluster-split protection)
+natively retain guard Ritz vectors across restarts, so the earlier `k + 2`
+headroom workaround needed by single-vector IRLB has been removed. Halko
+oversamples by itself.
 
 ### The history check
 
@@ -189,7 +191,7 @@ $10^{-10}$ of the rank detection.
 | $Z_{raw} = S^\top D$ | $O(\mathrm{nnz} \cdot q)$ | $O(\mathrm{nnz} + g q)$ for labels on sparse $S$, in memory or backed |
 | Prior projection, `orth(Z)` | $O(g (p + q)^2)$ | Small dense |
 | $B = -S Z$ | $O(\mathrm{nnz} \cdot r)$ | Second data pass |
-| SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ products: about 190-270 for IRLB at $k = 30$; 12 blocks of $k + 10$ for Halko |
+| SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ vector products: ~256–272 (~16 block passes of width $b = 8$) for Block Lanczos at $k = 30$; 12 blocks of $k + 10$ for Halko |
 | Low-rank update (R only) | $O((n + g)(k + r)(k + r) + (k + r)^3)$ | Instead of the SVD |
 
 ---

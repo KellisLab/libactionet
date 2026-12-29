@@ -9,7 +9,7 @@ libactionet uses native [Armadillo](http://arma.sourceforge.net/) sparse matrix 
 - **Memory efficiency**: ~50% lower peak memory vs. previous CHOLMOD-based implementation
 - **Simplified dependencies**: No external SuiteSparse/CHOLMOD requirement
 
-For large sparse matrix SVD, IRLB provides a 64-bit-clean iterative Lanczos path (Armadillo is force-configured with `ARMA_64BIT_WORD`, so `arma::sp_mat` handles matrices with >2³¹ non-zero elements natively).
+For large sparse matrix SVD, clean-room Thick-Restart Block Lanczos (`svdLanczos`, `ALG_LANCZOS`) provides a 64-bit-clean iterative path on the parallel sparse kernels (Armadillo is force-configured with `ARMA_64BIT_WORD`, so `arma::sp_mat` and `SparseMatrixOperator` handle matrices with >2³¹ non-zero elements natively).
 
 HDF5-backed (out-of-core) operators allow SVD, kernel reduction, specificity, and annotation on datasets that exceed available memory, reading from `.h5ad` files via chunked I/O.
 
@@ -91,7 +91,8 @@ ctest --output-on-failure    # or run a single binary, e.g. ./tests/test_xicor_e
 ```
 Tests:
 - `xicor_enrichment`: `tools/xicor` and `tools/enrichment` (golden values against R's `XICOR::xicor` asymptotic path).
-- `index_overflow`: 64-bit index arithmetic in the ACTION solvers, the inline dense kernels and the IRLB workspace guard.
+- `index_overflow`: 64-bit index arithmetic in the ACTION solvers, the inline dense kernels and the Lanczos workspace guard.
+- `svd_lanczos`: clean-room Thick-Restart Block Golub-Kahan-Lanczos SVD accuracy, edge cases, per-column DGKS, thread-count determinism, and cancellation.
 - `kernel_correction`: kernel reduction and batch/basal corrections against a dense SVD, and the low-rank update kept for R.
 - `action_decomp`: `decompACTION` k-range and its limits, block offsets, results independent of loop order and thread count, and the AA job interface.
 - `action_post`: pruning and merging on degenerate archetypes, empty results, and both `collectArchetypes` overloads.
@@ -134,8 +135,8 @@ Tests:
 ## Public API (C++)
 All public symbols are exposed under the `actionet` namespace via `include/libactionet.hpp`.
 
-- **Decomposition / SVD**: `runSVD`, `runSVD_Operator`, `perturbedSVD`,
-  plus result structs (`SVDResult`, `PerturbedSVDResult`) and the `MatrixOperator` interface (`DenseMatrixOperator`, `SparseMatrixOperator`, `RightFilteredOperator`)
+- **Decomposition / SVD**: `runSVD`, `runSVD_InMemory`, `runSVD_Operator`, `svdLanczos`, `svdHalko`, `perturbedSVD`,
+  plus result structs (`SVDResult`, `SVDDiagnostics`, `PerturbedSVDResult`), shared `CpuOperatorBackend` (`svd_backend.hpp`), backend-templated drivers (`lanczos_driver.hpp`, `halko_driver.hpp`), and the block-only `MatrixOperator` interface (`DenseMatrixOperator`, `SparseMatrixOperator`, `RightFilteredOperator`)
 - **Batch orthogonalization**: `orthogonalize` (SVD of the corrected matrix), with `MatrixOperator::rmatmat_indicator` for batch labels; `orthogonalizeBatchEffect`, `orthogonalizeBasal` (low-rank update, used by R)
 - **Kernel reduction**: `reduceKernel`, `reduceKernel_Operator`, `reduceKernelFromSVD_Operator`, `applyKernelPostSVD`, plus `KernelReductionResult`
 - **ACTION decomposition**: `runACTION`, `decompACTION`, `collectArchetypes`, `mergeArchetypes`, `runAA`, `runSPA`, `runSimplexRegression`

@@ -1,6 +1,5 @@
 ## Primary
 * Replace remaining GPL-3 `include/extern/uwot/` and `include/extern/umappp/` layout headers before public MIT release (tracked in `plans/core_cleanup/PL_umap_layout.md`; dead unused GPL/LGPL headers `uwot/rng.h`, `uwot/rparallel.h`, `uwot/smooth_knn.h`, `RcppPerpendicular.h`, and `_EXCLUDE/extern/asa241.cc` were removed in `880be74`).
-* Replace IRLB (`src/decomposition/svd_irbla.cpp`) with a clean-room implementation before the public MIT release: it is derived from the GPL-3 R package irlba. Scope, provenance rules and contracts: actionet-python `plans/core_cleanup/PI_irlb_cleanroom.md`.
 * Submit the hnswlib race fixes upstream (draft: actionet-python `plans/core_cleanup/HNSWLIB_UPSTREAM_PR.md`), then drop the patches in `vendor/patches/hnswlib/` that a release makes unnecessary.
 * Legacy arma::field vs typed structs
   * dual return system across frontends
@@ -75,10 +74,14 @@
   * The typed `orthogonalize*_Operator` and `orthogonalizeBatchEffect_Labels` are replaced by `orthogonalize`. No R wrapper calls them.
   * Verified in R (2026-12-27, macOS): `bfaf1e8` builds without warnings, testthat passes (94 expectations), kernel reductions and diffusion are identical.
 
-* `actionet-r` after bumping past D22 (IRLB threads, 2026-12-28; see `context/DECISIONS.md` "IRLB runs in one thread pool"):
+* `actionet-r` after bumping past D22 (IRLB threads, 2026-12-28; see `context/DECISIONS.md` "Sparse SVD runs in one thread pool"):
   * No code change is needed. Built against this core, testthat passes (94 expectations).
-  * Every IRLB result on sparse input changes in the last digits (about 1e-12 relative in `U`), so snapshots compared exactly need new values.
+  * Every sparse iterative SVD result changes in the last digits (about 1e-12 relative in `U`), so snapshots compared exactly need new values.
   * Small reductions and corrections no longer need `OPENBLAS_NUM_THREADS=1` on machines with many threads.
+* `actionet-r` after bumping past PI (Clean-room Block Lanczos SVD & module consolidation, 2026-12-28; see `context/DECISIONS.md` "Clean-room Block Lanczos SVD, shared backend & module consolidation"):
+  * **Rename required in R bindings and R API:** update `ALG_IRLB` -> `ALG_LANCZOS` (value remains `0`), `svdIRLB` -> `svdLanczos`, and user-facing algorithm string/docs `"irlb"` -> `"lanczos"` across `wr_decomposition.cpp`, R wrappers (`r_reduction.R`, `runSVD`, etc.), Roxygen documentation, and `NEWS` (can be bundled with the Feng/PRIMME binding removal above). `runSVD` and `reduceKernel` shims keep their signatures and default to `ALG_LANCZOS = 0`.
+  * **Output change (T3):** GPL-3 `svd_irbla.{hpp,cpp}` and `utils_decomp`'s `svd_lanczos` broken-arrow helper have been deleted and replaced by clean-room Thick-Restart Block Golub-Kahan-Lanczos (`block_size = 8`). Every `algorithm = 0` (`ALG_LANCZOS`) SVD, kernel reduction, and correction result changes (higher accuracy on flat/clustered spectra, 2-19x faster on sparse data, bitwise thread-count deterministic via `CpuOperatorBackend` / `Engine::Team`, and `+0.04-0.08x` RAM overhead instead of `+1.0x`). Regenerate R reference outputs.
+  * **Operator API cleanup:** `SparseMatrixOperator::cache_transpose()` and `mirror_` have been deleted; `MatrixOperator::matvec` and `rmatvec` are now non-virtual 1-column convenience wrappers over `matmat` / `rmatmat` (no action needed unless custom `MatrixOperator` subclasses override `matvec`/`rmatvec`).
 
 ## Secondary
 * Compile to Windows x86
@@ -87,6 +90,11 @@
   * Tests are registered with CTest (2026-11-30): `ctest --test-dir <build-dir>`.
 
 ## Done
+* PI — Clean-room Thick-Restart Block Golub-Kahan-Lanczos SVD & module consolidation (2026-12-28):
+  * Deleted GPL-3 `irlba`-derived `include/decomposition/svd_irbla.hpp` and `src/decomposition/svd_irbla.cpp`, plus the single-vector broken-arrow helper `svd_lanczos` in `utils_decomp.{hpp,cpp}`.
+  * Implemented clean-room `lanczos_driver.hpp` and `svd_lanczos.{hpp,cpp}` (`ALG_LANCZOS = 0`, `svdLanczos`, `tests/test_svd_lanczos.cpp`) under the PL clean-room firewall; independence audit passed (`plans/core_cleanup/PI_lanczos_spec.md` §10.2).
+  * Introduced shared `CpuOperatorBackend` (`include/decomposition/svd_backend.hpp`) serving both `lanczos_driver.hpp` and `halko_driver.hpp`, isolating `Engine::Team` on sparse/backed-sparse operators and `Engine::Blas` on dense operators.
+  * Made `MatrixOperator` block-only (`matvec`/`rmatvec` non-virtual 1-column wrappers over `matmat`/`rmatmat`, deleting 10 single-vector overrides), made `RightFilteredOperator` block filters honor `Engine::Team`, deleted `SparseMatrixOperator::cache_transpose()` / `mirror_`, and removed `orthogonalization.cpp`'s `k_solve = k + 2` special case.
 * Fix 32-bit overflows and sparse-cache slow paths (2026-11-30); C++ and R outputs unchanged:
   * Active-set simplex solvers: the `100 * p` iteration cap is computed in 64-bit (`numeric_policy::active_set_max_iterations`; the `int` product overflowed above ~21.5M design columns), and column offsets into the design, Gram, and inverse buffers are `ptrdiff_t` (`small_dense::offset`).
   * Inline small-dense kernels (`gemv`, `symv_upper`, `rank_one_update`): column offsets are `ptrdiff_t`.
