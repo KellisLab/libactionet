@@ -43,7 +43,7 @@ include/             Public C++ headers (API surface consumed by bindings)
   extern/            Third-party headers (change them only through vendor/)
 src/                 Core implementations (mirrors include/ structure)
   extern/            Third-party source files
-vendor/              Catalog, patches and check of the third-party code
+vendor/              Catalog, patches, notices and check of the third-party code
 cmake/               CMake modules (Apple, BLAS, OpenMP, R configuration)
 docs/                Algorithm and API documentation
 context/             Agent context and project decision records

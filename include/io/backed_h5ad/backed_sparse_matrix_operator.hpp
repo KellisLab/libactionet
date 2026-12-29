@@ -2,11 +2,12 @@
 #define ACTIONET_BACKED_SPARSE_MATRIX_OPERATOR_HPP
 
 #include "decomposition/matrix_operator.hpp"
+#include "io/backed_h5ad/lazy_transform.hpp"
 #include "utils_internal/utils_parallel.hpp"
-#include "fastapprox/fastlog.h"
 #include <cmath>
 #include <hdf5.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -20,22 +21,28 @@ namespace actionet {
     /// This operator exposes the native obs x var shape (cells x genes),
     /// matching the AnnData-native orientation contract (Plan 02).
     ///
-    /// @par Log-transform approximation
-    /// When @c apply_log1p is true, elements are transformed using the
-    /// Paul Mineiro @c fastlog() approximation (float precision) instead of
-    /// @c std::log1p().  This yields ~0.3% peak relative error over the
-    /// typical count-data range and avoids the cost of a libm call per NNZ.
-    /// Because the computation is performed in @c float, values above ~16M
-    /// lose integer precision after the cast; for standard library-size
-    /// normalized single-cell data this is not a concern.
+    /// @par Lazy transform
+    /// Every returned value is
+    /// @code v_out = apply_log1p ? log1p(row_scale * v_in) * log_scale : row_scale * v_in @endcode
+    /// where @c row_scale is 1.0 for every row when no factors are given, and
+    /// @c log_scale applies only with @c apply_log1p.  The logarithm is the
+    /// exact @c std::log1p in double (@c lazy_transform.hpp), the function the
+    /// native persisted transform uses at pseudocount 1, so lazy and persisted
+    /// values are the same doubles.  They agree with numpy's @c log1p to the
+    /// last bit or two.
     ///
-    /// @par Lazy transform ordering
-    /// The transform semantically applied to every returned value is
-    /// @code v_out = (apply_log1p ? log1p(row_scale * v_in) : row_scale * v_in) * log_scale @endcode
-    /// where @c row_scale defaults to 1.0 per row when not provided.  The
-    /// transform is applied lazily inside each chunk (see @c ensure_chunk_transformed_csr_
-    /// / @c ensure_chunk_transformed_csc_) so on-disk data is never mutated.
-    /// The LRU cache holds only one transformed chunk at a time.
+    /// The transform is applied to each chunk after it is read (see
+    /// @c ensure_chunk_transformed_csr_ / @c ensure_chunk_transformed_csc_), on
+    /// the operator's thread team, so on-disk data is never changed.  The cache
+    /// holds one transformed chunk at a time.  Results do not depend on the
+    /// thread count.
+    ///
+    /// @par Lifetime
+    /// @c close() releases the HDF5 identifiers and the chunk cache.  After
+    /// it, every method that reads the matrix throws @c std::invalid_argument
+    /// ("operator is closed"); @c rows(), @c cols(), @c filePath(),
+    /// @c groupPath(), @c isCSR() and @c targetChunkNnz() keep working.  A
+    /// moved-from operator is closed.
     ///
     /// @par Thread-safety
     /// All @c const methods (@c matvec, @c rmatvec, @c matmat, @c rmatmat,
@@ -87,11 +94,17 @@ namespace actionet {
         BackedSparseMatrixOperator(BackedSparseMatrixOperator&& other) noexcept;
         BackedSparseMatrixOperator& operator=(BackedSparseMatrixOperator&& other) noexcept;
 
-        /// @brief Close all HDF5 identifiers before object destruction.
+        /// @brief Release the HDF5 identifiers and the chunk cache before
+        /// object destruction.
         ///
         /// Idempotent so a language binding can enforce scoped ownership even
         /// when its wrapper object remains referenced after the scope exits.
-        void close() { close_handles_(); }
+        /// The row pointers and row scale factors (8 bytes per row each) stay
+        /// until destruction.
+        void close();
+
+        /// @brief True after @c close(), and for a moved-from operator.
+        bool isClosed() const { return file_id_ < 0; }
 
         arma::uword rows() const override { return n_obs_; } // rows = cells (obs)
         arma::uword cols() const override { return n_var_; } // cols = genes (var)
@@ -157,26 +170,26 @@ namespace actionet {
                                            unsigned long long nnz_start) const;
         void ensure_chunk_transformed_csc_() const;
         arma::uword next_block_end_(arma::uword start, arma::uword limit) const;
+        // The lazy transform of one stored value of row obs_index.
         inline double transform_value_(arma::uword obs_index, double value) const {
             if (no_transform_) return value;
-            if (has_row_scale_) value *= row_scale_(obs_index);
-            if (apply_log1p_) {
-                value = static_cast<double>(fastlog(1.0f + static_cast<float>(value)));
-                if (apply_log_scale_) value *= log_scale_;
-            }
-            return value;
+            return transform_scaled_(value * row_scale_for_(obs_index));
         }
         inline double row_scale_for_(arma::uword obs_index) const {
             return has_row_scale_ ? row_scale_(obs_index) : 1.0;
         }
-        inline double transform_scaled_(double value) const {
-            if (apply_log1p_) {
-                value = static_cast<double>(fastlog(1.0f + static_cast<float>(value)));
-                if (apply_log_scale_) value *= log_scale_;
-            }
-            return value;
+        // The lazy transform of a value that is already multiplied by its row scale.
+        inline double transform_scaled_(double scaled_value) const {
+            return apply_log1p_ ? lazy_log1p(scaled_value, log_scale_) : scaled_value;
         }
         void close_handles_();
+        // Throws std::invalid_argument("<method>: operator is closed") after close().
+        void ensure_open_(const char* method) const {
+            if (isClosed()) {
+                throw std::invalid_argument(std::string("BackedSparseMatrixOperator::") + method +
+                                            ": operator is closed");
+            }
+        }
 
         // Private CSR/CSC block kernels.
         //
@@ -207,7 +220,6 @@ namespace actionet {
         bool is_csr_;
         bool apply_log1p_;
         double log_scale_;
-        bool apply_log_scale_;
         bool has_row_scale_;
         bool no_transform_;
         arma::uword chunk_size_;

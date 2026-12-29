@@ -1,11 +1,12 @@
 #include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
+#include "io/backed_h5ad/lazy_transform.hpp"
 
 #include "_h5_utils.hpp"
 
-#include "fastapprox/fastlog.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 
@@ -163,9 +164,7 @@ namespace actionet {
         arma::uword obs_start, arma::mat& slab) const {
 
         const arma::uword nrows = slab.n_rows;
-        const arma::uword ncols = slab.n_cols;
         const bool has_scale = !row_scale_.is_empty();
-        const bool apply_log_scale = apply_log1p_ && std::abs(log_scale_ - 1.0) > 0.0;
 
         if (!has_scale && !apply_log1p_) return;
 
@@ -179,27 +178,26 @@ namespace actionet {
             }
         }
 
-        // Log1p: element-wise operation on a contiguous column-major buffer.
-        // Parallelise over columns (the outer arma dimension) so each thread
-        // writes to a disjoint contiguous span of memory.
+        // Exact log1p of every element of the contiguous column-major buffer,
+        // in blocks of elements on the operator's team.  Each element is
+        // transformed on its own, so the result does not depend on the thread
+        // count.  log1p(0) is 0: stored zeros stay exactly zero.
         if (apply_log1p_) {
-            const unsigned int threads_use = actionet::get_num_threads_nested_safe(
-                static_cast<unsigned int>(ncols), n_threads_);
-            #pragma omp parallel for schedule(static) num_threads(threads_use) if(threads_use > 1 && ncols > 1)
-            for (arma::sword cs = 0; cs < static_cast<arma::sword>(ncols); ++cs) {
-                double* col = slab.colptr(static_cast<arma::uword>(cs));
-                for (arma::uword r = 0; r < nrows; ++r) {
-                    double val = static_cast<double>(fastlog(1.0f + static_cast<float>(col[r])));
-                    if (apply_log_scale) val *= log_scale_;
-                    col[r] = val;
-                }
-            }
+            double* values = slab.memptr();
+            const double log_scale = log_scale_;
+            lazy_transform_blocks(static_cast<std::int64_t>(slab.n_elem), execution_policy(),
+                                  [&](std::int64_t begin, std::int64_t end) {
+                                      for (std::int64_t e = begin; e < end; ++e) {
+                                          values[e] = lazy_log1p(values[e], log_scale);
+                                      }
+                                  });
         }
     }
 
     // S = X (obs x var), operator shape: rows = n_obs_, cols = n_var_.
     // matmat: Y = S * X, where X is (n_var, k), Y is (n_obs, k).
     void BackedDenseMatrixOperator::matmat(const arma::mat& X, arma::mat& Y) const {
+        ensure_open_("matmat");
         if (X.n_rows != n_var_) {
             throw std::runtime_error("BackedDenseMatrixOperator::matmat dimension mismatch");
         }
@@ -225,6 +223,7 @@ namespace actionet {
 
     // rmatmat: Y = S' * X, where X is (n_obs, k), Y is (n_var, k).
     void BackedDenseMatrixOperator::rmatmat(const arma::mat& X, arma::mat& Y) const {
+        ensure_open_("rmatmat");
         if (X.n_rows != n_obs_) {
             throw std::runtime_error("BackedDenseMatrixOperator::rmatmat dimension mismatch");
         }
@@ -253,6 +252,7 @@ namespace actionet {
     void BackedDenseMatrixOperator::rowStats(arma::vec& row_sum,
                                              arma::vec& row_sum_sq,
                                              arma::vec& nnz) const {
+        ensure_open_("rowStats");
         row_sum.zeros(n_obs_);
         row_sum_sq.zeros(n_obs_);
         nnz.zeros(n_obs_);
@@ -288,6 +288,7 @@ namespace actionet {
         const arma::uvec& col_indices,
         const arma::uvec& row_indices) const {
 
+        ensure_open_("takeColumnsDense");
         for (arma::uword i = 0; i < col_indices.n_elem; ++i) {
             if (col_indices(i) >= n_var_) {
                 throw std::out_of_range(
@@ -386,6 +387,7 @@ namespace actionet {
         const arma::uvec& col_indices,
         const arma::uvec& row_indices) const {
 
+        ensure_open_("takeColumnsSparse");
         for (arma::uword i = 0; i < col_indices.n_elem; ++i) {
             if (col_indices(i) >= n_var_) {
                 throw std::out_of_range(

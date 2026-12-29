@@ -664,6 +664,59 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 
 ---
 
+## Backed H5AD operators (P8, 2026-12-29)
+
+### Lazy transforms use the exact `log1p`
+
+**Decision:**
+
+- `actionet::lazy_log1p` (`io/backed_h5ad/lazy_transform.hpp`) is the one definition of the lazy transform:
+  `std::log1p(row_scale * x) * log_scale` in double. `BackedSparseMatrixOperator` and `BackedDenseMatrixOperator`
+  call it, and `h5ad::transform_matrix` does when the pseudocount is exactly 1. It replaces the float `fastlog`
+  approximation (up to 0.3% relative error; a dense zero became about -1.65e-6).
+- `lazy_transform_blocks` runs a transform in blocks of values: on the operator's team from 2^20 values on, on the
+  calling thread below. Each value is transformed on its own, so results do not depend on the thread count. A chunk
+  whose transform throws or is cancelled is dropped from the cache.
+- No `#pragma omp simd`: compilers vectorize `log1p` only with `-ffast-math`.
+
+**Rationale:** lazy and persisted values are the same doubles, and a device `log1p` matches them. The threshold
+is above the kernels' because the products still run on teams of the block width, and libgomp ends and creates
+threads between a whole-team transform and such a product. Measurements are in `../../../context/DECISIONS.md`,
+"Lazy transforms use the exact `log1p`".
+
+**Effect:** T3 for operators with `apply_log1p`, and in the last digits for `transform_matrix` at pseudocount 1.
+T0 without a transform or with row scaling only. R follow-ups are in `TODO.md`.
+
+### Open errors and lifetime of backed operators
+
+**Decision:**
+
+- `open_h5_readonly` (`src/io/backed_h5ad/_h5_utils.hpp`) keeps its two attempts: HDF5's default locking, then once
+  with locking disabled. If both fail, it reads HDF5's error stack of each attempt (`H5Ewalk2`, before the next API
+  call clears it) and throws
+  - `actionet::h5::FileLockError` (`io/backed_h5ad/file_lock_error.hpp`, a `std::runtime_error`) if the attempt
+    without locking reports a lock condition or errno EAGAIN/EWOULDBLOCK, or if the attempt with locking found the
+    lock held (EAGAIN/EWOULDBLOCK) and the other one failed for any reason;
+  - `std::runtime_error` otherwise.
+
+  Both messages are `"<context>: failed to open h5ad file: <path> (HDF5: <reason>)"`, with the reason of the
+  attempt with locking appended when it differs.
+- Lock conditions are matched by HDF5's message text, since their minor codes differ. Observed with HDF5 1.10.10:
+  "unable to lock" (the file driver's and `H5F_open`'s), "flag values don't match" and "already open for write".
+  Taken from the message tables of HDF5 1.10.10 and 2.0, not observed: "file lock failed", "file lock request
+  failed" and the SWMR "access flag not the same for file that is already open".
+- `close()` of both operators releases the HDF5 identifiers, and the sparse operator's chunk cache. Afterwards every
+  method that reads the matrix throws `std::invalid_argument` ("operator is closed"); `rows()`, `cols()`,
+  `filePath()` and `groupPath()` keep working. The row pointers and row scale factors stay until destruction.
+
+**Rationale:** callers could not tell a held file from a wrong path, and retried both. A closed operator failed
+inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of measured failures are in
+`../../../context/DECISIONS.md`, "Open errors, views and lifetime of backed operators".
+
+**Related:** `tests/test_h5ad_matrix_io.cpp` (exact transform, closed operators, open errors).
+
+---
+
 ## Third-party code
 
 ### Vendored files equal upstream plus listed patches (2026-12-28)
@@ -678,7 +731,12 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
   applies.
 - hnswlib is at 0.9.0 with three patches: a lock around the level generator, the entry point read under its lock, and
   bounds on the x86 prefetches.
-- StatsLib and gcem are removed: nothing used them. pcg goes with phase PL and fastapprox with P8.
+- StatsLib and gcem are removed: nothing used them. pcg goes with phase PL. fastapprox went with P8 (2026-12-29), when the
+  backed operators moved to the exact `log1p`.
+- Third-party code that first-party files reimplement, without its files, is listed under `[notices]` in
+  `vendor/vendored.toml` with its notice in `vendor/notices/`. `vendor.py check` verifies that the notice exists and that
+  every file using the code names it. fastapprox is the one entry: `src/network/_hnsw_jensen_shannon.hpp` uses its
+  `fasterlog2` formula.
 
 **Rationale:**
 

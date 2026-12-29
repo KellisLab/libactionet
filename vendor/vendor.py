@@ -7,6 +7,8 @@
 
 check   Reverses the local patches on a copy of the committed files and compares the
         result with the recorded hash of the upstream files. Any other edit fails.
+        Also checks the [notices] of code that is reimplemented, not vendored: each
+        notice file exists, and every file that uses the code names it.
 update  Takes the files from the archive named in vendored.toml (or --from), applies the
         patches and replaces the committed files. Nothing is written if a patch does not
         apply, or if the upstream files do not match the recorded hash.
@@ -109,7 +111,29 @@ def upstream_files(name, lib, source):
     return out
 
 
-def check(catalog):
+def check_notices(notices):
+    """Problems with the notices of reimplemented third-party code."""
+    problems = []
+    for name, notice in notices.items():
+        path = ROOT / notice["file"]
+        if not path.is_file() or not path.read_text().strip():
+            problems.append(f"{name}: the notice {notice['file']} is missing or empty")
+            continue
+        for user in notice["used_by"]:
+            if not (ROOT / user).is_file():
+                problems.append(f"{name}: {user} (used_by) does not exist")
+            elif notice["file"] not in (ROOT / user).read_text():
+                problems.append(f"{name}: {user} does not name {notice['file']}")
+        print(f"ok    {name} {notice['version']}, notice only ({len(notice['used_by'])} users)")
+    listed = {notice["file"] for notice in notices.values()}
+    for f in sorted((VENDOR / "notices").glob("*")):
+        path = f.relative_to(ROOT).as_posix()
+        if f.is_file() and f.name != ".DS_Store" and path not in listed:
+            problems.append(f"{path} is not in {CATALOG.name}")
+    return problems
+
+
+def check(catalog, notices):
     problems = []
     for name, lib in catalog.items():
         if lib.get("unchecked"):
@@ -135,6 +159,7 @@ def check(catalog):
         path = patch.relative_to(VENDOR / "patches").as_posix()
         if path not in listed:
             problems.append(f"patches/{path} is not in {CATALOG.name}")
+    problems += check_notices(notices)
 
     for p in problems:
         print(f"FAIL  {p}", file=sys.stderr)
@@ -178,9 +203,10 @@ def main():
     args = parser.parse_args()
 
     catalog = tomllib.loads(CATALOG.read_text())
+    notices = catalog.pop("notices", {})
     try:
         if args.command == "check":
-            return check(catalog)
+            return check(catalog, notices)
         update(catalog, args.library, args.source, args.accept)
     except (VendorError, subprocess.CalledProcessError) as e:
         print(f"FAIL  {e}", file=sys.stderr)

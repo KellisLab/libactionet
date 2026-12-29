@@ -1,5 +1,9 @@
+#include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
+#include "io/backed_h5ad/backed_sparse_matrix_operator.hpp"
 #include "io/backed_h5ad/create_backed_operator.hpp"
+#include "io/backed_h5ad/file_lock_error.hpp"
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
+#include "io/backed_h5ad/lazy_transform.hpp"
 
 #include <hdf5.h>
 
@@ -7,6 +11,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <random>
@@ -339,6 +345,229 @@ void check_native_reads_while_held(
     }
 }
 
+// Dense float64 values of a matrix written by transform_matrix.
+std::vector<double> read_dense_f64(const std::string& path, const std::string& name, std::size_t n) {
+    std::vector<double> values(n, 0.0);
+    hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t dataset = H5Dopen2(file, name.c_str(), H5P_DEFAULT);
+    require(dataset >= 0, "failed to open transformed dense matrix");
+    require(H5Dread(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0,
+            "failed to read transformed dense matrix");
+    H5Dclose(dataset);
+    H5Fclose(file);
+    return values;
+}
+
+// The lazy transform of the backed operators and the persisted transform at
+// pseudocount 1 are one function, the exact log1p: the same doubles, and
+// zeros stay zero.
+void check_exact_log1p_transform(
+    const std::string& source_path,
+    const std::string& destination_path,
+    const std::vector<long long>& dense,
+    const actionet::h5ad::TransferOptions& options) {
+    const std::vector<double> row_scale = {0.0, 0.5, 1.0, 3.0, 1e-9};
+    const double log_scale = 1.0 / std::log(2.0);
+    const auto expected = [&](std::size_t row, std::size_t col) {
+        return std::log1p(static_cast<double>(dense[row * 4 + col]) * row_scale[row]) * log_scale;
+    };
+
+    const arma::uvec all_cols = arma::regspace<arma::uvec>(0, 3);
+    for (const std::string encoding : {"dense", "csr", "csc"}) {
+        const auto op = actionet::createBackedOperator(
+            source_path, "/" + encoding, 2, row_scale, true, log_scale);
+        arma::mat values;
+        arma::vec row_sum, row_sum_sq, nnz;
+        if (auto* sparse = dynamic_cast<actionet::BackedSparseMatrixOperator*>(op.get())) {
+            values = sparse->takeColumnsDense(all_cols);
+            sparse->rowStats(row_sum, row_sum_sq, nnz);
+        } else {
+            auto& dense_op = dynamic_cast<actionet::BackedDenseMatrixOperator&>(*op);
+            values = dense_op.takeColumnsDense(all_cols);
+            dense_op.rowStats(row_sum, row_sum_sq, nnz);
+        }
+        for (std::size_t row = 0; row < 5; ++row) {
+            double nonzero = 0.0;
+            for (std::size_t col = 0; col < 4; ++col) {
+                require(values(row, col) == expected(row, col),
+                        encoding + ": lazy transform differs from std::log1p");
+                if (dense[row * 4 + col] == 0) {
+                    require(values(row, col) == 0.0, encoding + ": a zero did not stay zero");
+                }
+                nonzero += expected(row, col) != 0.0 ? 1.0 : 0.0;
+            }
+            // Row 0 is scaled by 0: its stored entries are transformed zeros.
+            require(encoding != "dense" || nnz(row) == nonzero,
+                    "dense rowStats counted a transformed zero");
+        }
+    }
+
+    // Persisted: log1p at pseudocount 1, log(x + pseudocount) otherwise.
+    actionet::h5ad::TransformOptions transform;
+    transform.row_scale = row_scale;
+    transform.apply_log = true;
+    transform.log_scale = log_scale;
+    transform.output_dtype = actionet::h5ad::TransformDType::Float64;
+    transform.transfer = options;
+    actionet::h5ad::transform_matrix(source_path, "/dense", destination_path, "/log1p", transform);
+    const auto persisted = read_dense_f64(destination_path, "/log1p", 20);
+    transform.pseudocount = 0.5;
+    actionet::h5ad::transform_matrix(source_path, "/dense", destination_path, "/log_half", transform);
+    const auto shifted = read_dense_f64(destination_path, "/log_half", 20);
+    for (std::size_t row = 0; row < 5; ++row) {
+        for (std::size_t col = 0; col < 4; ++col) {
+            const double scaled = static_cast<double>(dense[row * 4 + col]) * row_scale[row];
+            require(persisted[row * 4 + col] == actionet::lazy_log1p(scaled, log_scale) &&
+                        persisted[row * 4 + col] == expected(row, col),
+                    "persisted transform at pseudocount 1 differs from the lazy transform");
+            require(shifted[row * 4 + col] == std::log(scaled + 0.5) * log_scale,
+                    "persisted transform at pseudocount 0.5 is not log(x + 0.5)");
+        }
+    }
+    // Row 4 is scaled by 1e-9: log(1 + x) would lose most digits there.
+    require(persisted[4 * 4 + 0] != std::log(1.0 + 12.0 * 1e-9) * log_scale,
+            "the fixture does not separate log1p from log(1 + x)");
+}
+
+// close() releases everything; a closed operator throws std::invalid_argument
+// from every method that reads the matrix and still reports its shape.
+void check_closed_operators(const std::string& source_path) {
+    const auto expect_closed = [](const std::string& what, const auto& call) {
+        try {
+            call();
+        } catch (const std::invalid_argument& e) {
+            require(std::string(e.what()).find("operator is closed") != std::string::npos,
+                    what + ": unexpected message: " + e.what());
+            return;
+        }
+        throw std::runtime_error(what + " on a closed operator did not throw std::invalid_argument");
+    };
+    const arma::mat x_cols(4, 2, arma::fill::ones);
+    const arma::mat x_rows(5, 2, arma::fill::ones);
+    const arma::uvec cols = {1, 3};
+    const arma::imat labels(5, 1, arma::fill::zeros);
+    const arma::uvec levels = {1};
+    arma::mat y;
+    arma::vec a, b, c;
+
+    for (const std::string encoding : {"csr", "csc"}) {
+        actionet::BackedSparseMatrixOperator op(source_path, "/" + encoding, 2);
+        op.rowStats(a, b, c);  // fills the chunk cache
+        require(!op.isClosed(), encoding + ": a new operator reports closed");
+        op.close();
+        op.close();
+        require(op.isClosed() && op.rows() == 5 && op.cols() == 4 && op.filePath() == source_path &&
+                    op.groupPath() == "/" + encoding,
+                encoding + ": a closed operator lost its shape or paths");
+        expect_closed(encoding + " matmat", [&] { op.matmat(x_cols, y); });
+        expect_closed(encoding + " rmatmat", [&] { op.rmatmat(x_rows, y); });
+        expect_closed(encoding + " matvec", [&] { op.matvec(arma::ones<arma::vec>(4), a); });
+        expect_closed(encoding + " rmatmat_indicator", [&] { op.rmatmat_indicator(labels, levels, y); });
+        expect_closed(encoding + " rowStats", [&] { op.rowStats(a, b, c); });
+        expect_closed(encoding + " takeColumnsDense", [&] { op.takeColumnsDense(cols); });
+        expect_closed(encoding + " takeColumnsSparse", [&] { op.takeColumnsSparse(cols); });
+
+        actionet::BackedSparseMatrixOperator moved(source_path, "/" + encoding, 2);
+        actionet::BackedSparseMatrixOperator target(std::move(moved));
+        require(moved.isClosed() && !target.isClosed(), encoding + ": move did not transfer the handles");
+        expect_closed(encoding + " moved-from matmat", [&] { moved.matmat(x_cols, y); });
+        target.matmat(x_cols, y);
+        require(y.n_rows == 5, encoding + ": moved-to operator does not work");
+    }
+
+    actionet::BackedDenseMatrixOperator op(source_path, "/dense", 2);
+    op.close();
+    op.close();
+    require(op.isClosed() && op.rows() == 5 && op.cols() == 4, "dense: a closed operator lost its shape");
+    arma::mat slab;
+    expect_closed("dense matmat", [&] { op.matmat(x_cols, y); });
+    expect_closed("dense rmatmat", [&] { op.rmatmat(x_rows, y); });
+    expect_closed("dense rowStats", [&] { op.rowStats(a, b, c); });
+    expect_closed("dense readSlab", [&] { op.readSlab(0, 2, slab); });
+    expect_closed("dense takeColumnsDense", [&] { op.takeColumnsDense(cols); });
+    expect_closed("dense takeColumnsSparse", [&] { op.takeColumnsSparse(cols); });
+}
+
+// A failed read-only open carries HDF5's reason. Only a failure caused by
+// another handle is a FileLockError.
+void check_open_errors(const std::string& source_path) {
+    // HDF5 prints the stack of the unlocked attempt; keep the test output clean.
+    H5E_auto2_t printer = nullptr;
+    void* printer_data = nullptr;
+    H5Eget_auto2(H5E_DEFAULT, &printer, &printer_data);
+    H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
+
+    const auto open_error = [](const std::string& path, bool& is_lock_error) {
+        is_lock_error = false;
+        try {
+            actionet::createBackedOperator(path, "/csr", 2);
+        } catch (const actionet::h5::FileLockError& e) {
+            is_lock_error = true;
+            return std::string(e.what());
+        } catch (const std::runtime_error& e) {
+            return std::string(e.what());
+        }
+        return std::string();
+    };
+
+    bool is_lock_error = false;
+    const std::string missing = source_path + ".missing";
+    std::string message = open_error(missing, is_lock_error);
+    require(!is_lock_error, "a missing file was reported as a lock error");
+    require(message.rfind("createBackedOperator: failed to open h5ad file: " + missing + " (HDF5: ", 0) == 0,
+            "unexpected message for a missing file: " + message);
+
+    const std::string junk = source_path + ".junk";
+    {
+        FILE* f = std::fopen(junk.c_str(), "wb");
+        require(f != nullptr, "failed to write the junk file");
+        std::fputs("this is not an HDF5 file, but it is long enough to be read", f);
+        std::fclose(f);
+    }
+    message = open_error(junk, is_lock_error);
+    std::filesystem::remove(junk);
+    require(!is_lock_error, "a file that is not HDF5 was reported as a lock error");
+    require(message.find("(HDF5: ") != std::string::npos, "no HDF5 reason for a file that is not HDF5: " + message);
+
+    bool threw_path_error = false;
+    try {
+        actionet::createBackedOperator(source_path, "/no_such_matrix", 2);
+    } catch (const actionet::h5::FileLockError&) {
+    } catch (const std::runtime_error& e) {
+        threw_path_error = std::string(e.what()).find("path not found: /no_such_matrix") != std::string::npos;
+    }
+    require(threw_path_error, "a missing matrix path did not raise the path error");
+
+    // A holder in this library with other locking flags. HDF5 1.10 compares
+    // only the "use locking" flag, which one of the two attempts always
+    // matches, so the open succeeds there; HDF5 2.0 has a second comparison,
+    // of "ignore disabled locks", that can refuse both attempts. Whenever
+    // the open fails, it must be a lock error that names the flags.
+    // HDF5_USE_FILE_LOCKING overrides all flags, so the case cannot be built
+    // when it is set.
+    hbool_t use_locking = 0, ignore_disabled = 0;
+    hid_t holder_fapl = H5Pcreate(H5P_FILE_ACCESS);
+    require(H5Pget_file_locking(holder_fapl, &use_locking, &ignore_disabled) >= 0,
+            "failed to read the default file locking flags");
+    if (std::getenv("HDF5_USE_FILE_LOCKING") == nullptr && use_locking) {
+        require(H5Pset_file_locking(holder_fapl, true, !ignore_disabled) >= 0,
+                "failed to set the holder's file locking flags");
+        hid_t holder = H5Fopen(source_path.c_str(), H5F_ACC_RDONLY, holder_fapl);
+        require(holder >= 0, "failed to open the holder handle");
+        message = open_error(source_path, is_lock_error);
+        H5Fclose(holder);
+        if (!message.empty()) {
+            require(is_lock_error, "mismatched locking flags were not reported as a lock error: " + message);
+            require(message.find("flag values don't match") != std::string::npos,
+                    "unexpected lock message: " + message);
+        }
+        // Released: the same open succeeds.
+        require(open_error(source_path, is_lock_error).empty(), "the open still fails after the holder closed");
+    }
+    H5Pclose(holder_fapl);
+    H5Eset_auto2(H5E_DEFAULT, printer, printer_data);
+}
+
 } // namespace
 
 int main() {
@@ -623,6 +852,10 @@ int main() {
     check_native_reads_while_held(
         source_path, destination_path, dense, options,
         "default_rw", H5F_ACC_RDWR, false);
+
+    check_exact_log1p_transform(source_path, destination_path, dense, options);
+    check_closed_operators(source_path);
+    check_open_errors(source_path);
 
     std::filesystem::remove(source_path);
     std::filesystem::remove(destination_path);

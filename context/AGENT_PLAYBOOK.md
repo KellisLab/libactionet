@@ -25,7 +25,7 @@ Any change here may impact both wrappers and downstream pipelines.
 - `context/` — agent context files and decision records
 - `_EXCLUDE/` — deprecated/archived code (not compiled)
 - `**/extern/` — third-party code. Never edit it directly: a local change is a patch file in `vendor/patches/`
-- `vendor/` — catalog of the third-party code (`vendored.toml`), its patches, and `vendor.py` to check and update it
+- `vendor/` — catalog of the third-party code (`vendored.toml`), its patches, the notices of code that is reimplemented rather than vendored (`notices/`), and `vendor.py` to check and update it
 
 ---
 

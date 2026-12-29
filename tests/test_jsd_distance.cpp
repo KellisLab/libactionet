@@ -24,6 +24,8 @@ void report(bool ok, const char* level, std::size_t dim, const char* what, doubl
     g_failed += !ok;
 }
 
+// fasterlog2 of fastapprox (Copyright (C) 2011 Paul Mineiro, BSD-3-Clause; notice in
+// vendor/notices/fastapprox.txt), as the previous kernel used it.
 float fasterlog2(float x) {
     std::uint32_t bits;
     std::memcpy(&bits, &x, sizeof(bits));

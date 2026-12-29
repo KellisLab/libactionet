@@ -21,6 +21,10 @@
 // x86-64 builds hold SSE2, AVX2 and AVX-512 versions and use the widest the CPU
 // supports, whatever -march is.  Results differ between versions in the last bits,
 // because the sums are split over different numbers of lanes.
+//
+// fasterlog2 is from fastapprox (https://github.com/pmineiro/fastapprox),
+// Copyright (C) 2011 Paul Mineiro, BSD-3-Clause.  libactionet does not ship fastapprox's
+// files; its full notice is in vendor/notices/fastapprox.txt and must stay with this file.
 #ifndef ACTIONET_HNSW_JENSEN_SHANNON_HPP
 #define ACTIONET_HNSW_JENSEN_SHANNON_HPP
 #include <cmath>

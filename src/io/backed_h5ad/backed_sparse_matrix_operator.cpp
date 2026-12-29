@@ -67,7 +67,6 @@ namespace actionet {
           is_csr_(true),
           apply_log1p_(apply_log1p),
           log_scale_(log_scale),
-          apply_log_scale_(apply_log1p && std::abs(log_scale - 1.0) > 0.0),
           has_row_scale_(!row_scale_factors.empty()),
           no_transform_(row_scale_factors.empty() && !apply_log1p),
           chunk_size_(std::max<arma::uword>(1, chunk_size)),
@@ -224,6 +223,12 @@ namespace actionet {
         if (file_id_ >= 0) { H5Fclose(file_id_); file_id_ = -1; }
     }
 
+    void BackedSparseMatrixOperator::close() {
+        close_handles_();
+        // Assigning an empty cache releases the buffers; clear() would keep them.
+        chunk_cache_ = ChunkCache{};
+    }
+
     BackedSparseMatrixOperator::~BackedSparseMatrixOperator() {
         close_handles_();
     }
@@ -234,7 +239,6 @@ namespace actionet {
           is_csr_(other.is_csr_),
           apply_log1p_(other.apply_log1p_),
           log_scale_(other.log_scale_),
-          apply_log_scale_(other.apply_log_scale_),
           has_row_scale_(other.has_row_scale_),
           no_transform_(other.no_transform_),
           chunk_size_(other.chunk_size_),
@@ -270,7 +274,6 @@ namespace actionet {
             is_csr_ = other.is_csr_;
             apply_log1p_ = other.apply_log1p_;
             log_scale_ = other.log_scale_;
-            apply_log_scale_ = other.apply_log_scale_;
             has_row_scale_ = other.has_row_scale_;
             no_transform_ = other.no_transform_;
             chunk_size_ = other.chunk_size_;
@@ -331,6 +334,8 @@ namespace actionet {
     void BackedSparseMatrixOperator::load_chunk_cached_(
         unsigned long long start, unsigned long long count,
         const std::vector<double>*& data, const std::vector<unsigned long long>*& indices) const {
+        // Every chunk consumer comes through here, the specificity walker included.
+        ensure_open_("load_chunk");
         if (!(chunk_cache_.count == count && chunk_cache_.start == start && count > 0)) {
             // Read into scratch first so a mid-read throw cannot leave the
             // cache holding partially-updated buffers while start/count still
@@ -349,29 +354,58 @@ namespace actionet {
         indices = &chunk_cache_.indices;
     }
 
+    // Both transforms run in blocks of stored values on the operator's team
+    // (lazy_transform_blocks).  Each value is transformed on its own, so the
+    // result does not depend on the thread count.  If a block throws or the
+    // call is cancelled, the chunk is partly transformed: it is dropped from
+    // the cache so that the next call reads it again.
+
     void BackedSparseMatrixOperator::ensure_chunk_transformed_csr_(
         arma::uword row_start, arma::uword row_end,
         unsigned long long nnz_start) const {
         if (no_transform_ || chunk_cache_.transformed) return;
-        auto& data = chunk_cache_.data;
-        for (arma::uword r = row_start; r < row_end; ++r) {
-            const double rscale = row_scale_for_(r);
-            const auto ls = static_cast<size_t>(indptr_[r] - nnz_start);
-            const auto le = static_cast<size_t>(indptr_[r + 1] - nnz_start);
-            for (size_t p = ls; p < le; ++p) {
-                data[p] = transform_scaled_(data[p] * rscale);
-            }
+        double* data = chunk_cache_.data.data();
+        const unsigned long long* row_ptr = indptr_.data();
+        try {
+            lazy_transform_blocks(
+                static_cast<std::int64_t>(chunk_cache_.data.size()), execution_policy(),
+                [&](std::int64_t begin, std::int64_t end) {
+                    // The row that holds the block's first value: the last one that starts at or before it.
+                    const unsigned long long first = nnz_start + static_cast<unsigned long long>(begin);
+                    const unsigned long long last = nnz_start + static_cast<unsigned long long>(end);
+                    arma::uword r = static_cast<arma::uword>(
+                        std::upper_bound(row_ptr + row_start, row_ptr + row_end, first) - row_ptr) - 1;
+                    for (unsigned long long p = first; p < last; ++r) {
+                        const double rscale = row_scale_for_(r);
+                        const unsigned long long row_stop = std::min(row_ptr[r + 1], last);
+                        for (; p < row_stop; ++p) {
+                            const auto local = static_cast<size_t>(p - nnz_start);
+                            data[local] = transform_scaled_(data[local] * rscale);
+                        }
+                    }
+                });
+        } catch (...) {
+            chunk_cache_ = ChunkCache{};
+            throw;
         }
         chunk_cache_.transformed = true;
     }
 
     void BackedSparseMatrixOperator::ensure_chunk_transformed_csc_() const {
         if (no_transform_ || chunk_cache_.transformed) return;
-        auto& data = chunk_cache_.data;
-        const auto& indices = chunk_cache_.indices;
-        for (size_t p = 0; p < data.size(); ++p) {
-            const arma::uword row = static_cast<arma::uword>(indices[p]);
-            data[p] = transform_value_(row, data[p]);
+        double* data = chunk_cache_.data.data();
+        const unsigned long long* rows = chunk_cache_.indices.data();
+        try {
+            lazy_transform_blocks(
+                static_cast<std::int64_t>(chunk_cache_.data.size()), execution_policy(),
+                [&](std::int64_t begin, std::int64_t end) {
+                    for (std::int64_t p = begin; p < end; ++p) {
+                        data[p] = transform_value_(static_cast<arma::uword>(rows[p]), data[p]);
+                    }
+                });
+        } catch (...) {
+            chunk_cache_ = ChunkCache{};
+            throw;
         }
         chunk_cache_.transformed = true;
     }
@@ -396,6 +430,7 @@ namespace actionet {
 
     void BackedSparseMatrixOperator::matmat(const arma::mat& X, arma::mat& Y) const {
         // S is n_obs × n_var.  matmat: Y = S * X  (X (n_var × q) -> Y (n_obs × q)).
+        ensure_open_("matmat");
         if (X.n_rows != n_var_) {
             throw std::runtime_error("BackedSparseMatrixOperator::matmat dimension mismatch");
         }
@@ -408,6 +443,7 @@ namespace actionet {
 
     void BackedSparseMatrixOperator::rmatmat(const arma::mat& X, arma::mat& Y) const {
         // S is n_obs × n_var.  rmatmat: Y = S' * X  (X (n_obs × q) -> Y (n_var × q)).
+        ensure_open_("rmatmat");
         if (X.n_rows != n_obs_) {
             throw std::runtime_error("BackedSparseMatrixOperator::rmatmat dimension mismatch");
         }
@@ -420,6 +456,7 @@ namespace actionet {
 
     void BackedSparseMatrixOperator::rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels,
                                                        arma::mat& Y) const {
+        ensure_open_("rmatmat_indicator");
         const arma::uword n_out = check_indicator_(labels, n_levels);
         Y.zeros(n_var_, n_out);
         if (Y.is_empty()) return;
@@ -656,6 +693,7 @@ namespace actionet {
 
     void BackedSparseMatrixOperator::rowStats(
         arma::vec& row_sum, arma::vec& row_sum_sq, arma::vec& nnz) const {
+        ensure_open_("rowStats");
         if (is_csr_) {
             row_stats_csr_(row_sum, row_sum_sq, nnz);
         } else {
@@ -1108,6 +1146,7 @@ namespace actionet {
         const arma::uvec& col_indices,
         const arma::uvec& row_indices) const {
 
+        ensure_open_("takeColumnsDense");
         for (arma::uword i = 0; i < col_indices.n_elem; ++i) {
             if (col_indices(i) >= n_var_) {
                 throw std::out_of_range(
@@ -1134,6 +1173,7 @@ namespace actionet {
         const arma::uvec& col_indices,
         const arma::uvec& row_indices) const {
 
+        ensure_open_("takeColumnsSparse");
         for (arma::uword i = 0; i < col_indices.n_elem; ++i) {
             if (col_indices(i) >= n_var_) {
                 throw std::out_of_range(

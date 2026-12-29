@@ -1,4 +1,5 @@
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
+#include "io/backed_h5ad/lazy_transform.hpp"
 
 #include "_h5_utils.hpp"
 
@@ -1985,15 +1986,23 @@ actionet::h5ad::TransferStats transfer_dense(
     return stats;
 }
 
+// One value of a persisted transform.  At pseudocount 1 this is the lazy
+// transform of the backed operators (lazy_transform.hpp), so persisted and
+// lazy values are the same doubles, and both match numpy's log1p, which the
+// in-memory and Python-engine paths use.  Other pseudocounts have no log1p
+// form and keep log(x + pseudocount).
 double transform_value(
     double value,
     double scale,
     const actionet::h5ad::TransformOptions& options) {
-    double output = value * scale;
-    if (options.apply_log) {
-        output = std::log(output + options.pseudocount) * options.log_scale;
+    const double output = value * scale;
+    if (!options.apply_log) {
+        return output;
     }
-    return output;
+    if (options.pseudocount == 1.0) {
+        return actionet::lazy_log1p(output, options.log_scale);
+    }
+    return std::log(output + options.pseudocount) * options.log_scale;
 }
 
 actionet::h5ad::TransferStats transform_dense(

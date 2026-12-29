@@ -11,9 +11,9 @@ API and low-level pybind bindings.
 - C++ factory:
   - `actionet::createBackedOperator(...)`
   - declared in `include/io/backed_h5ad/create_backed_operator.hpp`
-- pybind low-level bindings (in `actionet-python` repo):
-  - `_core.BackedSparseMatrixOperator(...)`
-  - `_core.create_backed_operator(...)`
+- pybind low-level binding (in `actionet-python` repo):
+  - `_core.create_backed_operator(...)`. The operator classes are registered
+    without a constructor; the factory is the only way to create one.
 
 These parameters are currently exposed at the low-level `_core` interface. The
 high-level Python frontend functions are intentionally not wired to the new
@@ -136,6 +136,25 @@ log1p pass, gather/scatter for `matmat`/`rmatmat`).  `0` = auto, `1` = serial.
 Both sparse and dense operators apply the lazy transform in-place on the
 cached chunk/slab (never on the on-disk data), so switching `row_scale` or
 `apply_log1p` requires constructing a new operator.
+
+The lazy transform is exact: `log1p(row_scale * x) * log_scale` with
+`std::log1p` in double (`include/io/backed_h5ad/lazy_transform.hpp`), the
+function the native persisted transform uses at pseudocount 1. Zeros stay
+exactly zero. Chunks of `2^20` values or more are transformed on the
+operator's thread team; results do not depend on the thread count.
+
+## Lifetime and open errors
+
+`close()` releases the HDF5 identifiers and, for the sparse operator, the
+chunk cache. A closed operator throws `std::invalid_argument` ("operator is
+closed") from every method that reads the matrix; `rows()`, `cols()`,
+`filePath()` and `groupPath()` keep working.
+
+A read-only open that fails because another handle holds the file throws
+`actionet::h5::FileLockError` (`include/io/backed_h5ad/file_lock_error.hpp`,
+`_core.BackedFileLockError` in Python); callers may retry it. Every other
+open failure throws `std::runtime_error`. Both messages end with HDF5's
+reason.
 
 ## Thread-safety contract
 

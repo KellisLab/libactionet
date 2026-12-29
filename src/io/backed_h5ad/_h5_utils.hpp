@@ -6,9 +6,15 @@
 
 #pragma once
 
+#include "io/backed_h5ad/file_lock_error.hpp"
+
 #include <hdf5.h>
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -82,6 +88,79 @@ namespace actionet::detail::h5 {
         }
     }
 
+    /// What a failed ``H5Fopen`` left on HDF5's error stack.
+    struct OpenFailure {
+        /// Message of the innermost frame, the cause (for example "unable to
+        /// open file: name = '...', errno = 2, error message = 'No such file
+        /// or directory', ..."). Empty if the stack is empty.
+        std::string reason;
+        /// A frame reports a file lock that could not be taken, a writer that
+        /// has marked the file, or mismatched locking or SWMR flags of a
+        /// handle in this library.
+        bool lock_condition = false;
+        /// A frame carries errno EAGAIN or EWOULDBLOCK: another handle holds
+        /// the lock, or the file system asks to try again.
+        bool try_again = false;
+    };
+
+    /// ``H5Ewalk2`` callback that fills an ``OpenFailure``.
+    ///
+    /// The lock messages are those of HDF5 1.10.10 and 2.0 (``H5F_open``,
+    /// ``H5FD_lock`` and the file drivers). The text is matched, not the
+    /// minor codes, because the codes of these conditions differ: a lock
+    /// that is held is ``H5E_CANTLOCKFILE``, a writer's mark is
+    /// ``H5E_CANTOPENFILE`` and mismatched flags are ``H5E_CANTINIT``.
+    inline herr_t collect_open_failure(unsigned /*n*/,
+                                       const H5E_error2_t* frame,
+                                       void* client_data) {
+        auto& failure = *static_cast<OpenFailure*>(client_data);
+        std::string text = frame->desc != nullptr ? frame->desc : "";
+        if (failure.reason.empty()) {
+            failure.reason = text;
+        }
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        static const char* const kLockMessages[] = {
+            "unable to lock",                // "unable to lock file", "unable to lock the file"
+            "file lock failed",
+            "file lock request failed",
+            "flag values don't match",       // file locking flags of a same-library handle
+            "already open for write",        // a writer's mark in a version 3 superblock
+            "access flag not the same for file that is already open",  // SWMR, same library
+        };
+        for (const char* message : kLockMessages) {
+            if (text.find(message) != std::string::npos) {
+                failure.lock_condition = true;
+            }
+        }
+        // The file drivers format the C errno as "errno = <n>".
+        const std::string::size_type at = text.find("errno = ");
+        if (at != std::string::npos) {
+            const long code = std::strtol(text.c_str() + at + 8, nullptr, 10);
+            if (code == EAGAIN || code == EWOULDBLOCK) {
+                failure.try_again = true;
+            }
+        }
+        return 0;
+    }
+
+    /// The error stack of the calling thread, from the innermost frame
+    /// outward. Call it right after the failed HDF5 call: the next HDF5 API
+    /// call clears the stack.
+    inline OpenFailure read_open_failure() {
+        OpenFailure failure;
+        H5Ewalk2(H5E_DEFAULT, H5E_WALK_UPWARD, collect_open_failure, &failure);
+        // Driver messages can hold a time stamp followed by a line break.
+        std::replace(failure.reason.begin(), failure.reason.end(), '\n', ' ');
+        constexpr std::size_t kMaxReason = 400;
+        if (failure.reason.size() > kMaxReason) {
+            failure.reason.resize(kMaxReason);
+            failure.reason += "...";
+        }
+        return failure;
+    }
+
     /// Open an HDF5 file read-only.
     ///
     /// The first attempt uses HDF5's default file-locking flags, exactly like
@@ -93,6 +172,24 @@ namespace actionet::detail::h5 {
     /// that disabled locking, a filesystem without lock support), it retries
     /// once with locking disabled. HDF5's automatic error-stack printing is
     /// suppressed for the first attempt only.
+    ///
+    /// ``HDF5_USE_FILE_LOCKING=TRUE`` and ``BEST_EFFORT`` override the
+    /// property list, so with them the retry locks too and a lock held by
+    /// another handle fails both attempts.
+    ///
+    /// If both attempts fail, the error carries HDF5's reason, read from the
+    /// error stack of each attempt:
+    ///
+    /// - ``actionet::h5::FileLockError`` if the unlocked attempt reports a
+    ///   lock condition or errno EAGAIN/EWOULDBLOCK, or if the locked attempt
+    ///   found the lock held (EAGAIN/EWOULDBLOCK) and the unlocked one could
+    ///   not read the file either (a writer that has not flushed yet). The
+    ///   caller may retry.
+    /// - ``std::runtime_error`` for everything else (missing file, not an
+    ///   HDF5 file, permissions, truncated file).
+    ///
+    /// Both messages are ``"<err_context>: failed to open h5ad file: <path>
+    /// (HDF5: <reason>)"``.
     ///
     /// @param file_path           Path to the .h5ad file.
     /// @param err_context         Context prefix included in the exception
@@ -115,19 +212,40 @@ namespace actionet::detail::h5 {
                 "Failed to configure HDF5 data sieve buffer");
         }
         hid_t file_id = -1;
+        OpenFailure locked;
         H5E_BEGIN_TRY {
             file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
+            if (file_id < 0) {
+                locked = read_open_failure();
+            }
         } H5E_END_TRY
-        if (file_id < 0) {
-            check_h5(H5Pset_file_locking(fapl.get(), false, true) >= 0,
-                     "Failed to disable HDF5 file locking");
-            file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
+        if (file_id >= 0) {
+            return file_id;
         }
-        if (file_id < 0) {
-            throw std::runtime_error(
-                std::string(err_context) + ": failed to open h5ad file: " + file_path);
+        check_h5(H5Pset_file_locking(fapl.get(), false, true) >= 0,
+                 "Failed to disable HDF5 file locking");
+        file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
+        if (file_id >= 0) {
+            return file_id;
         }
-        return file_id;
+        const OpenFailure unlocked = read_open_failure();
+
+        std::string message =
+            std::string(err_context) + ": failed to open h5ad file: " + file_path;
+        if (!unlocked.reason.empty()) {
+            message += " (HDF5: " + unlocked.reason;
+            if (!locked.reason.empty() && locked.reason != unlocked.reason) {
+                message += "; with file locking: " + locked.reason;
+            }
+            message += ")";
+        }
+        const bool lock_error =
+            unlocked.lock_condition || unlocked.try_again ||
+            (locked.lock_condition && locked.try_again);
+        if (lock_error) {
+            throw actionet::h5::FileLockError(message);
+        }
+        throw std::runtime_error(message);
     }
 
     /// Open an HDF5 file read-write with HDF5's default (strict) file

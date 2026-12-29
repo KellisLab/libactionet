@@ -5,6 +5,10 @@
 # sha256   hash of the upstream files, before patches (vendor.py computes it)
 # patches  local changes, applied in this order; each file states its reason
 # used_by  first-party files that include it
+#
+# [notices.<name>] lists third-party code that first-party files reimplement
+# without its files being vendored. vendor.py checks that the notice file exists
+# and that every used_by file names it.
 
 [armadillo]
 version = "15.8.1"
@@ -65,22 +69,6 @@ note = "Not upgraded: only the uwot layout uses it, and both go with phase PL."
 "include/extern/pcg/pcg_uint128.hpp" = "include/pcg_uint128.hpp"
 "include/extern/pcg/LICENSE.txt" = "LICENSE.txt"
 
-[fastapprox]
-version = "259f553"
-url = "https://github.com/pmineiro/fastapprox"
-archive = "https://github.com/pmineiro/fastapprox/archive/259f553d6f8463e4cb4ad5d0275bf2960ae98e41.tar.gz"
-license = "BSD-3-Clause (in the headers)"
-sha256 = "be990a7a9ae5a32a223b72bf653209e7b77bf3ca07eedcc981db0f0c84775645"
-used_by = [
-    "include/io/backed_h5ad/backed_sparse_matrix_operator.hpp",
-    "src/io/backed_h5ad/backed_dense_matrix_operator.cpp",
-]
-note = "Goes with phase P8 (exact log1p). Its notice must stay: src/network/_hnsw_jensen_shannon.hpp uses its fasterlog2 formula."
-
-[fastapprox.files]
-"include/extern/fastapprox/fastlog.h" = "fastapprox/src/fastlog.h"
-"include/extern/fastapprox/sse.h" = "fastapprox/src/sse.h"
-
 [colorspace]
 version = "2010, reformatted"
 url = "https://getreuer.info/posts/colorspace/"
@@ -103,3 +91,11 @@ note = "GPL-3 and removed by phase PL; not checked."
 
 [uwot.files]
 "include/extern/uwot/" = ""
+
+[notices.fastapprox]
+version = "259f553"
+url = "https://github.com/pmineiro/fastapprox"
+license = "BSD-3-Clause"
+file = "vendor/notices/fastapprox.txt"
+used_by = ["src/network/_hnsw_jensen_shannon.hpp", "tests/test_jsd_distance.cpp"]
+note = "The fasterlog2 formula and its constants. The headers were removed in phase P8, with the exact log1p of the backed operators."
