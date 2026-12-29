@@ -10,6 +10,7 @@
 #include "core/views.hpp"
 #include "core/views_arma.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -199,6 +200,24 @@ void test_materialize() {
 
     const arma::mat empty = actionet::materialize(actionet::dense_view_f<double>(nullptr, 0, 3), pol);
     report(empty.n_rows == 0 && empty.n_cols == 3, "materialize of an empty view keeps the shape");
+}
+
+// One task runs on the calling thread.  With libgomp more tasks get the whole team, because
+// a smaller one would end threads that the next region creates again.
+void test_team_size() {
+    ExecutionPolicy pol;
+    pol.n_threads = 4;
+    const int team = pol.resolved_threads();
+#if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+    const int two_tasks = std::min(team, 2);
+#else
+    const int two_tasks = team;
+#endif
+    const auto threads = [&](int64_t tasks) { return actionet::detail::capped_policy_(pol, tasks).resolved_threads(); };
+    report(threads(0) == 1 && threads(1) == 1, "team size: one task runs on the calling thread");
+    report(threads(2) == two_tasks && threads(100) == team, "team size: libgomp never gets a partial team");
+    pol.n_threads = 1;
+    report(actionet::detail::capped_policy_(pol, 100).resolved_threads() == 1, "team size: a serial policy stays serial");
 }
 
 void test_view_of_dense() {
@@ -494,6 +513,7 @@ int main() {
     test_alias_const();
     test_alias_oriented();
     test_materialize();
+    test_team_size();
     test_view_of_dense();
     test_view_of_sparse();
     test_validate();

@@ -60,10 +60,18 @@ inline OrientedDense alias_oriented(const DenseView& v) {
 }
 
 namespace detail {
-// pol with at most `tasks` threads, so short loops do not wake the whole team.
+// Policy for a loop of `tasks` tasks: the calling thread for one task.  For more, at most
+// `tasks` threads, but with libgomp the whole team: it ends the surplus threads of a team
+// that shrinks, and creates them again for the next full one (same rule as in src/kernels).
 inline ExecutionPolicy capped_policy_(const ExecutionPolicy& pol, int64_t tasks) {
     ExecutionPolicy capped = pol;
-    capped.n_threads = pol.resolved_threads(static_cast<int>(std::min<int64_t>(std::max<int64_t>(tasks, 1), 1 << 20)));
+    if (tasks <= 1) {
+        capped.n_threads = 1;
+        return capped;
+    }
+#if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+    capped.n_threads = pol.resolved_threads(std::min<int64_t>(tasks, 1 << 20));
+#endif
     return capped;
 }
 
@@ -94,7 +102,7 @@ void materialize_into_(const DenseView& v, arma::mat& out, const ExecutionPolicy
     constexpr int64_t kTile = 64;
     const int64_t n_row_tiles = (rows + kTile - 1) / kTile;
     const int64_t n_col_tiles = (cols + kTile - 1) / kTile;
-    // At least four tiles (16384 elements) per thread, as in the column-block path.
+    // One task per four tiles (up to 16384 elements).
     const ExecutionPolicy task_pol = capped_policy_(pol, (n_row_tiles * n_col_tiles + 3) / 4);
     parallel_for_safe(0, n_row_tiles * n_col_tiles, task_pol, Schedule::Static(), [&](std::ptrdiff_t t) {
         const int64_t i0 = (t % n_row_tiles) * kTile;
