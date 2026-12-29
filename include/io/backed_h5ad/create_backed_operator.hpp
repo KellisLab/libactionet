@@ -35,7 +35,9 @@ namespace actionet {
     ///                          loops (0 = auto, 1 = serial).
     ///
     /// Auto-target math for sparse inputs (CSR and CSC alike):
-    ///   bytes_per_nnz = sizeof(double) + sizeof(uint64_t) = 16
+    ///   bytes_per_nnz = raw plus decoded bytes of one nonzero
+    ///                   (backed::decode_bytes_per_nnz: 12 for float64 values
+    ///                   with int32 indices, both decoded in place)
     ///   mean_nnz_per_obs = total_nnz / n_obs
     ///   estimated_cap_nnz = chunk_size * mean_nnz_per_obs
     ///   target_chunk_nnz = min(ceil(io_target_chunk_fraction_of_cap * estimated_cap_nnz),

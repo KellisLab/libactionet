@@ -3,6 +3,7 @@
 #include "io/backed_h5ad/backed_sparse_matrix_operator.hpp"
 #include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
 #endif
+#include "core/parallel.hpp"
 #include "core/views_arma.hpp"
 #include "kernels/sparse_kernels.hpp"
 #include "utils_internal/utils_parallel.hpp"
@@ -10,6 +11,27 @@
 #include <cmath>
 
 namespace {
+
+// Policy of a loop over k columns, each computed on its own: the calling thread for one
+// column, else at most one thread per column.
+//
+// whole_team: with GNU OpenMP, the whole team of `thread_no` instead.  For callers whose
+// other regions use the whole team (the backed sparse scans): libgomp ends the surplus
+// threads of a team that shrinks and creates them again for the next full one.  The dense
+// and the in-memory callers keep k threads: their products run in BLAS, and a whole-team
+// region next to threaded BLAS calls competes with the BLAS thread pool.
+actionet::ExecutionPolicy column_policy(arma::uword k, int thread_no, bool whole_team) {
+    actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(std::max(thread_no, 0));
+    if (k <= 1) {
+        pol.n_threads = 1;
+        return pol;
+    }
+#if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+    whole_team = false;
+#endif
+    if (!whole_team) pol.n_threads = pol.resolved_threads(static_cast<int64_t>(k));
+    return pol;
+}
 
 // Shared Bernstein tail-bound computation used by all paths.
 // Inputs:
@@ -19,6 +41,7 @@ namespace {
 //   col_p      — cells-length cell density
 //   H_norm     — cells x k normalised membership matrix
 //   n_obs      — number of observations (cells)
+//   whole_team — team of the two loops over the k columns (column_policy)
 // Outputs via res field(3): average_profile, upper_significance, lower_significance
 arma::field<arma::mat> bernstein_tail_bounds(
         const arma::mat& Obs,
@@ -27,7 +50,8 @@ arma::field<arma::mat> bernstein_tail_bounds(
         const arma::vec& col_p,
         const arma::mat& H_norm,
         arma::uword n_obs,
-        int thread_no) {
+        int thread_no,
+        bool whole_team = false) {
 
     const arma::uword k = H_norm.n_cols;
     const double rho = arma::mean(col_p);
@@ -40,17 +64,16 @@ arma::field<arma::mat> bernstein_tail_bounds(
     arma::rowvec gamma_sq_sum(k, arma::fill::zeros);
     arma::rowvec a(k, arma::fill::zeros);
 
-    const unsigned int threads_use_gamma = actionet::get_num_threads(
-        static_cast<unsigned int>(k), static_cast<unsigned int>(std::max(thread_no, 0)));
-    #pragma omp parallel for schedule(static) num_threads(threads_use_gamma) if(threads_use_gamma > 1 && k > 1)
-    for (arma::sword js = 0; js < static_cast<arma::sword>(k); ++js) {
+    // Every column j is computed on its own, so the results do not depend on the team.
+    actionet::parallel_for_safe(0, static_cast<std::ptrdiff_t>(k), column_policy(k, thread_no, whole_team),
+                                actionet::Schedule::Static(), [&](std::ptrdiff_t js) {
         const arma::uword j = static_cast<arma::uword>(js);
         const arma::vec h_col = H_norm.col(j);
         const arma::vec g_col = h_col % beta;
         gamma_sum(j) = arma::accu(g_col);
         gamma_sq_sum(j) = arma::dot(g_col, g_col);
         a(j) = g_col.max();
-    }
+    });
 
     const arma::vec rp_rf = row_p % row_factor;
     const arma::vec rp_rf2 = row_p % arma::square(row_factor);
@@ -58,10 +81,8 @@ arma::field<arma::mat> bernstein_tail_bounds(
     arma::mat logPvals_upper(Obs.n_rows, Obs.n_cols, arma::fill::zeros);
     arma::mat logPvals_lower(Obs.n_rows, Obs.n_cols, arma::fill::zeros);
 
-    const unsigned int threads_use_tail = actionet::get_num_threads(
-        static_cast<unsigned int>(k), static_cast<unsigned int>(std::max(thread_no, 0)));
-    #pragma omp parallel for schedule(static) num_threads(threads_use_tail) if(threads_use_tail > 1 && k > 1)
-    for (arma::sword js = 0; js < static_cast<arma::sword>(k); ++js) {
+    actionet::parallel_for_safe(0, static_cast<std::ptrdiff_t>(k), column_policy(k, thread_no, whole_team),
+                                actionet::Schedule::Static(), [&](std::ptrdiff_t js) {
         const arma::uword j = static_cast<arma::uword>(js);
         const double gs = gamma_sum(j);
         const double gs2 = gamma_sq_sum(j);
@@ -90,7 +111,7 @@ arma::field<arma::mat> bernstein_tail_bounds(
                 }
             }
         }
-    }
+    });
 
     arma::field<arma::mat> res(3);
     res(0) = Obs / static_cast<double>(n_obs);
@@ -289,350 +310,212 @@ namespace actionet {
 
 namespace actionet {
 
-    // Shared chunk-walker over a BackedSparseMatrixOperator's on-disk NNZ.
-    // Loads each chunk once (respecting CSR / CSC storage) and invokes the
-    // caller-provided @p visit_chunk callback with the loaded buffers,
-    // outer-index range, and the operator's indptr array. Callers perform
-    // their own inner iteration. Chunks follow the operator's block
-    // partition, so they are bounded by its NNZ target as well as
-    // chunk_size.
+    // The scans below visit the decoded blocks of the operator in file order
+    // (BackedSparseMatrixOperator::for_each_block).  Per block:
     //
-    // Callback signature:
-    //   void visit_chunk(arma::uword outer_start,
-    //                    arma::uword outer_end,
-    //                    unsigned long long nnz_start,
-    //                    const std::vector<double>& data,
-    //                    const std::vector<unsigned long long>& indices,
-    //                    const unsigned long long* indptr)
+    //   - the support statistics (counts, sums, minimum) are one scalar pass on the
+    //     calling thread, in stored order;
+    //   - Obs = S' H is the transposed product of the block with the rows of H,
+    //     through kernels::spmm_block: each element of Obs receives its terms in
+    //     increasing cell index, block after block, as the loops this replaces
+    //     formed them.  The kernel runs on one thread or on the operator's whole
+    //     team, and its result does not depend on the thread count.
     //
-    // The struct is a friend of BackedSparseMatrixOperator so it can access
-    // the private chunk cache, indptr, and lazy-transform helpers.
-    struct BackedSparseSpecificityWalker {
-        template <typename ChunkFn>
-        static void walk(const BackedSparseMatrixOperator& op,
-                         bool apply_lazy_transform,
-                         ChunkFn&& visit_chunk) {
-            const bool is_csr = op.is_csr_;
-            const arma::uword axis_len = is_csr ? op.n_obs_ : op.n_var_;
-            const unsigned long long* indptr = op.indptr_.data();
+    // Obs is accumulated as its transpose (k x genes, stored by row) for a CSR file,
+    // where a block adds to every gene, and directly for a CSC file, where a block
+    // owns its genes.
 
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
+    namespace {
 
-            for (arma::uword outer_start = 0; outer_start < axis_len;) {
-                const arma::uword outer_end = op.next_block_end_(outer_start, axis_len);
-                const unsigned long long nnz_start = indptr[outer_start];
-                const unsigned long long nnz_end   = indptr[outer_end];
-                const unsigned long long nnz_count = nnz_end - nnz_start;
+        // Obs of the scans: k x n_var stored by row for a CSR file (transposed at the
+        // end), n_var x k for a CSC file.
+        struct ObsAccumulator {
+            bool by_row;
+            arma::uword n_var;
+            arma::uword k;
+            arma::mat store;
 
-                op.load_chunk_cached_(nnz_start, nnz_count, data, indices);
-                if (apply_lazy_transform) {
-                    if (is_csr) {
-                        op.ensure_chunk_transformed_csr_(outer_start, outer_end, nnz_start);
-                    } else {
-                        op.ensure_chunk_transformed_csc_();
+            ObsAccumulator(bool csr, arma::uword n_var_, arma::uword k_) : by_row(csr), n_var(n_var_), k(k_) {
+                if (by_row) {
+                    store.zeros(k, n_var);
+                } else {
+                    store.zeros(n_var, k);
+                }
+            }
+
+            // Output of a cross-format block (CSR): the whole Obs, by row.
+            kernels::BlockOutput rows() { return {store.memptr(), static_cast<int64_t>(k), 1}; }
+            // Output of a same-format block (CSC) that starts at gene `first`.
+            kernels::BlockOutput genes_from(arma::uword first) {
+                return {store.memptr() + first, 1, static_cast<int64_t>(n_var)};
+            }
+
+            arma::mat take(const ExecutionPolicy& pol) {
+                if (!by_row) return std::move(store);
+                arma::mat obs(n_var, k, arma::fill::none);
+                materialize_into(dense_view_c(store.memptr(), static_cast<int64_t>(n_var), static_cast<int64_t>(k)),
+                                 obs.memptr(), pol);
+                return obs;
+            }
+        };
+
+    } // namespace
+
+    // Support counts and sums, the minimum stored value, and Obs = S' H_norm of the
+    // transformed matrix, in one pass.
+    static void backed_specificity_scan_(
+        const BackedSparseMatrixOperator& op,
+        const arma::mat& H_norm_t,
+        arma::vec& row_count,
+        arma::vec& col_count,
+        arma::vec& row_factor_sum_orig,
+        ObsAccumulator& obs,
+        double& min_stored)
+    {
+        const arma::uword n_obs = op.rows();
+        const arma::uword n_var = op.cols();
+        const auto k = static_cast<int64_t>(H_norm_t.n_cols);
+        const bool csr = op.isCSR();
+        const ExecutionPolicy pol = op.execution_policy();
+        const ExecutionPolicy block_pol = op.block_execution_policy();
+
+        row_count.zeros(n_var);
+        col_count.zeros(n_obs);
+        row_factor_sum_orig.zeros(n_var);
+        min_stored = 0.0;
+
+        // The rows of H_norm, packed once for all blocks.
+        const kernels::PackedRows ht = kernels::pack_rows(view_of(H_norm_t), pol);
+
+        op.for_each_block([&](const backed::DecodedBlock& block) {
+            const SparseView& view = block.view();
+            const arma::uword outer_start = block.outer_begin();
+
+            // Pass 1: scalar scan for support counts/sums and min, in stored order.
+            backed::visit_typed(view, [&](const auto* indptr, const auto* indices, const auto* values) {
+                const int64_t n_outer = view.outer();
+                if (csr) {
+                    for (int64_t i = 0; i < n_outer; ++i) {
+                        double row_pos = 0.0;
+                        for (auto p = indptr[i]; p < indptr[i + 1]; ++p) {
+                            const auto c = static_cast<arma::uword>(indices[p]);
+                            const double v = static_cast<double>(values[p]);
+
+                            if (v < min_stored) min_stored = v;
+                            if (v > 0.0) {
+                                row_count(c) += 1.0;
+                                row_pos += 1.0;
+                            }
+                            row_factor_sum_orig(c) += v;
+                        }
+                        col_count(outer_start + static_cast<arma::uword>(i)) = row_pos;
+                    }
+                } else {
+                    for (int64_t i = 0; i < n_outer; ++i) {
+                        const arma::uword c = outer_start + static_cast<arma::uword>(i);
+                        for (auto p = indptr[i]; p < indptr[i + 1]; ++p) {
+                            const auto r = static_cast<arma::uword>(indices[p]);
+                            const double v = static_cast<double>(values[p]);
+
+                            if (v < min_stored) min_stored = v;
+                            if (v > 0.0) {
+                                row_count(c) += 1.0;
+                                col_count(r) += 1.0;
+                            }
+                            row_factor_sum_orig(c) += v;
+                        }
                     }
                 }
+            });
 
-                visit_chunk(outer_start, outer_end, nnz_start, *data, *indices, indptr);
-                outer_start = outer_end;
+            // Pass 2: Obs += S_block' H_norm.
+            if (k == 0) return;
+            if (csr) {
+                kernels::spmm_block(view, ht.data() + static_cast<int64_t>(outer_start) * k, k, true, obs.rows(),
+                                    block_pol);
+            } else {
+                kernels::spmm_block(view, ht.data(), k, true, obs.genes_from(outer_start), block_pol);
             }
+        }, backed::BlockContent::Values);
+    }
+
+    // Obs += shift * (pattern of S)' H_norm: the correction for a negative minimum.
+    // Reads the pattern only.
+    //
+    // CSR: every stored entry (r, c) adds shift * H_norm(r, j) to Obs(c, j), in
+    // increasing r: the transposed product of the pattern with the rows of
+    // shift * H_norm.
+    //
+    // CSC: the result has two forms, as the loops this replaces had, and the choice
+    // between them is unchanged:
+    //   - more than one thread and more than one column: Obs(c, j) += shift * sum over
+    //     the entries of column c of H_norm(r, j);
+    //   - otherwise: Obs(c, j) += shift * H_norm(r, j), entry after entry.
+    // They differ by rounding.
+    static void backed_specificity_support_(
+        const BackedSparseMatrixOperator& op,
+        const arma::mat& H_norm_t,
+        ObsAccumulator& obs,
+        double shift,
+        int thread_no)
+    {
+        const arma::uword k_cols = H_norm_t.n_cols;
+        const auto k = static_cast<int64_t>(k_cols);
+        if (shift == 0.0 || k == 0) return;
+        const bool csr = op.isCSR();
+        const ExecutionPolicy pol = op.execution_policy();
+        const ExecutionPolicy block_pol = op.block_execution_policy();
+
+        if (csr) {
+            // The rows of shift * H_norm.
+            arma::mat scaled(k_cols, H_norm_t.n_rows, arma::fill::none);
+            materialize_into(view_of(H_norm_t).t(), scaled.memptr(), pol);
+            scaled *= shift;
+            op.for_each_block([&](const backed::DecodedBlock& block) {
+                kernels::spmm_block(block.pattern(), scaled.memptr() + static_cast<int64_t>(block.outer_begin()) * k, k,
+                                    true, obs.rows(), block_pol);
+            }, backed::BlockContent::Indices);
+            return;
         }
-    };
 
-    static void backed_specificity_scan_csr_(
-        const BackedSparseMatrixOperator& op,
-        const arma::mat& H_norm_t,
-        arma::vec& row_count,
-        arma::vec& col_count,
-        arma::vec& row_factor_sum_orig,
-        arma::mat& obs_orig,
-        double& min_stored,
-        int thread_no)
-    {
-        const arma::uword n_obs = op.rows();
-        const arma::uword n_var = op.cols();
-        const arma::uword k     = H_norm_t.n_cols;
         const unsigned int threads_use_obs = actionet::get_num_threads(
-            static_cast<unsigned int>(k), static_cast<unsigned int>(std::max(thread_no, 0)));
-
-        row_count.zeros(n_var);
-        col_count.zeros(n_obs);
-        row_factor_sum_orig.zeros(n_var);
-        obs_orig.zeros(n_var, k);
-        min_stored = 0.0;
-
-        BackedSparseSpecificityWalker::walk(
-            op, /*apply_lazy_transform=*/true,
-            [&](arma::uword row_start, arma::uword row_end,
-                unsigned long long nnz_start,
-                const std::vector<double>& data,
-                const std::vector<unsigned long long>& indices,
-                const unsigned long long* indptr) {
-
-            // Pass 1: scalar scan for support counts/sums and min.
-            for (arma::uword r = row_start; r < row_end; ++r) {
-                const unsigned long long p0 = indptr[r]     - nnz_start;
-                const unsigned long long p1 = indptr[r + 1] - nnz_start;
-                double row_pos = 0.0;
-
-                for (unsigned long long p = p0; p < p1; ++p) {
-                    const arma::uword c = static_cast<arma::uword>(
-                        indices[static_cast<size_t>(p)]);
-                    const double v = data[static_cast<size_t>(p)];
-
-                    if (v < min_stored) min_stored = v;
-                    if (v > 0.0) {
-                        row_count(c) += 1.0;
-                        row_pos += 1.0;
-                    }
-                    row_factor_sum_orig(c) += v;
-                }
-                col_count(r) = row_pos;
-            }
-
-            // Pass 2: Obs accumulation parallelized across specificity columns.
-            if (threads_use_obs > 1 && k > 1) {
-                #pragma omp parallel for schedule(static) num_threads(threads_use_obs)
-                for (arma::sword js = 0; js < static_cast<arma::sword>(k); ++js) {
-                    const arma::uword j = static_cast<arma::uword>(js);
-                    const double* h_col = H_norm_t.colptr(j);
-                    double* obs_col = obs_orig.colptr(j);
-
-                    for (arma::uword r = row_start; r < row_end; ++r) {
-                        const double h = h_col[r];
-                        if (h == 0.0) continue;
-
-                        const unsigned long long p0 = indptr[r]     - nnz_start;
-                        const unsigned long long p1 = indptr[r + 1] - nnz_start;
-                        for (unsigned long long p = p0; p < p1; ++p) {
-                            const arma::uword c = static_cast<arma::uword>(
-                                indices[static_cast<size_t>(p)]);
-                            obs_col[c] += data[static_cast<size_t>(p)] * h;
-                        }
-                    }
-                }
-            } else {
-                for (arma::uword r = row_start; r < row_end; ++r) {
-                    const unsigned long long p0 = indptr[r]     - nnz_start;
-                    const unsigned long long p1 = indptr[r + 1] - nnz_start;
-
-                    for (unsigned long long p = p0; p < p1; ++p) {
-                        const arma::uword c = static_cast<arma::uword>(
-                            indices[static_cast<size_t>(p)]);
-                        const double v = data[static_cast<size_t>(p)];
-                        double* obs_base = obs_orig.memptr() + c;
-                        for (arma::uword j = 0; j < k; ++j) {
-                            obs_base[j * n_var] += v * H_norm_t(r, j);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    static void backed_specificity_scan_csc_(
-        const BackedSparseMatrixOperator& op,
-        const arma::mat& H_norm_t,
-        arma::vec& row_count,
-        arma::vec& col_count,
-        arma::vec& row_factor_sum_orig,
-        arma::mat& obs_orig,
-        double& min_stored,
-        int thread_no)
-    {
-        const arma::uword n_obs = op.rows();
+            static_cast<unsigned int>(k_cols), static_cast<unsigned int>(std::max(thread_no, 0)));
+        const bool sum_first = threads_use_obs > 1 && k_cols > 1;
         const arma::uword n_var = op.cols();
-        const arma::uword k     = H_norm_t.n_cols;
-        const unsigned int threads_use_obs = actionet::get_num_threads(
-            static_cast<unsigned int>(k), static_cast<unsigned int>(std::max(thread_no, 0)));
 
-        row_count.zeros(n_var);
-        col_count.zeros(n_obs);
-        row_factor_sum_orig.zeros(n_var);
-        obs_orig.zeros(n_var, k);
-        min_stored = 0.0;
-
-        BackedSparseSpecificityWalker::walk(
-            op, /*apply_lazy_transform=*/true,
-            [&](arma::uword col_start, arma::uword col_end,
-                unsigned long long nnz_start,
-                const std::vector<double>& data,
-                const std::vector<unsigned long long>& indices,
-                const unsigned long long* indptr) {
-
-            // Pass 1: scalar scan for support counts/sums and min.
-            for (arma::uword c = col_start; c < col_end; ++c) {
-                const unsigned long long p0 = indptr[c]     - nnz_start;
-                const unsigned long long p1 = indptr[c + 1] - nnz_start;
-
-                for (unsigned long long p = p0; p < p1; ++p) {
-                    const arma::uword r = static_cast<arma::uword>(
-                        indices[static_cast<size_t>(p)]);
-                    const double v = data[static_cast<size_t>(p)];
-
-                    if (v < min_stored) min_stored = v;
-                    if (v > 0.0) {
-                        row_count(c) += 1.0;
-                        col_count(r) += 1.0;
-                    }
-                    row_factor_sum_orig(c) += v;
+        if (sum_first) {
+            const kernels::PackedRows ht = kernels::pack_rows(view_of(H_norm_t), pol);
+            arma::mat sums;  // (columns of the block) x k, by row
+            op.for_each_block([&](const backed::DecodedBlock& block) {
+                const SparseView pattern = block.pattern();
+                const arma::uword n_cols = static_cast<arma::uword>(pattern.cols);
+                const arma::uword col_start = block.outer_begin();
+                sums.set_size(k_cols, n_cols);
+                kernels::spmm_block(pattern, ht.data(), k, true, kernels::BlockOutput{sums.memptr(), k, 1}, block_pol);
+                for (arma::uword j = 0; j < k_cols; ++j) {
+                    double* obs_col = obs.store.colptr(j) + col_start;
+                    for (arma::uword i = 0; i < n_cols; ++i) obs_col[i] += shift * sums(j, i);
                 }
-            }
+            }, backed::BlockContent::Indices);
+            return;
+        }
 
-            // Pass 2: Obs accumulation parallelized across specificity columns.
-            if (threads_use_obs > 1 && k > 1) {
-                #pragma omp parallel for schedule(static) num_threads(threads_use_obs)
-                for (arma::sword js = 0; js < static_cast<arma::sword>(k); ++js) {
-                    const arma::uword j = static_cast<arma::uword>(js);
-                    const double* h_col = H_norm_t.colptr(j);
-                    double* obs_col = obs_orig.colptr(j);
-                    for (arma::uword c = col_start; c < col_end; ++c) {
-                        const unsigned long long p0 = indptr[c]     - nnz_start;
-                        const unsigned long long p1 = indptr[c + 1] - nnz_start;
-                        double acc = 0.0;
-                        for (unsigned long long p = p0; p < p1; ++p) {
-                            const arma::uword r = static_cast<arma::uword>(
-                                indices[static_cast<size_t>(p)]);
-                            acc += data[static_cast<size_t>(p)] * h_col[r];
-                        }
-                        obs_col[c] += acc;
-                    }
-                }
-            } else {
-                for (arma::uword c = col_start; c < col_end; ++c) {
-                    const unsigned long long p0 = indptr[c]     - nnz_start;
-                    const unsigned long long p1 = indptr[c + 1] - nnz_start;
-
-                    for (unsigned long long p = p0; p < p1; ++p) {
-                        const arma::uword r = static_cast<arma::uword>(
-                            indices[static_cast<size_t>(p)]);
-                        const double v = data[static_cast<size_t>(p)];
-                        double* obs_base = obs_orig.memptr() + c;
-                        for (arma::uword j = 0; j < k; ++j) {
-                            obs_base[j * n_var] += v * H_norm_t(r, j);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    static void backed_specificity_support_csr_(
-        const BackedSparseMatrixOperator& op,
-        const arma::mat& H_norm_t,
-        arma::mat& obs_out,
-        double shift,
-        int thread_no)
-    {
-        const arma::uword n_var = op.cols();
-        const arma::uword k     = H_norm_t.n_cols;
-        const unsigned int threads_use_obs = actionet::get_num_threads(
-            static_cast<unsigned int>(k), static_cast<unsigned int>(std::max(thread_no, 0)));
-
-        if (shift == 0.0) return;
-
-        BackedSparseSpecificityWalker::walk(
-            op, /*apply_lazy_transform=*/false,
-            [&](arma::uword row_start, arma::uword row_end,
-                unsigned long long nnz_start,
-                const std::vector<double>& /*data*/,
-                const std::vector<unsigned long long>& indices,
-                const unsigned long long* indptr) {
-
-            if (threads_use_obs > 1 && k > 1) {
-                #pragma omp parallel for schedule(static) num_threads(threads_use_obs)
-                for (arma::sword js = 0; js < static_cast<arma::sword>(k); ++js) {
-                    const arma::uword j = static_cast<arma::uword>(js);
-                    const double* h_col = H_norm_t.colptr(j);
-                    double* obs_col = obs_out.colptr(j);
-                    for (arma::uword r = row_start; r < row_end; ++r) {
-                        const double scaled_h = shift * h_col[r];
-                        if (scaled_h == 0.0) continue;
-                        const unsigned long long p0 = indptr[r]     - nnz_start;
-                        const unsigned long long p1 = indptr[r + 1] - nnz_start;
-                        for (unsigned long long p = p0; p < p1; ++p) {
-                            const arma::uword c = static_cast<arma::uword>(
-                                indices[static_cast<size_t>(p)]);
-                            obs_col[c] += scaled_h;
-                        }
-                    }
-                }
-            } else {
-                for (arma::uword r = row_start; r < row_end; ++r) {
-                    const unsigned long long p0 = indptr[r]     - nnz_start;
-                    const unsigned long long p1 = indptr[r + 1] - nnz_start;
-
-                    for (unsigned long long p = p0; p < p1; ++p) {
-                        const arma::uword c = static_cast<arma::uword>(
-                            indices[static_cast<size_t>(p)]);
-                        double* obs_base = obs_out.memptr() + c;
-                        for (arma::uword j = 0; j < k; ++j) {
+        op.for_each_block([&](const backed::DecodedBlock& block) {
+            const SparseView pattern = block.pattern();
+            const arma::uword col_start = block.outer_begin();
+            backed::visit_typed(pattern, [&](const auto* indptr, const auto* indices, const auto*) {
+                const int64_t n_cols = pattern.cols;
+                for (int64_t i = 0; i < n_cols; ++i) {
+                    double* obs_base = obs.store.memptr() + col_start + static_cast<arma::uword>(i);
+                    for (auto p = indptr[i]; p < indptr[i + 1]; ++p) {
+                        const auto r = static_cast<arma::uword>(indices[p]);
+                        for (arma::uword j = 0; j < k_cols; ++j) {
                             obs_base[j * n_var] += shift * H_norm_t(r, j);
                         }
                     }
                 }
-            }
-        });
-    }
-
-    static void backed_specificity_support_csc_(
-        const BackedSparseMatrixOperator& op,
-        const arma::mat& H_norm_t,
-        arma::mat& obs_out,
-        double shift,
-        int thread_no)
-    {
-        const arma::uword n_var = op.cols();
-        const arma::uword k     = H_norm_t.n_cols;
-        const unsigned int threads_use_obs = actionet::get_num_threads(
-            static_cast<unsigned int>(k), static_cast<unsigned int>(std::max(thread_no, 0)));
-
-        if (shift == 0.0) return;
-
-        BackedSparseSpecificityWalker::walk(
-            op, /*apply_lazy_transform=*/false,
-            [&](arma::uword col_start, arma::uword col_end,
-                unsigned long long nnz_start,
-                const std::vector<double>& /*data*/,
-                const std::vector<unsigned long long>& indices,
-                const unsigned long long* indptr) {
-
-            if (threads_use_obs > 1 && k > 1) {
-                #pragma omp parallel for schedule(static) num_threads(threads_use_obs)
-                for (arma::sword js = 0; js < static_cast<arma::sword>(k); ++js) {
-                    const arma::uword j = static_cast<arma::uword>(js);
-                    const double* h_col = H_norm_t.colptr(j);
-                    double* obs_col = obs_out.colptr(j);
-
-                    for (arma::uword c = col_start; c < col_end; ++c) {
-                        const unsigned long long p0 = indptr[c]     - nnz_start;
-                        const unsigned long long p1 = indptr[c + 1] - nnz_start;
-                        double acc = 0.0;
-                        for (unsigned long long p = p0; p < p1; ++p) {
-                            const arma::uword r = static_cast<arma::uword>(
-                                indices[static_cast<size_t>(p)]);
-                            acc += h_col[r];
-                        }
-                        obs_col[c] += shift * acc;
-                    }
-                }
-            } else {
-                for (arma::uword c = col_start; c < col_end; ++c) {
-                    const unsigned long long p0 = indptr[c]     - nnz_start;
-                    const unsigned long long p1 = indptr[c + 1] - nnz_start;
-
-                    for (unsigned long long p = p0; p < p1; ++p) {
-                        const arma::uword r = static_cast<arma::uword>(
-                            indices[static_cast<size_t>(p)]);
-                        double* obs_base = obs_out.memptr() + c;
-                        for (arma::uword j = 0; j < k; ++j) {
-                            obs_base[j * n_var] += shift * H_norm_t(r, j);
-                        }
-                    }
-                }
-            }
-        });
+            });
+        }, backed::BlockContent::Indices);
     }
 
     arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
@@ -645,28 +528,18 @@ namespace actionet {
         arma::mat H_norm = normalise_H(H);
 
         arma::vec row_count, col_count, row_factor_sum_orig;
-        arma::mat obs_orig;
+        ObsAccumulator obs(op.isCSR(), n_var, H_norm.n_cols);
         double min_stored;
 
-        if (op.isCSR()) {
-            backed_specificity_scan_csr_(op, H_norm, row_count, col_count,
-                                         row_factor_sum_orig, obs_orig, min_stored, thread_no);
-        } else {
-            backed_specificity_scan_csc_(op, H_norm, row_count, col_count,
-                                         row_factor_sum_orig, obs_orig, min_stored, thread_no);
-        }
+        backed_specificity_scan_(op, H_norm, row_count, col_count, row_factor_sum_orig, obs, min_stored);
 
         const double shift = (min_stored < 0.0) ? -min_stored : 0.0;
         arma::vec row_factor_sum = row_factor_sum_orig + shift * row_count;
-        arma::mat Obs = obs_orig;
 
         if (shift > 0.0) {
-            if (op.isCSR()) {
-                backed_specificity_support_csr_(op, H_norm, Obs, shift, thread_no);
-            } else {
-                backed_specificity_support_csc_(op, H_norm, Obs, shift, thread_no);
-            }
+            backed_specificity_support_(op, H_norm, obs, shift, thread_no);
         }
+        arma::mat Obs = obs.take(op.execution_policy());
 
         arma::vec row_factor = arma::zeros(n_var);
         for (arma::uword i = 0; i < n_var; ++i) {
@@ -677,7 +550,7 @@ namespace actionet {
 
         stdout_printf("done\n");
         FLUSH;
-        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, n_obs, thread_no);
+        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, n_obs, thread_no, /*whole_team=*/true);
     }
 
     arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
@@ -713,6 +586,7 @@ namespace actionet {
         arma::mat slab;
         for (arma::uword obs_start = 0; obs_start < n_obs; obs_start += cs) {
             const arma::uword obs_count = std::min(cs, n_obs - obs_start);
+            cancellation_point();
             op.readSlab(obs_start, obs_count, slab);
             const double chunk_min = slab.min();
             if (chunk_min < global_min) global_min = chunk_min;
@@ -741,6 +615,7 @@ namespace actionet {
 
         for (arma::uword obs_start = 0; obs_start < n_obs; obs_start += cs) {
             const arma::uword obs_count = std::min(cs, n_obs - obs_start);
+            cancellation_point();
             op.readSlab(obs_start, obs_count, slab);
             slab -= global_min;
 

@@ -43,14 +43,19 @@ namespace actionet {
         // Values below which a transform runs on the calling thread: about 13 ms
         // of log1p (12.5 ns per value, Xeon 8581C).
         //
-        // The threshold is this high because of what runs between two
-        // transforms of a backed pass: a serial read, and a product on a team
-        // of the block width.  With GNU OpenMP, going from that team to the
-        // whole team and back ends and creates threads, up to 7 ms per chunk
-        // at 48 threads, and a region on every CPU of the machine took 12 ms
-        // after such a gap (P8 slice A measurements).  Below the threshold the
-        // serial transform is cheaper than that.  Lower it to the kernels'
-        // level once the products run on the whole team too (P8.9).
+        // This function serves the dense operator, whose products run in BLAS.
+        // A whole-team OpenMP region between two threaded BLAS calls competes
+        // with the BLAS thread pool, which keeps polling after a call (OpenBLAS
+        // with pthreads; "Sparse SVD runs in one thread pool"): with a threshold
+        // of 4,096 values, a 600 x 400 dense fixture read in slabs of 137 rows
+        // took 30-60 ms per product at 48 threads instead of 3 ms (P8 slice C
+        // measurements).  Below the threshold the serial transform is cheaper
+        // than that.
+        //
+        // The sparse operator does not use this function: it transforms in its
+        // decode pass (src/io/backed_h5ad/block_decode.cpp), on one thread or on
+        // the whole team by the threshold of the kernels, since its products run
+        // on the same team.
         constexpr std::int64_t kLazyTransformMinParallel = std::int64_t{1} << 20;
         // Smallest block given to a thread.
         constexpr std::int64_t kLazyTransformBlock = 16384;

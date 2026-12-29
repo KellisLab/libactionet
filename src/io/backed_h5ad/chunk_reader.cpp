@@ -134,6 +134,25 @@ namespace actionet::detail::h5 {
         read_indices_native(start, count, indices_destination);
     }
 
+    void SparseChunkReader::read_block(unsigned long long start, unsigned long long count,
+                                       void* indices_destination, void* data_destination,
+                                       bool data_as_double) const {
+        if (count == 0) {
+            return;
+        }
+        // The reads below nest in this guard: one section.
+        const H5Guard guard;
+        if (data_destination != nullptr) {
+            if (data_as_double) {
+                read_1d_slice_raw(data_.get(), H5T_NATIVE_DOUBLE, start, count, data_destination,
+                                  "Failed to read sparse data slice");
+            } else {
+                read_data_native(start, count, data_destination);
+            }
+        }
+        read_indices_native(start, count, indices_destination);
+    }
+
     // ---- DenseSlabReader ------------------------------------------------
 
     std::unique_ptr<DenseSlabReader> DenseSlabReader::open(const std::string& file_path,

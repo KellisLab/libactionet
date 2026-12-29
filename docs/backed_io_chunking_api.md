@@ -45,19 +45,28 @@ Behavior:
 The resolved target is readable as `targetChunkNnz()` in C++ and as the
 `target_chunk_nnz` property in Python.
 
-Every streaming pass splits the major axis (rows for CSR, columns for CSC)
-into blocks of at most `chunk_size` entries. A block also ends at the first
-entry that brings its NNZ to `target_chunk_nnz` or above. A block always
-holds at least one major-axis entry, so one entry denser than the target
-still loads whole. The operator products, `rowStats`, CSR column
-extraction, and the backed specificity scans all use this partition.
+The major axis (rows for CSR, columns for CSC) is split into blocks once,
+when the operator is constructed, by the pure planner
+`backed::plan_blocks` (`include/io/backed_h5ad/block_planner.hpp`); the plan
+is readable as `blocks()`. A block has at most `chunk_size` entries, and ends
+at the first entry that brings its NNZ to `target_chunk_nnz` or above. A block
+always holds at least one major-axis entry, so one entry denser than the
+target still loads whole. A block also stays within `2^31 - 1` nonzeros, so
+that its block-local offsets fit 32 bits, unless a single entry has more. The
+operator products, `rowStats`, CSR column extraction, the backed specificity
+scans and `for_each_block()` all use this partition.
 
 ## Mathematical relationship
 
 Let:
 
-- `bytes_per_nnz = sizeof(double) + sizeof(uint64_t) = 16`, the size of one
-  cached value plus its index
+- `bytes_per_nnz`: the bytes one nonzero takes while a block is decoded
+  (`backed::decode_bytes_per_nnz`): the raw value and index at the widths of
+  the file, plus the decoded value or index when it has another width and so
+  cannot be decoded in place. 12 for float64 values with int32 indices; 16 for
+  float32 values with a lazy transform (4 raw, 8 decoded, 4 index); 8 for
+  float32 values without one. (Until P8 it was a fixed 16, for a double and a
+  64-bit index, while a chunk really took 32 to 48.)
 - `mean_nnz_per_obs = total_nnz / n_obs`, for both CSR and CSC
 - `estimated_cap_nnz = chunk_size * mean_nnz_per_obs`
 - `byte_cap = 256 MiB` (the dense operator's default slab budget)
@@ -76,17 +85,46 @@ The same matrix gets the same target in either orientation.
 
 Equivalent MB form (sparse cap estimate):
 
-- `estimated_cap_mb ~= chunk_size * mean_nnz_per_obs * 16 / 2^20`
+- `estimated_cap_mb ~= chunk_size * mean_nnz_per_obs * bytes_per_nnz / 2^20`
 - `auto_target_mb ~= min(io_target_chunk_fraction_of_cap * estimated_cap_mb, 256)`
 
 So for a fixed dataset structure, auto target is approximately linear in
-`chunk_size` until it reaches the 256 MiB cap (`16,777,216` NNZ).
+`chunk_size` until it reaches the 256 MiB cap (`22,369,621` NNZ at 12 bytes
+per nonzero). The automatic target below the cap does not depend on
+`bytes_per_nnz`; an explicit `io_target_chunk_bytes` and the cap do.
 
-Block boundaries do not change results. Each kernel either accumulates
-per major-axis entry into an output slot that starts at zero, or adds into
-the output in ascending major-axis order. Neither depends on where blocks
-start or end. A different target changes I/O granularity and peak memory,
-not values.
+Block boundaries do not change results. The products and the row statistics
+run the block kernels of `kernels/sparse_kernels.hpp` (`spmm_block`,
+`group_sum_block`, `sums_block`): a block either writes its own output rows,
+or adds to an output that was zeroed before the first block, in ascending
+major-axis order. Every output element receives the additions of the
+in-memory kernel in the same order, so backed products are bitwise equal to
+the in-memory ones for every block size and thread count. A different target
+changes I/O granularity and peak memory, not values.
+
+## Reading and decoding a block
+
+Each block is read in one guarded HDF5 section, at the widths of the file,
+into buffers that the operator keeps for all blocks and all calls. It is then
+decoded in one pass over its major-axis entries, on the calling thread or on
+the operator's team (`include/io/backed_h5ad/decoded_block.hpp`,
+`src/io/backed_h5ad/block_decode.hpp`):
+
+- indices are checked against the sign and the minor extent, and converted to
+  `int32` when the minor extent and the block's nonzeros fit, else `int64`,
+  with a block-local `indptr` of the same type;
+- values are converted to float64 and the lazy transform is applied; float32
+  values without a transform stay float32;
+- a block with unsorted or duplicate indices is canonicalized: sorted,
+  duplicates summed in stored order before the transform, explicit zeros kept;
+- a pass that needs only the pattern does not read `data`.
+
+The buffers hold one decoded block. A request for that block reads nothing,
+so a matrix that fits one block is read once for any number of products.
+
+`for_each_block(visitor, content)` hands every decoded block to a visitor, in
+file order, as a `backed::DecodedBlock` (a `SparseView` of the block, its
+outer range and its entry range in the file).
 
 ## Why default fraction is 0.5
 
@@ -133,20 +171,40 @@ The dense operator uses a distinct chunking model:
 OpenMP thread count used by the internal compute loops (per-row scaling,
 log1p pass, gather/scatter for `matmat`/`rmatmat`).  `0` = auto, `1` = serial.
 
-Both sparse and dense operators apply the lazy transform in-place on the
-cached chunk/slab (never on the on-disk data), so switching `row_scale` or
+Both sparse and dense operators apply the lazy transform in memory, to the
+decoded block or slab (never to the on-disk data), so switching `row_scale` or
 `apply_log1p` requires constructing a new operator.
 
 The lazy transform is exact: `log1p(row_scale * x) * log_scale` with
 `std::log1p` in double (`include/io/backed_h5ad/lazy_transform.hpp`), the
 function the native persisted transform uses at pseudocount 1. Zeros stay
-exactly zero. Chunks of `2^20` values or more are transformed on the
-operator's thread team; results do not depend on the thread count.
+exactly zero. Results do not depend on the thread count.
+
+- Sparse operator: the transform is part of the decode pass. A block runs on
+  the calling thread below about 0.1 ms of work (262,144 nonzeros for index
+  checks alone, 65,536 with a conversion or row scaling, 10,923 with `log1p`)
+  and on the whole team above it.
+- Dense operator: slabs of `2^20` values or more are transformed on the team.
+  The threshold is high because the dense products run in BLAS, and a
+  whole-team OpenMP region between BLAS calls competes with the BLAS threads.
+
+## Threads and interrupts
+
+With GNU OpenMP, every parallel region of the backed operators uses the
+calling thread or the operator's whole team: the decode, the kernels, the
+copies of `core/views_arma.hpp`, the index scan of CSR column takes and the
+dense `log1p` pass. No region sizes its team by a block width or a column
+count (libgomp ends and creates threads when the team size changes between
+regions). LLVM and Intel OpenMP cap the team by the work.
+
+Every pass calls `cancellation_point()` once per block (per slab for a dense
+matrix), outside the HDF5 sections and the OpenMP regions, so a cancelled call
+throws `Cancelled` within about one block.
 
 ## Lifetime and open errors
 
 `close()` releases the HDF5 identifiers and, for the sparse operator, the
-chunk cache. A closed operator throws `std::invalid_argument` ("operator is
+block buffers. A closed operator throws `std::invalid_argument` ("operator is
 closed") from every method that reads the matrix; `rows()`, `cols()`,
 `filePath()` and `groupPath()` keep working.
 
@@ -163,8 +221,8 @@ Both backed operators (sparse and dense) follow the same rule:
 - All `const` methods are safe to call on **different** operator instances
   concurrently.
 - A **single** operator instance is not re-entrant across host threads
-  because the chunk/slab cache is mutable.
-- Internal OpenMP parallelism is applied only after the cache is populated,
-  so worker threads see a stable, read-only buffer.
+  because its block buffers (the slab, for a dense operator) are mutable.
+- Internal OpenMP parallelism is applied only after a block or slab has been
+  read; no HDF5 call is made from an OpenMP region.
 - Callers must serialise access to a given operator instance across host
   threads.

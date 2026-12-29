@@ -2,9 +2,13 @@
 #define ACTIONET_BACKED_SPARSE_MATRIX_OPERATOR_HPP
 
 #include "decomposition/matrix_operator.hpp"
+#include "io/backed_h5ad/block_planner.hpp"
+#include "io/backed_h5ad/decoded_block.hpp"
 #include "io/backed_h5ad/lazy_transform.hpp"
 #include "utils_internal/utils_parallel.hpp"
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -33,23 +37,62 @@ namespace actionet {
     /// exact @c std::log1p in double (@c lazy_transform.hpp), the function the
     /// native persisted transform uses at pseudocount 1, so lazy and persisted
     /// values are the same doubles.  They agree with numpy's @c log1p to the
-    /// last bit or two.
+    /// last bit or two.  On-disk data is never changed.
     ///
-    /// The transform is applied to each chunk after it is read (see
-    /// @c ensure_chunk_transformed_csr_ / @c ensure_chunk_transformed_csc_), on
-    /// the operator's thread team, so on-disk data is never changed.  The cache
-    /// holds one transformed chunk at a time.  Results do not depend on the
-    /// thread count.
+    /// @par Blocks
+    /// The matrix is processed in blocks: consecutive runs of its outer
+    /// slices (rows of a CSR file, columns of a CSC file), planned once at
+    /// construction (@c blocks(), @c block_planner.hpp).  Every method reads
+    /// the blocks in file order.  For each block:
+    ///   -# one read: one guarded HDF5 section that fills the raw buffers
+    ///      with @c indices and, unless only the pattern is needed, @c data,
+    ///      at the widths of the file;
+    ///   -# one decode pass on the operator's thread team
+    ///      (@c decoded_block.hpp): index checks, conversion to int32 or
+    ///      int64 indices with a block-local @c indptr, conversion of the
+    ///      values, the lazy transform, and canonicalization of a block whose
+    ///      indices are unsorted or duplicated;
+    ///   -# the consumer: a kernel of @c kernels/sparse_kernels.hpp for the
+    ///      products and the row statistics, or the visitor of
+    ///      @c for_each_block().
+    ///
+    /// Products are bitwise equal to those of the in-memory kernels on the
+    /// same matrix (@c SparseMatrixOperator), for every block size and thread
+    /// count: each output element receives the same additions in the same
+    /// order.
+    ///
+    /// @par Buffers
+    /// The raw and decoded buffers are allocated once, for the largest
+    /// block, and reused for every block and every call.  They hold one
+    /// decoded block: a request for the block that is in the buffers (same
+    /// outer range, and with values if values are needed) reads nothing.  A
+    /// matrix that fits one block is therefore read once for any number of
+    /// products.  A read or a decode that throws leaves the buffers empty.
+    ///
+    /// @par Non-canonical files
+    /// A block whose slices have unsorted or duplicate indices is brought to
+    /// scipy's canonical form while it is decoded: indices sorted, duplicates
+    /// summed in stored order, explicit zeros kept.  Duplicates are summed
+    /// before the lazy transform (@c log1p(a + b)), which is what the
+    /// in-memory path gives for the same matrix.  @c rowStats then counts a
+    /// duplicated entry once.
+    ///
+    /// @par Interrupts
+    /// Every pass over the blocks calls @c cancellation_point() once per
+    /// block, outside the HDF5 sections and the OpenMP regions, and the
+    /// decode and the kernels check for cancellation inside their regions.
+    /// A cancelled call throws @c Cancelled within about one block.
     ///
     /// @par Lifetime
     /// The operator opens the file once and keeps it, the matrix group and
     /// its three datasets open until @c close() or destruction.  The
     /// identifiers belong to a private reader, so a constructor that throws
-    /// leaves none open.  @c close() releases the reader and the chunk
-    /// cache.  After it, every method that reads the matrix throws
+    /// leaves none open.  @c close() releases the reader and the block
+    /// buffers.  After it, every method that reads the matrix throws
     /// @c std::invalid_argument ("operator is closed"); @c rows(), @c cols(),
-    /// @c filePath(), @c groupPath(), @c isCSR() and @c targetChunkNnz() keep
-    /// working.  A moved-from operator is closed.
+    /// @c filePath(), @c groupPath(), @c isCSR(), @c targetChunkNnz(),
+    /// @c blocks() and @c blockProfile() keep working.  A moved-from operator
+    /// is closed.
     ///
     /// @par Thread-safety
     /// - HDF5 calls are serialized for the whole process: opening, every
@@ -58,10 +101,12 @@ namespace actionet {
     ///   or on different files, can therefore be used from different threads
     ///   at the same time, and next to other HDF5 users that take the same
     ///   lock.  Decoding, transforms and products run outside the lock.
-    /// - One operator object is not synchronized: its chunk cache is mutable,
-    ///   also in @c const methods.  Call its methods, @c close() included,
-    ///   from one thread at a time.
-    /// - OpenMP is used inside a call, on a chunk that is already in memory.
+    /// - One operator object is not synchronized: its block buffers are
+    ///   mutable, also in @c const methods.  Call its methods, @c close()
+    ///   included, from one thread at a time.
+    /// - OpenMP is used inside a call, on a block that is already in memory.
+    ///   Every region uses the calling thread or the operator's whole team
+    ///   (GNU OpenMP), never a team sized by a block width or a column count.
     ///   No HDF5 call is made from an OpenMP region.
     class BackedSparseMatrixOperator final : public MatrixOperator {
     public:
@@ -73,14 +118,17 @@ namespace actionet {
                                    const std::vector<double>& row_scale_factors = {},
                                    bool apply_log1p = false,
                                    double log_scale = 1.0,
-                                   // Per-read sparse I/O target in bytes. If non-zero, this
-                                   // is used directly for NNZ-targeted chunking.
+                                   // Byte target of one block while it is decoded. If
+                                   // non-zero, it sets the NNZ target directly.
                                    size_t io_target_chunk_bytes = 0,
                                    // Auto-target multiplier used only when
                                    // io_target_chunk_bytes == 0.
                                    //
                                    // Let:
-                                   //   bytes_per_nnz = sizeof(double) + sizeof(uint64_t) = 16
+                                   //   bytes_per_nnz = the raw plus decoded bytes of one
+                                   //     nonzero (backed::decode_bytes_per_nnz with the
+                                   //     widths of the file and of the decoded block; 12
+                                   //     for float64 values with int32 indices)
                                    //   mean_nnz_per_obs = total_nnz / n_obs  (CSR and CSC)
                                    //   estimated_cap_nnz = chunk_size * mean_nnz_per_obs
                                    //   byte_cap = 256 MiB
@@ -106,12 +154,12 @@ namespace actionet {
         BackedSparseMatrixOperator(BackedSparseMatrixOperator&& other) noexcept;
         BackedSparseMatrixOperator& operator=(BackedSparseMatrixOperator&& other) noexcept;
 
-        /// @brief Release the HDF5 identifiers and the chunk cache before
+        /// @brief Release the HDF5 identifiers and the block buffers before
         /// object destruction.
         ///
         /// Idempotent so a language binding can enforce scoped ownership even
         /// when its wrapper object remains referenced after the scope exits.
-        /// The row pointers and row scale factors (8 bytes per row each) stay
+        /// The row pointers, the block plan and the row scale factors stay
         /// until destruction.
         void close();
 
@@ -126,16 +174,100 @@ namespace actionet {
             return pol;
         }
 
+        /// @brief The policy for a kernel that is called once per block
+        /// (the products of this class, and visitors of @c for_each_block):
+        /// @c execution_policy() with a parallel threshold of
+        /// @c kBlockMinParallelWork multiply-adds instead of the kernels'
+        /// default.
+        ///
+        /// A kernel call on a block follows a serial read, and its work is
+        /// one block, not the matrix.  Measured at 48 threads (GNU OpenMP,
+        /// 25,000 x 31,728 matrix, @c S'X and @c SX): below about 130,000
+        /// multiply-adds per block the calling thread was faster than the
+        /// team (33 against 67 us at 54,000; 100 against 117 us at 85,000),
+        /// above it the team was (130 against 65-94 us at 179,000).  Results
+        /// do not depend on the threshold.  With LLVM and Intel OpenMP the
+        /// kernels keep their default, which sizes the team by the work.
+        ExecutionPolicy block_execution_policy() const {
+            ExecutionPolicy pol = execution_policy();
+#if !defined(ACTIONET_OPENMP_RUNTIME_LLVM) && !defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+            pol.min_parallel_work = kBlockMinParallelWork;
+#endif
+            return pol;
+        }
+        static constexpr std::int64_t kBlockMinParallelWork = 131072;
+
+        /// One pass over the file each, through @c kernels::spmm_block.
         void matmat(const arma::mat& X, arma::mat& Y) const override;
         void rmatmat(const arma::mat& X, arma::mat& Y) const override;
-        /// One pass over the file, whatever the number of factors and levels.
+        /// One pass over the file, whatever the number of factors and levels
+        /// (@c kernels::group_sum_block).
         void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const override;
 
         const std::string& filePath() const { return file_path_; }
         const std::string& groupPath() const { return group_path_; }
         bool isCSR() const { return is_csr_; }
-        /// @brief Resolved NNZ target per read chunk (0 for an empty matrix).
+        /// @brief Resolved NNZ target per block (0 for an empty matrix).
         unsigned long long targetChunkNnz() const { return target_chunk_nnz_; }
+
+        /// @brief The blocks in which every method reads the matrix, in file
+        /// order.  They cover the outer slices exactly once; a block holds at
+        /// most 2^31 - 1 nonzeros unless a single slice has more.
+        const std::vector<backed::Block>& blocks() const noexcept { return blocks_; }
+
+        using BlockVisitor = std::function<void(const backed::DecodedBlock&)>;
+
+        /// @brief Call @p visitor with every block of the matrix, decoded, in
+        /// file order.
+        ///
+        /// - Each block is a @c backed::DecodedBlock: a canonical
+        ///   @c SparseView of the block's outer slices with a block-local
+        ///   @c indptr and the full inner dimension, its outer range in the
+        ///   matrix and its entry range in the file.  Values carry the lazy
+        ///   transform.
+        /// - With @c BlockContent::Indices the @c data dataset is not read;
+        ///   use @c DecodedBlock::pattern().  (A block that is already in the
+        ///   buffers with its values is handed over as it is.)
+        /// - The visitor runs on the calling thread, one block at a time, and
+        ///   outside any HDF5 section and OpenMP region: it may start its own
+        ///   parallel region, or call the kernels with
+        ///   @c block_execution_policy().
+        /// - The block and its view are valid only during the call: the next
+        ///   block reuses the buffers.  For the same reason the visitor must
+        ///   not call another method of this operator that reads the matrix.
+        /// - @c cancellation_point() is called before every block.  An
+        ///   exception from the visitor ends the pass.
+        ///
+        /// The blocks together are the whole matrix, each entry once, so a
+        /// visitor that adds up per-block results in this order gets results
+        /// that do not depend on the block size
+        /// (@c kernels/sparse_kernels.hpp, "Blocks").
+        void for_each_block(const BlockVisitor& visitor,
+                            backed::BlockContent content = backed::BlockContent::Values) const;
+
+        /// @brief Accumulated cost of the block source, for measurements and
+        /// tests.  Column takes of a CSR file that scan @c indices on their
+        /// own are not counted.
+        struct BlockProfile {
+            /// Blocks handed to a consumer.
+            std::uint64_t blocks_loaded = 0;
+            /// Of those, the blocks that were read (the others were in the buffers).
+            std::uint64_t blocks_read = 0;
+            /// Reads that included the @c data dataset.
+            std::uint64_t value_reads = 0;
+            /// Nonzeros and bytes read.
+            std::uint64_t nnz_read = 0;
+            std::uint64_t bytes_read = 0;
+            /// Decoded blocks that were not canonical in the file.
+            std::uint64_t blocks_canonicalized = 0;
+            /// Seconds in HDF5 reads, in the decode, and in the consumers of
+            /// the block passes (kernels and visitors).
+            double read_seconds = 0.0;
+            double decode_seconds = 0.0;
+            double visit_seconds = 0.0;
+        };
+        BlockProfile blockProfile() const noexcept { return profile_; }
+        void resetBlockProfile() const noexcept { profile_ = BlockProfile{}; }
 
         /// @brief Extract selected columns as a dense matrix.
         ///
@@ -156,17 +288,18 @@ namespace actionet {
 
         /// @brief Compute fused per-row statistics in a single NNZ pass.
         ///
-        /// Streams through the on-disk sparse data once, applying the
-        /// lazy transform (row_scale + log1p) before accumulation.
-        /// Replaces the former Pass 2 (matvec for row_sum) + Pass 3
-        /// (column-chunked dense extraction for row_sum_sq / nnz).
+        /// One pass over the blocks, with the lazy transform applied, through
+        /// @c kernels::sums_block.  Results do not depend on the block size
+        /// or the thread count.
         ///
         /// @param[out] row_sum     Sum of (transformed) values per row.
         /// @param[out] row_sum_sq  Sum of squared (transformed) values per row.
-        /// @param[out] nnz         Count of stored (non-zero) entries per row.
+        /// @param[out] nnz         Count of stored entries per row (a
+        ///                         duplicated entry of a non-canonical file
+        ///                         counts once).
         void rowStats(arma::vec& row_sum, arma::vec& row_sum_sq,
                       arma::vec& nnz) const;
-    
+
     private:
         // createBackedOperator (create_backed_operator.hpp) opens the file to
         // find out what the path holds and hands it on, inside the reader, so
@@ -185,20 +318,17 @@ namespace actionet {
                                    double io_target_chunk_fraction_of_cap,
                                    int n_threads);
 
-        // Chunk-visitor entry point shared by all backed-sparse specificity
-        // scans. Loads each chunk once and invokes @p visit with the chunk
-        // metadata; the caller performs its own inner iteration over the
-        // buffered data/indices. Public specificity overloads use this
-        // visitor and therefore no longer need friend access.
-        friend struct BackedSparseSpecificityWalker;
-        void read_data_indices_slice_(unsigned long long start, unsigned long long count,
-                                      std::vector<double>& data, std::vector<unsigned long long>& indices) const;
-        void load_chunk_cached_(unsigned long long nnz_start, unsigned long long nnz_count,
-                                const std::vector<double>*& data, const std::vector<unsigned long long>*& indices) const;
-        void ensure_chunk_transformed_csr_(arma::uword row_start, arma::uword row_end,
-                                           unsigned long long nnz_start) const;
-        void ensure_chunk_transformed_csc_() const;
-        arma::uword next_block_end_(arma::uword start, arma::uword limit) const;
+        // The block source: the outer slices of `range`, decoded, from the
+        // buffers or read (one guarded section) and decoded (on the team).
+        // The reference is valid until the next call.
+        const backed::DecodedBlock& load_block_(const backed::Block& range, backed::BlockContent content) const;
+        // The planned blocks in order, with a cancellation point before each.
+        // Defined in the .cpp, where all its callers are.
+        template <class Visit>
+        void for_each_block_(backed::BlockContent content, Visit&& visit) const;
+        // Y = S X (transpose = false) or S' X.
+        void product_(const arma::mat& X, arma::mat& Y, bool transpose) const;
+
         // The lazy transform of one stored value of row obs_index.
         inline double transform_value_(arma::uword obs_index, double value) const {
             if (no_transform_) return value;
@@ -219,29 +349,12 @@ namespace actionet {
             }
         }
 
-        // Private CSR/CSC block kernels.
-        //
-        // Naming reflects true semantics of the operator's public interface
-        // (S is n_obs × n_var):
-        //   * ``matmat_*_impl_``  : Y = S  * X  (X (n_var × q) -> Y (n_obs × q))
-        //   * ``rmatmat_*_impl_`` : Y = S' * X  (X (n_obs × q) -> Y (n_var × q))
-        void matmat_csr_impl_(const arma::mat& X, arma::mat& Y) const;
-        void rmatmat_csr_impl_(const arma::mat& X, arma::mat& Y) const;
-
-        void matmat_csc_impl_(const arma::mat& X, arma::mat& Y) const;
-        void rmatmat_csc_impl_(const arma::mat& X, arma::mat& Y) const;
-
         void take_columns_dense_csr_(const arma::uvec& col_indices,
                                      const arma::uvec& row_indices,
                                      arma::mat& out) const;
         void take_columns_dense_csc_(const arma::uvec& col_indices,
                                      const arma::uvec& row_indices,
                                      arma::mat& out) const;
-
-        void row_stats_csr_(arma::vec& row_sum, arma::vec& row_sum_sq,
-                            arma::vec& nnz) const;
-        void row_stats_csc_(arma::vec& row_sum, arma::vec& row_sum_sq,
-                            arma::vec& nnz) const;
 
         std::string file_path_;
         std::string group_path_;
@@ -261,18 +374,16 @@ namespace actionet {
         // Null after close() and in a moved-from operator.
         std::unique_ptr<detail::h5::SparseChunkReader> reader_;
 
-        std::vector<unsigned long long> indptr_;
+        // Offsets of the outer slices, and the blocks planned from them.
+        std::vector<std::uint64_t> indptr_;
+        std::vector<backed::Block> blocks_;
 
-        // LRU-1 chunk cache: avoids re-reading the same contiguous slice on
-        // back-to-back matmat/rmatmat calls that share the same chunk window.
-        struct ChunkCache {
-            unsigned long long start = 0;
-            unsigned long long count = 0;
-            bool transformed = false;
-            std::vector<double> data;
-            std::vector<unsigned long long> indices;
-        };
-        mutable ChunkCache chunk_cache_;
+        // The raw buffers of the read and the one decoded block
+        // (src/io/backed_h5ad/block_decode.hpp).  Null after close() and in a
+        // moved-from operator.
+        struct BlockStream;
+        mutable std::unique_ptr<BlockStream> stream_;
+        mutable BlockProfile profile_;
     };
 } // namespace actionet
 

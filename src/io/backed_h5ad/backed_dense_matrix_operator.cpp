@@ -5,6 +5,8 @@
 #include "_h5_utils.hpp"
 #include "chunk_reader.hpp"
 
+#include "core/parallel.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -14,7 +16,12 @@
 
 // HDF5 access: every read goes through reader_ (chunk_reader.hpp), which takes
 // an H5Guard for the HDF5 calls of that read only.  No code in this file
-// holds a guard, so transforms and products always run outside the HDF5 lock.
+// holds a guard, so transforms, products and the cancellation points (one per
+// slab, before its read) always run outside the HDF5 lock.
+//
+// Teams: the only OpenMP region of this file is the log1p pass of
+// apply_transforms_ (lazy_transform_blocks): one thread, or the operator's
+// whole team with GNU OpenMP.  Products run in BLAS.
 
 namespace {
     using actionet::detail::h5::check_h5;
@@ -175,6 +182,7 @@ namespace actionet {
             const arma::uword obs_end = std::min(n_obs_, obs_start + effective_chunk_size_);
             const arma::uword obs_count = obs_end - obs_start;
 
+            cancellation_point();
             read_slab_(obs_start, obs_count, slab);
             apply_transforms_(obs_start, slab);
 
@@ -201,6 +209,7 @@ namespace actionet {
             const arma::uword obs_end = std::min(n_obs_, obs_start + effective_chunk_size_);
             const arma::uword obs_count = obs_end - obs_start;
 
+            cancellation_point();
             read_slab_(obs_start, obs_count, slab);
             apply_transforms_(obs_start, slab);
 
@@ -223,6 +232,7 @@ namespace actionet {
         for (arma::uword obs_start = 0; obs_start < n_obs_; obs_start += effective_chunk_size_) {
             const arma::uword obs_end = std::min(n_obs_, obs_start + effective_chunk_size_);
             const arma::uword obs_count = obs_end - obs_start;
+            cancellation_point();
             read_slab_(obs_start, obs_count, slab);
             apply_transforms_(obs_start, slab);
 
@@ -287,7 +297,8 @@ namespace actionet {
                 const arma::uword obs_end = std::min(n_obs_, obs_start + effective_chunk_size_);
                 const arma::uword obs_count = obs_end - obs_start;
 
-                read_slab_(obs_start, obs_count, slab);
+                cancellation_point();
+            read_slab_(obs_start, obs_count, slab);
                 apply_transforms_(obs_start, slab);
                 // ``slab.cols(col_indices)`` gathers the requested columns
                 // (duplicates preserved) in a single armadillo call.
@@ -332,6 +343,7 @@ namespace actionet {
             const arma::uword obs_end = std::min(n_obs_, obs_start + effective_chunk_size_);
             const arma::uword obs_count = obs_end - obs_start;
 
+            cancellation_point();
             read_slab_(obs_start, obs_count, slab);
             apply_transforms_(obs_start, slab);
 

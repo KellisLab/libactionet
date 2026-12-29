@@ -452,7 +452,7 @@ void check_closed_operators(const std::string& source_path) {
 
     for (const std::string encoding : {"csr", "csc"}) {
         actionet::BackedSparseMatrixOperator op(source_path, "/" + encoding, 2);
-        op.rowStats(a, b, c);  // fills the chunk cache
+        op.rowStats(a, b, c);  // fills the block buffers
         require(!op.isClosed(), encoding + ": a new operator reports closed");
         op.close();
         op.close();

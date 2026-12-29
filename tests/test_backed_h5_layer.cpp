@@ -1,7 +1,8 @@
 // The HDF5 layer of the backed operators: guarded sections and the outer
 // lock (io/h5_guard.hpp), the readers that own the HDF5 identifiers
-// (src/io/backed_h5ad/chunk_reader.hpp), one file open per operator, and
-// constructors that leave no identifier open when they throw.
+// (src/io/backed_h5ad/chunk_reader.hpp), one file open per operator,
+// constructors that leave no identifier open when they throw, and the block
+// source of the sparse operator with its visitor (for_each_block).
 
 #include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
 #include "io/backed_h5ad/backed_sparse_matrix_operator.hpp"
@@ -879,6 +880,174 @@ void check_moved_and_closed_operators(const std::string& path) {
     require(open_objects() == baseline, "destroyed operators left identifiers open");
 }
 
+// ---- the block visitor and the block source ------------------------------------
+
+// Dense copy of what a visitor sees, and the checks every block must pass.
+arma::mat collect_blocks(const actionet::BackedSparseMatrixOperator& op, actionet::backed::BlockContent content,
+                         actionet::DType expect_values, std::size_t& visited) {
+    using actionet::SparseFormat;
+    arma::mat dense(kRows, kCols, arma::fill::zeros);
+    std::uint64_t next_outer = 0;
+    visited = 0;
+    op.for_each_block(
+        [&](const actionet::backed::DecodedBlock& block) {
+            const bool values = content == actionet::backed::BlockContent::Values;
+            const actionet::SparseView view = values ? block.view() : block.pattern();
+            require(block.valid() && block.outer_begin() == next_outer && block.outer_end() > next_outer,
+                    "blocks are not visited in file order");
+            require(block.range().outer_begin == op.blocks()[visited].outer_begin &&
+                        block.nnz_begin() == op.blocks()[visited].nnz_begin &&
+                        block.nnz_end() == op.blocks()[visited].nnz_end,
+                    "a visited block is not the planned one");
+            require(view.fmt == (op.isCSR() ? SparseFormat::CSR : SparseFormat::CSC) && view.canonical &&
+                        view.outer() == static_cast<std::int64_t>(block.outer_end() - block.outer_begin()) &&
+                        view.inner() == static_cast<std::int64_t>(op.isCSR() ? kCols : kRows) &&
+                        view.index_t == actionet::DType::I32 && view.indptr_t == actionet::DType::I32,
+                    "a decoded block has the wrong shape or index type");
+            require(values == (view.values != nullptr) && (!values || view.value_t == expect_values),
+                    "a decoded block has the wrong values");
+            actionet::backed::visit_typed(view, [&](const auto* indptr, const auto* indices, const auto* data) {
+                require(indptr[0] == 0 && indptr[view.outer()] == view.nnz, "block-local indptr");
+                for (std::int64_t o = 0; o < view.outer(); ++o) {
+                    for (auto p = indptr[o]; p < indptr[o + 1]; ++p) {
+                        const auto outer = static_cast<arma::uword>(block.outer_begin()) + static_cast<arma::uword>(o);
+                        const auto inner = static_cast<arma::uword>(indices[p]);
+                        const double value = values ? static_cast<double>(data[p]) : 1.0;
+                        (op.isCSR() ? dense(outer, inner) : dense(inner, outer)) = value;
+                    }
+                }
+            });
+            next_outer = block.outer_end();
+            ++visited;
+        },
+        content);
+    require(next_outer == (op.isCSR() ? kRows : kCols) && visited == op.blocks().size(),
+            "the visited blocks do not cover the matrix");
+    return dense;
+}
+
+void check_block_visitor(const std::string& path) {
+    using actionet::backed::BlockContent;
+    using actionet::DType;
+    using Sparse = actionet::BackedSparseMatrixOperator;
+    const auto sections = [] { return actionet::h5::guard_counters().guarded_sections; };
+
+    arma::mat expected(kRows, kCols);
+    for (std::size_t r = 0; r < kRows; ++r) {
+        for (std::size_t c = 0; c < kCols; ++c) expected(r, c) = static_cast<double>(fixture_dense()[r * kCols + c]);
+    }
+    const arma::mat pattern = arma::conv_to<arma::mat>::from(expected != 0.0);
+    const arma::mat x_cols = arma::randu<arma::mat>(kCols, 3);
+    const arma::mat x_rows = arma::randu<arma::mat>(kRows, 3);
+
+    struct Case {
+        const char* group;
+        DType values;      // decoded value type without a transform
+        bool truncated;    // the fixture was written through a conversion to int16
+    };
+    for (const Case& c : {Case{"/csr", DType::F32, false}, Case{"/csc", DType::F64, false},
+                          Case{"/csr_int16", DType::F64, true}}) {
+        arma::mat stored = expected;
+        if (c.truncated) stored = arma::trunc(expected);
+        for (arma::uword chunk : {arma::uword{1}, arma::uword{2}, arma::uword{100}}) {
+            Sparse op(path, c.group, chunk, {}, false, 1.0, 0, 0.5, 2);
+            const std::string what = std::string(c.group) + ", chunk " + std::to_string(chunk);
+            std::size_t visited = 0;
+
+            // One guarded section per block that has entries; values and pattern.
+            std::size_t with_entries = 0;
+            for (const auto& block : op.blocks()) with_entries += block.nnz() > 0 ? 1 : 0;
+            auto before = sections();
+            const arma::mat values = collect_blocks(op, BlockContent::Values, c.values, visited);
+            require(sections() == before + with_entries, what + ": a block read is not one guarded section");
+            require(arma::approx_equal(values, stored, "absdiff", 0.0), what + ": the visited values differ");
+            const auto profile = op.blockProfile();
+            require(profile.blocks_loaded == visited && profile.blocks_read == visited &&
+                        profile.value_reads == visited && profile.blocks_canonicalized == 0,
+                    what + ": profile after a pass with values");
+
+            // The pattern alone: `data` is not read. (A matrix of one block is still in the
+            // buffers with its values, and is not read at all.)
+            op.resetBlockProfile();
+            const arma::mat ones = collect_blocks(op, BlockContent::Indices, c.values, visited);
+            require(arma::approx_equal(ones, pattern, "absdiff", 0.0) || c.truncated, what + ": the visited pattern differs");
+            const auto index_profile = op.blockProfile();
+            require(index_profile.value_reads == 0 && index_profile.blocks_loaded == visited &&
+                        index_profile.blocks_read == (visited == 1 ? 0u : visited),
+                    what + ": a pattern pass read values, or did not use the block in the buffers");
+
+            // Products through the kernels: the dense product of the stored values.
+            arma::mat y;
+            op.matmat(x_cols, y);
+            require(arma::approx_equal(y, stored * x_cols, "absdiff", 1e-12), what + ": matmat");
+            op.rmatmat(x_rows, y);
+            require(arma::approx_equal(y, stored.t() * x_rows, "absdiff", 1e-12), what + ": rmatmat");
+            arma::vec sum, sum_sq, count;
+            op.rowStats(sum, sum_sq, count);
+            require(arma::approx_equal(sum, arma::sum(stored, 1), "absdiff", 1e-12) &&
+                        arma::approx_equal(sum_sq, arma::sum(arma::square(stored), 1), "absdiff", 1e-12),
+                    what + ": rowStats sums");
+            // The int16 fixture keeps explicit zeros where the float value was truncated to 0.
+            require(arma::approx_equal(count, arma::sum(pattern, 1), "absdiff", 0.0), what + ": rowStats counts");
+
+            // An exception of the visitor ends the pass and comes out unchanged.
+            std::size_t calls = 0;
+            expect_throw(what + ": visitor exception", "stop here", [&] {
+                op.for_each_block([&](const actionet::backed::DecodedBlock&) {
+                    ++calls;
+                    throw std::runtime_error("stop here");
+                });
+            });
+            require(calls == 1, what + ": the pass went on after the visitor threw");
+
+            // One block: the matrix is read once for any number of calls.
+            if (op.blocks().size() == 1) {
+                op.resetBlockProfile();
+                before = sections();
+                op.matmat(x_cols, y);
+                op.rmatmat(x_rows, y);
+                op.rowStats(sum, sum_sq, count);
+                require(sections() == before && op.blockProfile().blocks_read == 0 &&
+                            op.blockProfile().blocks_loaded == 3,
+                        what + ": a matrix of one block was read again");
+            }
+
+            op.close();
+            expect_closed(what + ": closed for_each_block",
+                          [&] { op.for_each_block([](const actionet::backed::DecodedBlock&) {}); });
+            require(!op.blocks().empty() && op.blockProfile().blocks_loaded > 0,
+                    what + ": a closed operator lost its plan or its profile");
+        }
+    }
+
+    // An empty visitor is rejected before anything is read.
+    Sparse op(path, "/csr", 2, {}, false, 1.0, 0, 0.5, 3);
+    expect_throw("empty visitor", "empty visitor", [&] { op.for_each_block(Sparse::BlockVisitor{}); });
+
+    // Kernels called per block get the operator's team, with their own parallel threshold
+    // where the team is all or nothing.
+    const actionet::ExecutionPolicy block_policy = op.block_execution_policy();
+    require(op.execution_policy().n_threads == 3 && op.execution_policy().min_parallel_work == 0 &&
+                block_policy.n_threads == 3,
+            "the policies of a sparse operator do not carry its thread count");
+#if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+    require(block_policy.min_parallel_work == 0, "block policy: the kernels' default with LLVM and Intel OpenMP");
+#else
+    require(block_policy.min_parallel_work == Sparse::kBlockMinParallelWork && Sparse::kBlockMinParallelWork == 131072,
+            "block policy: parallel threshold of a block");
+#endif
+
+    // With a lazy transform a float32 file decodes to float64, transformed.
+    const std::vector<double> scale = {1.0, 2.0, 0.5, 4.0, 1.0, 3.0};
+    Sparse scaled(path, "/csr", 2, scale);
+    std::size_t visited = 0;
+    arma::mat expected_scaled = expected;
+    for (std::size_t r = 0; r < kRows; ++r) expected_scaled.row(r) *= scale[r];
+    require(arma::approx_equal(collect_blocks(scaled, BlockContent::Values, DType::F64, visited), expected_scaled,
+                               "absdiff", 0.0),
+            "row scaling: the visited values differ");
+}
+
 } // namespace
 
 int main() {
@@ -893,6 +1062,7 @@ int main() {
     check_throwing_constructors_leak_nothing(path);
     check_moved_and_closed_operators(path);
     check_readers(path);
+    check_block_visitor(path);
     // Last: it installs outer locks and runs threads.
     check_guard_and_outer_lock(path);
 

@@ -11,8 +11,8 @@
 //
 // What is serialized: HDF5 calls, process-wide, for every file.  What is not:
 // an operator object.  Its methods are still called from one thread at a time
-// (they share a chunk cache); different operators, also on the same file, may
-// be used from different threads.
+// (they share its block buffers); different operators, also on the same file,
+// may be used from different threads.
 //
 // Rules for a guarded section.  It holds a process-wide mutex and, when the
 // host installed one, the host's own HDF5 lock.  So inside it there must be

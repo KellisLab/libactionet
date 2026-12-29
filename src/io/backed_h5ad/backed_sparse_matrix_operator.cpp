@@ -2,10 +2,16 @@
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
 
 #include "_h5_utils.hpp"
+#include "block_decode.hpp"
 #include "chunk_reader.hpp"
+
+#include "core/parallel.hpp"
+#include "core/views_arma.hpp"
+#include "kernels/sparse_kernels.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -20,13 +26,25 @@
 
 // HDF5 access: every read goes through reader_ (chunk_reader.hpp), which takes
 // an H5Guard for the HDF5 calls of that read only.  No code in this file
-// holds a guard, so decoding, transforms and products, and the OpenMP
-// regions, always run outside the HDF5 lock.
+// holds a guard, so decoding, transforms and products, the OpenMP regions and
+// the cancellation points always run outside the HDF5 lock.
+//
+// Teams: every parallel region of this file is the decode
+// (block_decode.cpp), a kernel (kernels/sparse_kernels.hpp), a copy of
+// core/views_arma.hpp, or the index scan of take_columns_dense_csr_.  Each
+// runs on the calling thread or, with GNU OpenMP, on the operator's whole
+// team: libgomp ends and creates threads when the team size changes between
+// regions.
 
 namespace {
     using actionet::detail::h5::check_h5;
+    using actionet::detail::h5::NumericType;
     using actionet::detail::h5::SparseChunkReader;
-    using actionet::detail::h5::validate_and_cast_index;
+    using actionet::backed::Block;
+    using actionet::backed::BlockContent;
+    using actionet::backed::DecodedBlock;
+    using actionet::backed::detail::RawBlock;
+    using actionet::backed::detail::RawType;
 
     // HDF5 point selection over a contiguous dataset turns into one data-sieve
     // read per touched block (kOperatorSieveBytes, 4 KiB). At atlas scale,
@@ -36,12 +54,61 @@ namespace {
     // plus one sequential value read.
     constexpr double kPointReadMaxBlockFraction = 0.05;
     constexpr arma::uword kDirectSelectedRowLimit = 4096;
-    constexpr unsigned int kMaxSelectiveScanThreads = 8;
-    // Matches the dense operator's default slab budget.
-    constexpr size_t kAutoTargetChunkByteCap = 256ULL * 1024 * 1024;
+    // Entries below which the index scan of a column take runs on the calling
+    // thread (the kernels' threshold), and entries per thread of the scan
+    // with LLVM and Intel OpenMP.
+    constexpr unsigned long long kMinParallelScan = 32768;
+    [[maybe_unused]] constexpr unsigned long long kScanEntriesPerThread = 16384;
+
+    using Clock = std::chrono::steady_clock;
+
+    double seconds_between(Clock::time_point from, Clock::time_point to) {
+        return std::chrono::duration<double>(to - from).count();
+    }
+
+    // The raw type of an integer of `bytes` bytes; false if there is none.
+    bool integer_raw_type(std::size_t bytes, bool is_signed, RawType& out) {
+        switch (bytes) {
+            case 1: out = is_signed ? RawType::I8 : RawType::U8; return true;
+            case 2: out = is_signed ? RawType::I16 : RawType::U16; return true;
+            case 4: out = is_signed ? RawType::I32 : RawType::U32; return true;
+            case 8: out = is_signed ? RawType::I64 : RawType::U64; return true;
+            default: return false;
+        }
+    }
+
+    // The raw type in which `data` is read: the stored one for float32, float64
+    // and integers of 1 to 8 bytes. Anything else is converted to double by HDF5
+    // (`convert`).
+    RawType value_raw_type(const NumericType& stored, bool& convert) {
+        RawType type = RawType::F64;
+        convert = false;
+        if (stored.kind == NumericType::Kind::Float) {
+            if (stored.bytes == sizeof(float)) return RawType::F32;
+            if (stored.bytes == sizeof(double)) return RawType::F64;
+        } else if (integer_raw_type(stored.bytes, stored.is_signed, type)) {
+            return type;
+        }
+        convert = true;
+        return RawType::F64;
+    }
 } // namespace
 
 namespace actionet {
+    // The buffers of the block source. `raw` is what a read fills; `block` is the one decoded
+    // block. A resident store would keep many blocks and decode each read into a new one; a
+    // read on another thread would fill a second RawBlock while this one is decoded.
+    struct BackedSparseMatrixOperator::BlockStream {
+        RawBlock raw;
+        DecodedBlock block;
+        RawType index_type = RawType::I32;
+        RawType value_type = RawType::F64;
+        // `data` has a type the decode does not read: HDF5 converts it to double.
+        bool values_as_double = false;
+        // Nonzeros of the largest planned block: the buffers are sized for it once.
+        std::uint64_t reserve_nnz = 0;
+    };
+
     BackedSparseMatrixOperator::BackedSparseMatrixOperator(
         const std::string& file_path,
         const std::string& group_path,
@@ -103,39 +170,10 @@ namespace actionet {
 
         // The reader read the pointers when it opened the matrix, and checked
         // that they are non-negative and non-decreasing and run from 0 to nnz.
-        {
-            const std::vector<std::uint64_t> stored = reader_->take_indptr();
-            indptr_.assign(stored.begin(), stored.end());
-        }
+        indptr_ = reader_->take_indptr();
 
         const size_t expected = static_cast<size_t>((is_csr_ ? n_obs_ : n_var_) + 1);
         check_h5(indptr_.size() == expected, "indptr length does not match sparse shape");
-
-        const size_t bytes_per_nnz = sizeof(double) + sizeof(unsigned long long);
-        if (io_target_chunk_bytes > 0) {
-            target_chunk_nnz_ = static_cast<unsigned long long>(
-                std::max<size_t>(1, io_target_chunk_bytes / bytes_per_nnz));
-        } else {
-            check_h5(std::isfinite(io_target_chunk_fraction_of_cap) && io_target_chunk_fraction_of_cap > 0.0,
-                     "io_target_chunk_fraction_of_cap must be finite and > 0 when io_target_chunk_bytes == 0");
-            const unsigned long long total_nnz = indptr_.empty() ? 0ULL : indptr_.back();
-            if (total_nnz > 0ULL && n_obs_ > 0) {
-                // Sized in observation rows for both orientations: a CSC
-                // major entry is a whole gene column, whose NNZ grows with
-                // the cell count.
-                const double mean_nnz_per_obs =
-                    static_cast<double>(total_nnz) / static_cast<double>(n_obs_);
-                const double estimated_full_chunk_nnz =
-                    static_cast<double>(chunk_size_) * mean_nnz_per_obs;
-                const double auto_target_nnz =
-                    std::max<double>(1.0, std::ceil(
-                        io_target_chunk_fraction_of_cap * estimated_full_chunk_nnz));
-                const double cap_nnz =
-                    static_cast<double>(kAutoTargetChunkByteCap / bytes_per_nnz);
-                target_chunk_nnz_ = static_cast<unsigned long long>(
-                    std::min(auto_target_nnz, cap_nnz));
-            }
-        }
 
         if (!row_scale_factors.empty()) {
             check_h5(row_scale_factors.size() == static_cast<size_t>(n_obs_),
@@ -144,144 +182,137 @@ namespace actionet {
         }
         check_h5(std::isfinite(log_scale_) && log_scale_ > 0.0,
                  "log_scale must be finite and > 0");
+
+        // The types a read delivers.
+        stream_ = std::make_unique<BlockStream>();
+        const NumericType stored_indices = reader_->indices_type();
+        check_h5(stored_indices.kind == NumericType::Kind::Integer &&
+                     integer_raw_type(stored_indices.bytes, stored_indices.is_signed, stream_->index_type),
+                 "Sparse indices must use an integer dtype of 1, 2, 4 or 8 bytes");
+        stream_->value_type = value_raw_type(reader_->data_type(), stream_->values_as_double);
+
+        // The block plan. A nonzero costs its raw bytes plus the decoded bytes of the arrays
+        // that are not decoded in place; a block keeps 32-bit offsets when the indices do.
+        if (io_target_chunk_bytes == 0) {
+            check_h5(std::isfinite(io_target_chunk_fraction_of_cap) && io_target_chunk_fraction_of_cap > 0.0,
+                     "io_target_chunk_fraction_of_cap must be finite and > 0 when io_target_chunk_bytes == 0");
+        }
+        const std::uint64_t n_inner = static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_);
+        constexpr auto int32_max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+        const bool narrow_indices = backed::detail::decoded_index_dtype(n_inner, 0) == DType::I32;
+        backed::BlockPlanOptions plan;
+        plan.chunk_size = static_cast<std::uint64_t>(chunk_size_);
+        plan.target_bytes = static_cast<std::uint64_t>(io_target_chunk_bytes);
+        plan.fraction_of_cap = io_target_chunk_fraction_of_cap;
+        plan.bytes_per_nnz = backed::decode_bytes_per_nnz(
+            backed::detail::raw_size(stream_->value_type), backed::detail::raw_size(stream_->index_type),
+            dtype_size(backed::detail::decoded_value_dtype(stream_->value_type, !no_transform_)),
+            narrow_indices ? sizeof(std::int32_t) : sizeof(std::int64_t));
+        plan.n_obs = static_cast<std::uint64_t>(n_obs_);
+        plan.max_block_nnz = narrow_indices ? int32_max : 0;
+        target_chunk_nnz_ = backed::target_block_nnz(plan, indptr_.back() - indptr_.front());
+        blocks_ = backed::plan_blocks(indptr_, plan);
+        for (const Block& block : blocks_) {
+            stream_->reserve_nnz = std::max(stream_->reserve_nnz, block.nnz());
+        }
     }
 
     void BackedSparseMatrixOperator::close() {
         // Closes the file, the group and the datasets (one guarded section).
         reader_.reset();
-        // Assigning an empty cache releases the buffers; clear() would keep them.
-        chunk_cache_ = ChunkCache{};
+        // Frees the raw and the decoded buffers.
+        stream_.reset();
     }
 
-    // Out of line: the reader is an incomplete type in the header.
+    // Out of line: the reader and the block stream are incomplete types in the header.
     BackedSparseMatrixOperator::~BackedSparseMatrixOperator() = default;
     BackedSparseMatrixOperator::BackedSparseMatrixOperator(BackedSparseMatrixOperator&& other) noexcept = default;
     BackedSparseMatrixOperator& BackedSparseMatrixOperator::operator=(BackedSparseMatrixOperator&& other) noexcept =
         default;
 
-    void BackedSparseMatrixOperator::read_data_indices_slice_(
-        unsigned long long start, unsigned long long count,
-        std::vector<double>& data, std::vector<unsigned long long>& indices) const {
-        data.assign(static_cast<size_t>(count), 0.0);
-        indices.assign(static_cast<size_t>(count), 0ULL);
-        if (count == 0) {
-            return;
+    // ---- The block source ------------------------------------------------------
+
+    const DecodedBlock& BackedSparseMatrixOperator::load_block_(const Block& range, BlockContent content) const {
+        ensure_open_("load_block");
+        BlockStream& s = *stream_;
+        ++profile_.blocks_loaded;
+        const bool with_values = content == BlockContent::Values;
+        if (s.block.valid() && s.block.outer_begin() == range.outer_begin && s.block.outer_end() == range.outer_end &&
+            (!with_values || s.block.has_values())) {
+            return s.block;
         }
 
-        // Two guarded reads; the checks below run outside the HDF5 lock.
-        reader_->read_data_double(start, count, data);
-        // Sign-dispatched read rejects negative stored indices instead of
-        // silently wrapping them to a huge unsigned value.
-        std::vector<std::uint64_t> raw = reader_->read_indices(start, count);
-        // Every caller uses these as a minor-axis coordinate (column for CSR,
-        // row for CSC). Validate against the minor extent so a corrupt source
-        // cannot drive an out-of-bounds access in a downstream kernel.
-        const std::uint64_t minor_extent =
-            static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_);
-        for (size_t i = 0; i < raw.size(); ++i) {
-            indices[i] = static_cast<unsigned long long>(
-                validate_and_cast_index(
-                    raw[i], minor_extent,
-                    "Sparse index exceeds minor-axis bounds"));
+        // From here on the buffers hold nothing until the decode has finished: a read or a
+        // decode that throws leaves no block behind.
+        const auto t0 = Clock::now();
+        backed::detail::recycle_buffers(s.block, s.raw);
+
+        // Read: buffers first, then one guarded section. No OpenMP, no cancellation point.
+        RawBlock& raw = s.raw;
+        raw.range = range;
+        raw.has_values = with_values;
+        raw.index_type = s.index_type;
+        raw.value_type = s.value_type;
+        const auto entries = static_cast<std::size_t>(std::max<std::uint64_t>({range.nnz(), s.reserve_nnz, 1}));
+        void* indices = raw.indices.reserve(entries * backed::detail::raw_size(raw.index_type));
+        void* values = with_values ? raw.values.reserve(entries * backed::detail::raw_size(raw.value_type)) : nullptr;
+        reader_->read_block(range.nnz_begin, range.nnz(), indices, values, s.values_as_double);
+        const auto t1 = Clock::now();
+
+        // Decode: on the calling thread or the team, outside the HDF5 lock.
+        backed::detail::DecodeSpec spec;
+        spec.fmt = is_csr_ ? SparseFormat::CSR : SparseFormat::CSC;
+        spec.n_outer = static_cast<std::uint64_t>(is_csr_ ? n_obs_ : n_var_);
+        spec.n_inner = static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_);
+        spec.indptr = indptr_.data();
+        spec.row_scale = has_row_scale_ ? row_scale_.memptr() : nullptr;
+        spec.apply_log1p = apply_log1p_;
+        spec.log_scale = log_scale_;
+        backed::detail::decode_block(raw, spec, content, s.block, execution_policy());
+        const auto t2 = Clock::now();
+
+        ++profile_.blocks_read;
+        profile_.value_reads += with_values ? 1 : 0;
+        profile_.nnz_read += range.nnz();
+        profile_.bytes_read += range.nnz() * (backed::detail::raw_size(raw.index_type) +
+                                              (with_values ? backed::detail::raw_size(raw.value_type) : 0));
+        profile_.blocks_canonicalized += s.block.canonicalized() ? 1 : 0;
+        profile_.read_seconds += seconds_between(t0, t1);
+        profile_.decode_seconds += seconds_between(t1, t2);
+        return s.block;
+    }
+
+    template <class Visit>
+    void BackedSparseMatrixOperator::for_each_block_(BlockContent content, Visit&& visit) const {
+        for (const Block& range : blocks_) {
+            // Outside every HDF5 section and OpenMP region: the poll may wait for a lock of
+            // the host (the GIL), which a thread that holds the HDF5 mutex must never do.
+            cancellation_point();
+            const DecodedBlock& block = load_block_(range, content);
+            const auto t0 = Clock::now();
+            visit(block);
+            profile_.visit_seconds += seconds_between(t0, Clock::now());
         }
     }
 
-    void BackedSparseMatrixOperator::load_chunk_cached_(
-        unsigned long long start, unsigned long long count,
-        const std::vector<double>*& data, const std::vector<unsigned long long>*& indices) const {
-        // Every chunk consumer comes through here, the specificity walker included.
-        ensure_open_("load_chunk");
-        if (!(chunk_cache_.count == count && chunk_cache_.start == start && count > 0)) {
-            // Read into scratch first so a mid-read throw cannot leave the
-            // cache holding partially-updated buffers while start/count still
-            // advertise the previous (now-inconsistent) chunk. Only after both
-            // reads succeed do we commit the buffers and metadata.
-            std::vector<double> scratch_data;
-            std::vector<unsigned long long> scratch_indices;
-            read_data_indices_slice_(start, count, scratch_data, scratch_indices);
-            chunk_cache_.data.swap(scratch_data);
-            chunk_cache_.indices.swap(scratch_indices);
-            chunk_cache_.start = start;
-            chunk_cache_.count = count;
-            chunk_cache_.transformed = false;
+    void BackedSparseMatrixOperator::for_each_block(const BlockVisitor& visitor, BlockContent content) const {
+        ensure_open_("for_each_block");
+        if (!visitor) {
+            throw std::invalid_argument("BackedSparseMatrixOperator::for_each_block: empty visitor");
         }
-        data = &chunk_cache_.data;
-        indices = &chunk_cache_.indices;
+        for_each_block_(content, visitor);
     }
 
-    // Both transforms run in blocks of stored values on the operator's team
-    // (lazy_transform_blocks).  Each value is transformed on its own, so the
-    // result does not depend on the thread count.  If a block throws or the
-    // call is cancelled, the chunk is partly transformed: it is dropped from
-    // the cache so that the next call reads it again.
-
-    void BackedSparseMatrixOperator::ensure_chunk_transformed_csr_(
-        arma::uword row_start, arma::uword row_end,
-        unsigned long long nnz_start) const {
-        if (no_transform_ || chunk_cache_.transformed) return;
-        double* data = chunk_cache_.data.data();
-        const unsigned long long* row_ptr = indptr_.data();
-        try {
-            lazy_transform_blocks(
-                static_cast<std::int64_t>(chunk_cache_.data.size()), execution_policy(),
-                [&](std::int64_t begin, std::int64_t end) {
-                    // The row that holds the block's first value: the last one that starts at or before it.
-                    const unsigned long long first = nnz_start + static_cast<unsigned long long>(begin);
-                    const unsigned long long last = nnz_start + static_cast<unsigned long long>(end);
-                    arma::uword r = static_cast<arma::uword>(
-                        std::upper_bound(row_ptr + row_start, row_ptr + row_end, first) - row_ptr) - 1;
-                    for (unsigned long long p = first; p < last; ++r) {
-                        const double rscale = row_scale_for_(r);
-                        const unsigned long long row_stop = std::min(row_ptr[r + 1], last);
-                        for (; p < row_stop; ++p) {
-                            const auto local = static_cast<size_t>(p - nnz_start);
-                            data[local] = transform_scaled_(data[local] * rscale);
-                        }
-                    }
-                });
-        } catch (...) {
-            chunk_cache_ = ChunkCache{};
-            throw;
-        }
-        chunk_cache_.transformed = true;
-    }
-
-    void BackedSparseMatrixOperator::ensure_chunk_transformed_csc_() const {
-        if (no_transform_ || chunk_cache_.transformed) return;
-        double* data = chunk_cache_.data.data();
-        const unsigned long long* rows = chunk_cache_.indices.data();
-        try {
-            lazy_transform_blocks(
-                static_cast<std::int64_t>(chunk_cache_.data.size()), execution_policy(),
-                [&](std::int64_t begin, std::int64_t end) {
-                    for (std::int64_t p = begin; p < end; ++p) {
-                        data[p] = transform_value_(static_cast<arma::uword>(rows[p]), data[p]);
-                    }
-                });
-        } catch (...) {
-            chunk_cache_ = ChunkCache{};
-            throw;
-        }
-        chunk_cache_.transformed = true;
-    }
-
-    arma::uword BackedSparseMatrixOperator::next_block_end_(arma::uword start, arma::uword limit) const {
-        const arma::uword hard_end = std::min<arma::uword>(limit, start + chunk_size_);
-        if (target_chunk_nnz_ == 0 || hard_end <= start + 1) {
-            return hard_end;
-        }
-
-        const unsigned long long base = indptr_[start];
-        arma::uword end = start + 1;
-        while (end < hard_end) {
-            const unsigned long long nnz = indptr_[end] - base;
-            if (nnz >= target_chunk_nnz_) {
-                break;
-            }
-            ++end;
-        }
-        return std::max<arma::uword>(start + 1, end);
-    }
+    // ---- Products ----------------------------------------------------------------
+    //
+    // A block of the file is a block of kernels/sparse_kernels.hpp ("Blocks"): the kernel
+    // called once per block, in file order, gives every output element the additions of the
+    // whole-matrix kernel in the same order.
+    //
+    //   same format  (CSR: S X,  CSC: S' X): a block writes its own rows of Y.
+    //   cross format (CSR: S' X, CSC: S X):  a block adds to an output that is stored by row
+    //                                         and was zeroed before the first block; Y is its
+    //                                         transpose.
 
     void BackedSparseMatrixOperator::matmat(const arma::mat& X, arma::mat& Y) const {
         // S is n_obs × n_var.  matmat: Y = S * X  (X (n_var × q) -> Y (n_obs × q)).
@@ -289,11 +320,7 @@ namespace actionet {
         if (X.n_rows != n_var_) {
             throw std::runtime_error("BackedSparseMatrixOperator::matmat dimension mismatch");
         }
-        if (is_csr_) {
-            matmat_csr_impl_(X, Y);
-        } else {
-            matmat_csc_impl_(X, Y);
-        }
+        product_(X, Y, false);
     }
 
     void BackedSparseMatrixOperator::rmatmat(const arma::mat& X, arma::mat& Y) const {
@@ -302,16 +329,57 @@ namespace actionet {
         if (X.n_rows != n_obs_) {
             throw std::runtime_error("BackedSparseMatrixOperator::rmatmat dimension mismatch");
         }
-        if (is_csr_) {
-            rmatmat_csr_impl_(X, Y);
-        } else {
-            rmatmat_csc_impl_(X, Y);
+        product_(X, Y, true);
+    }
+
+    void BackedSparseMatrixOperator::product_(const arma::mat& X, arma::mat& Y, bool transpose) const {
+        const arma::uword n_out = transpose ? n_var_ : n_obs_;
+        const auto k = static_cast<std::int64_t>(X.n_cols);
+        if (k == 0) {
+            Y.zeros(n_out, 0);
+            return;
         }
+        // pol: once per product (packing X, the final transpose); block_pol: the kernel
+        // calls, once per block.
+        const ExecutionPolicy pol = execution_policy();
+        const ExecutionPolicy block_pol = block_execution_policy();
+        // The rows of X, packed once for all blocks (X itself for one column).
+        const kernels::PackedRows xt = kernels::pack_rows(view_of(X), pol);
+        arma::mat aliased;
+        arma::mat& out = (&X == &Y) ? aliased : Y;
+
+        const bool same_format = is_csr_ != transpose;
+        if (same_format) {
+            out.set_size(n_out, X.n_cols);
+            for_each_block_(BlockContent::Values, [&](const DecodedBlock& block) {
+                kernels::spmm_block(block.view(), xt.data(), k, transpose,
+                                    kernels::BlockOutput{out.memptr() + block.outer_begin(), 1,
+                                                         static_cast<std::int64_t>(n_out)},
+                                    block_pol);
+            });
+        } else if (k == 1) {
+            // A single column is stored by row already.
+            out.zeros(n_out, 1);
+            for_each_block_(BlockContent::Values, [&](const DecodedBlock& block) {
+                kernels::spmm_block(block.view(), xt.data() + block.outer_begin(), 1, transpose,
+                                    kernels::BlockOutput{out.memptr(), 1, 1}, block_pol);
+            });
+        } else {
+            arma::mat by_row(X.n_cols, n_out, arma::fill::zeros);  // the transpose of Y
+            for_each_block_(BlockContent::Values, [&](const DecodedBlock& block) {
+                kernels::spmm_block(block.view(), xt.data() + static_cast<std::int64_t>(block.outer_begin()) * k, k,
+                                    transpose, kernels::BlockOutput{by_row.memptr(), k, 1}, block_pol);
+            });
+            out.set_size(n_out, X.n_cols);
+            materialize_into(dense_view_c(by_row.memptr(), static_cast<std::int64_t>(n_out), k), out.memptr(), pol);
+        }
+        if (&out != &Y) Y = std::move(aliased);
     }
 
     void BackedSparseMatrixOperator::rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels,
                                                        arma::mat& Y) const {
         ensure_open_("rmatmat_indicator");
+        // Checks the shapes and that every label is below its factor's level count, once.
         const arma::uword n_out = check_indicator_(labels, n_levels);
         Y.zeros(n_var_, n_out);
         if (Y.is_empty()) return;
@@ -319,228 +387,40 @@ namespace actionet {
         const arma::uword n_factors = labels.n_cols;
         arma::uvec first(n_factors, arma::fill::zeros);  // first column of Y of each factor
         for (arma::uword f = 1; f < n_factors; ++f) first(f) = first(f - 1) + n_levels(f - 1);
+        const ExecutionPolicy pol = execution_policy();
+        const ExecutionPolicy block_pol = block_execution_policy();
+        const auto n_var = static_cast<std::int64_t>(n_var_);
 
-        const arma::uword n_outer = is_csr_ ? n_obs_ : n_var_;
-        const auto n_tasks = static_cast<arma::sword>(
-            actionet::get_num_threads_nested_safe(static_cast<unsigned int>(is_csr_ ? n_out : n_var_), n_threads_));
-
-        for (arma::uword start = 0; start < n_outer;) {
-            const arma::uword end = next_block_end_(start, n_outer);
-            const unsigned long long nnz_start = indptr_[start];
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, indptr_[end] - nnz_start, data, indices);
-            if (is_csr_) {
-                ensure_chunk_transformed_csr_(start, end, nnz_start);
-            } else {
-                ensure_chunk_transformed_csc_();
-            }
-
-            // Each element of Y belongs to one task, which adds its entries in stored order, so
-            // the result does not depend on the thread count. CSR tasks own columns of Y (levels),
-            // CSC tasks own rows (genes).
-            #pragma omp parallel for schedule(static) num_threads(static_cast<int>(n_tasks)) if(n_tasks > 1)
-            for (arma::sword task = 0; task < n_tasks; ++task) {
-                const auto t = static_cast<arma::uword>(task);
-                const auto T = static_cast<arma::uword>(n_tasks);
-                const arma::uword o_begin = is_csr_ ? start : start + (end - start) * t / T;
-                const arma::uword o_end = is_csr_ ? end : start + (end - start) * (t + 1) / T;
-                for (arma::uword o = o_begin; o < o_end; ++o) {
-                    const auto p_begin = static_cast<size_t>(indptr_[o] - nnz_start);
-                    const auto p_end = static_cast<size_t>(indptr_[o + 1] - nnz_start);
-                    for (arma::uword f = 0; f < n_factors; ++f) {
-                        if (is_csr_) {
-                            const arma::sword level = labels(o, f);
-                            if (level < 0) continue;
-                            const arma::uword column = first(f) + static_cast<arma::uword>(level);
-                            if (column % T != t) continue;
-                            double* y = Y.colptr(column);
-                            for (size_t p = p_begin; p < p_end; ++p) y[(*indices)[p]] += (*data)[p];
-                        } else {
-                            const arma::sword* levels = labels.colptr(f);
-                            for (size_t p = p_begin; p < p_end; ++p) {
-                                const arma::sword level = levels[(*indices)[p]];
-                                if (level >= 0) Y.at(o, first(f) + static_cast<arma::uword>(level)) += (*data)[p];
-                            }
-                        }
-                    }
+        if (!is_csr_) {
+            // Same format: the columns of a block are rows of Y.
+            for_each_block_(BlockContent::Values, [&](const DecodedBlock& block) {
+                for (arma::uword f = 0; f < n_factors; ++f) {
+                    if (n_levels(f) == 0) continue;
+                    kernels::group_sum_block(block.view(), labels.colptr(f), static_cast<std::int64_t>(n_levels(f)), 0,
+                                             kernels::BlockOutput{Y.colptr(first(f)) + block.outer_begin(), 1, n_var},
+                                             block_pol);
                 }
-            }
-            start = end;
+            });
+            return;
         }
-    }
 
-    // ---------------------------------------------------------------------
-    // CSR kernels — semantic mapping to storage layout
-    // ---------------------------------------------------------------------
-    //
-    // For CSR storage (indptr indexes n_obs rows), the natural single pass
-    // touches every stored (r, c) exactly once by scanning rows in order:
-    //
-    //   for r in [0, n_obs):
-    //     for p in [indptr[r], indptr[r+1]):
-    //       c = indices[p]; v = data[p]
-    //       ...update Y with (r, c, v)...
-    //
-    // Two useful accumulations fall out:
-    //   * Y(r, j) += v * X(c, j)  → Y = S  * X  (matmat)
-    //   * Y(c, j) += v * X(r, j)  → Y = S' * X  (rmatmat)
-
-    void BackedSparseMatrixOperator::rmatmat_csr_impl_(const arma::mat& X, arma::mat& Y) const {
-        Y.zeros(n_var_, X.n_cols);
-        const arma::uword q = X.n_cols;
-        const unsigned int threads_use = actionet::get_num_threads_nested_safe(static_cast<unsigned int>(q), n_threads_);
-
-        for (arma::uword row_start = 0; row_start < n_obs_;) {
-            const arma::uword row_end = next_block_end_(row_start, n_obs_);
-            const unsigned long long nnz_start = indptr_[row_start];
-            const unsigned long long nnz_end = indptr_[row_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csr_(row_start, row_end, nnz_start);
-
-            #pragma omp parallel for schedule(static) num_threads(threads_use) if(threads_use > 1 && q > 1)
-            for (arma::sword js = 0; js < static_cast<arma::sword>(q); ++js) {
-                const arma::uword j = static_cast<arma::uword>(js);
-                const double* x_col = X.colptr(j);
-                double* y_col = Y.colptr(j);
-                for (arma::uword r = row_start; r < row_end; ++r) {
-                    const unsigned long long local_start = indptr_[r] - nnz_start;
-                    const unsigned long long local_end = indptr_[r + 1] - nnz_start;
-                    const double xval = x_col[r];
-                    for (unsigned long long p = local_start; p < local_end; ++p) {
-                        const arma::uword col = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                        y_col[col] += (*data)[static_cast<size_t>(p)] * xval;
-                    }
-                }
-            }
-            row_start = row_end;
+        // Cross format: each factor adds to its own output, stored by row (levels x n_var).
+        std::vector<arma::mat> by_row(n_factors);
+        for (arma::uword f = 0; f < n_factors; ++f) {
+            if (n_levels(f) > 0) by_row[f].zeros(n_levels(f), n_var_);
         }
-    }
-
-    void BackedSparseMatrixOperator::matmat_csr_impl_(const arma::mat& X, arma::mat& Y) const {
-        Y.zeros(n_obs_, X.n_cols);
-        const arma::uword q = X.n_cols;
-        const unsigned int threads_use = actionet::get_num_threads_nested_safe(static_cast<unsigned int>(q), n_threads_);
-
-        for (arma::uword row_start = 0; row_start < n_obs_;) {
-            const arma::uword row_end = next_block_end_(row_start, n_obs_);
-            const unsigned long long nnz_start = indptr_[row_start];
-            const unsigned long long nnz_end = indptr_[row_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csr_(row_start, row_end, nnz_start);
-
-            #pragma omp parallel for schedule(static) num_threads(threads_use) if(threads_use > 1 && q > 1)
-            for (arma::sword js = 0; js < static_cast<arma::sword>(q); ++js) {
-                const arma::uword j = static_cast<arma::uword>(js);
-                const double* x_col = X.colptr(j);
-                double* y_col = Y.colptr(j);
-                for (arma::uword r = row_start; r < row_end; ++r) {
-                    const unsigned long long local_start = indptr_[r] - nnz_start;
-                    const unsigned long long local_end = indptr_[r + 1] - nnz_start;
-                    double acc = 0.0;
-                    for (unsigned long long p = local_start; p < local_end; ++p) {
-                        const arma::uword col = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                        acc += (*data)[static_cast<size_t>(p)] * x_col[col];
-                    }
-                    y_col[r] += acc;
-                }
+        for_each_block_(BlockContent::Values, [&](const DecodedBlock& block) {
+            for (arma::uword f = 0; f < n_factors; ++f) {
+                if (n_levels(f) == 0) continue;
+                const auto levels = static_cast<std::int64_t>(n_levels(f));
+                kernels::group_sum_block(block.view(), labels.colptr(f) + block.outer_begin(), levels, 0,
+                                         kernels::BlockOutput{by_row[f].memptr(), levels, 1}, block_pol);
             }
-            row_start = row_end;
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // CSC kernels — semantic mapping to storage layout
-    // ---------------------------------------------------------------------
-    //
-    // For CSC storage (indptr indexes n_var columns), the natural single
-    // pass walks each column's contiguous NNZ run:
-    //
-    //   for c in [0, n_var):
-    //     for p in [indptr[c], indptr[c+1]):
-    //       r = indices[p]; v = data[p]
-    //       ...update Y with (r, c, v)...
-    //
-    // The natural accumulations are the mirror of the CSR case:
-    //   * Y(c, j) += v * X(r, j)  → Y = S' * X  (rmatmat, per-column dot)
-    //   * Y(r, j) += v * X(c, j)  → Y = S  * X  (matmat, scatter into rows)
-
-    void BackedSparseMatrixOperator::rmatmat_csc_impl_(const arma::mat& X, arma::mat& Y) const {
-        Y.zeros(n_var_, X.n_cols);
-        const arma::uword q = X.n_cols;
-        const unsigned int threads_use = actionet::get_num_threads_nested_safe(static_cast<unsigned int>(q), n_threads_);
-
-        for (arma::uword col_start = 0; col_start < n_var_;) {
-            const arma::uword col_end = next_block_end_(col_start, n_var_);
-            const unsigned long long nnz_start = indptr_[col_start];
-            const unsigned long long nnz_end = indptr_[col_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csc_();
-
-            #pragma omp parallel for schedule(static) num_threads(threads_use) if(threads_use > 1 && q > 1)
-            for (arma::sword js = 0; js < static_cast<arma::sword>(q); ++js) {
-                const arma::uword j = static_cast<arma::uword>(js);
-                const double* x_col = X.colptr(j);
-                double* y_col = Y.colptr(j);
-                for (arma::uword c = col_start; c < col_end; ++c) {
-                    const unsigned long long local_start = indptr_[c] - nnz_start;
-                    const unsigned long long local_end = indptr_[c + 1] - nnz_start;
-                    double acc = 0.0;
-                    for (unsigned long long p = local_start; p < local_end; ++p) {
-                        const arma::uword row = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                        acc += (*data)[static_cast<size_t>(p)] * x_col[row];
-                    }
-                    y_col[c] += acc;
-                }
-            }
-            col_start = col_end;
-        }
-    }
-
-    void BackedSparseMatrixOperator::matmat_csc_impl_(const arma::mat& X, arma::mat& Y) const {
-        Y.zeros(n_obs_, X.n_cols);
-        const arma::uword q = X.n_cols;
-        const unsigned int threads_use = actionet::get_num_threads_nested_safe(static_cast<unsigned int>(q), n_threads_);
-
-        for (arma::uword col_start = 0; col_start < n_var_;) {
-            const arma::uword col_end = next_block_end_(col_start, n_var_);
-            const unsigned long long nnz_start = indptr_[col_start];
-            const unsigned long long nnz_end = indptr_[col_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csc_();
-
-            #pragma omp parallel for schedule(static) num_threads(threads_use) if(threads_use > 1 && q > 1)
-            for (arma::sword js = 0; js < static_cast<arma::sword>(q); ++js) {
-                const arma::uword j = static_cast<arma::uword>(js);
-                const double* x_col = X.colptr(j);
-                double* y_col = Y.colptr(j);
-                for (arma::uword c = col_start; c < col_end; ++c) {
-                    const unsigned long long local_start = indptr_[c] - nnz_start;
-                    const unsigned long long local_end = indptr_[c + 1] - nnz_start;
-                    const double xval = x_col[c];
-                    for (unsigned long long p = local_start; p < local_end; ++p) {
-                        const arma::uword row = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                        y_col[row] += (*data)[static_cast<size_t>(p)] * xval;
-                    }
-                }
-            }
-            col_start = col_end;
+        });
+        for (arma::uword f = 0; f < n_factors; ++f) {
+            if (n_levels(f) == 0) continue;
+            materialize_into(dense_view_c(by_row[f].memptr(), n_var, static_cast<std::int64_t>(n_levels(f))),
+                             Y.colptr(first(f)), pol);
         }
     }
 
@@ -549,80 +429,33 @@ namespace actionet {
     void BackedSparseMatrixOperator::rowStats(
         arma::vec& row_sum, arma::vec& row_sum_sq, arma::vec& nnz) const {
         ensure_open_("rowStats");
-        if (is_csr_) {
-            row_stats_csr_(row_sum, row_sum_sq, nnz);
-        } else {
-            row_stats_csc_(row_sum, row_sum_sq, nnz);
-        }
-    }
-
-    void BackedSparseMatrixOperator::row_stats_csr_(
-        arma::vec& row_sum, arma::vec& row_sum_sq, arma::vec& nnz_out) const {
         row_sum.zeros(n_obs_);
         row_sum_sq.zeros(n_obs_);
-        nnz_out.zeros(n_obs_);
+        nnz.zeros(n_obs_);
+        if (n_obs_ == 0) return;
+        const ExecutionPolicy pol = block_execution_policy();
 
-        for (arma::uword row_start = 0; row_start < n_obs_;) {
-            const arma::uword row_end = next_block_end_(row_start, n_obs_);
-            const unsigned long long nnz_start = indptr_[row_start];
-            const unsigned long long nnz_end = indptr_[row_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            if (nnz_count > 0) {
-                const std::vector<double>* data;
-                const std::vector<unsigned long long>* indices;
-                load_chunk_cached_(nnz_start, nnz_count, data, indices);
-                ensure_chunk_transformed_csr_(row_start, row_end, nnz_start);
-
-                for (arma::uword r = row_start; r < row_end; ++r) {
-                    const unsigned long long local_start = indptr_[r] - nnz_start;
-                    const unsigned long long local_end = indptr_[r + 1] - nnz_start;
-                    double rs = 0.0, rssq = 0.0;
-                    double cnt = 0.0;
-                    for (unsigned long long p = local_start; p < local_end; ++p) {
-                        const double v = (*data)[static_cast<size_t>(p)];
-                        rs += v;
-                        rssq += v * v;
-                        cnt += 1.0;
-                    }
-                    row_sum(r) = rs;
-                    row_sum_sq(r) = rssq;
-                    nnz_out(r) = cnt;
-                }
+        // Sums in stored order per row (kernels::sums_block): for a CSR file a block writes
+        // its rows, for a CSC file it adds its columns' entries to the rows, block after block.
+        for_each_block_(BlockContent::Values, [&](const DecodedBlock& block) {
+            const SparseView& view = block.view();
+            if (is_csr_) {
+                const arma::uword row_start = block.outer_begin();
+                kernels::sums_block(view, false, false, row_sum.memptr() + row_start, pol);
+                kernels::sums_block(view, false, true, row_sum_sq.memptr() + row_start, pol);
+                // The entries of a row are the difference of its offsets.
+                double* counts = nnz.memptr() + row_start;
+                backed::visit_typed(view, [&](const auto* indptr, const auto*, const auto*) {
+                    const std::int64_t n_rows = view.rows;
+                    for (std::int64_t r = 0; r < n_rows; ++r) counts[r] = static_cast<double>(indptr[r + 1] - indptr[r]);
+                });
+            } else {
+                kernels::sums_block(view, false, false, row_sum.memptr(), pol);
+                kernels::sums_block(view, false, true, row_sum_sq.memptr(), pol);
+                // The pattern with implicit ones: each entry adds 1 to its row.
+                kernels::sums_block(block.pattern(), false, false, nnz.memptr(), pol);
             }
-            row_start = row_end;
-        }
-    }
-
-    void BackedSparseMatrixOperator::row_stats_csc_(
-        arma::vec& row_sum, arma::vec& row_sum_sq, arma::vec& nnz_out) const {
-        row_sum.zeros(n_obs_);
-        row_sum_sq.zeros(n_obs_);
-        nnz_out.zeros(n_obs_);
-
-        for (arma::uword col_start = 0; col_start < n_var_;) {
-            const arma::uword col_end = next_block_end_(col_start, n_var_);
-            const unsigned long long nnz_start = indptr_[col_start];
-            const unsigned long long nnz_end = indptr_[col_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            if (nnz_count > 0) {
-                const std::vector<double>* data;
-                const std::vector<unsigned long long>* indices;
-                load_chunk_cached_(nnz_start, nnz_count, data, indices);
-                ensure_chunk_transformed_csc_();
-
-                for (unsigned long long p = 0; p < nnz_count; ++p) {
-                    const arma::uword row = static_cast<arma::uword>(
-                        (*indices)[static_cast<size_t>(p)]);
-                    const double v = (*data)[static_cast<size_t>(p)];
-                    row_sum(row) += v;
-                    row_sum_sq(row) += v * v;
-                    nnz_out(row) += 1.0;
-                }
-            }
-            col_start = col_end;
-        }
+        });
     }
 
     // ---- takeColumns implementations ------------------------------------------------
@@ -657,85 +490,110 @@ namespace actionet {
             arma::uword output_col;
         };
 
+        // Scans the indices of rows [row_start, row_end) at the width of the file and
+        // collects the entries of the selected rows and columns. Returns false if a
+        // scanned row is not canonical (its indices do not increase): the caller then
+        // takes the block through the decode, which canonicalizes it.
         auto read_matches = [&](arma::uword row_start,
                                 arma::uword row_end,
                                 const std::vector<arma::uword>* row_map,
                                 arma::uword missing_row,
-                                std::vector<Match>& matches) {
+                                std::vector<Match>& matches) -> bool {
             const unsigned long long nnz_start = indptr_[row_start];
             const unsigned long long nnz_end = indptr_[row_end];
             const unsigned long long nnz_count = nnz_end - nnz_start;
             matches.clear();
             if (nnz_count == 0) {
-                return;
+                return true;
             }
+            std::atomic<bool> not_canonical{false};
 
             auto collect = [&](const auto& raw_indices) {
                 using RawIndex = typename std::decay_t<decltype(raw_indices)>::value_type;
-                const arma::uword chunk_rows = row_end - row_start;
-                const unsigned int available_threads =
-                    actionet::get_num_threads_nested_safe(
-                        static_cast<unsigned int>(chunk_rows), n_threads_);
-                const unsigned int threads_use = std::max(
-                    1U,
-                    std::min(kMaxSelectiveScanThreads, available_threads));
-                std::vector<std::vector<Match>> thread_matches(threads_use);
+                // One thread below kMinParallelScan entries, else the whole team (GNU
+                // OpenMP; LLVM and Intel: a thread per kScanEntriesPerThread entries).
+                // Static chunks of rows in thread order, so the matches, joined in
+                // thread order, are in row order for every team size.
+                ExecutionPolicy scan_policy = execution_policy();
+                if (nnz_count < kMinParallelScan || row_end - row_start < 2) {
+                    scan_policy.n_threads = 1;
+                }
+#if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+                else {
+                    scan_policy.n_threads = scan_policy.resolved_threads(static_cast<std::int64_t>(
+                        std::min<unsigned long long>(row_end - row_start, nnz_count / kScanEntriesPerThread)));
+                }
+#endif
+                const int threads_use = scan_policy.resolved_threads();
+                std::vector<std::vector<Match>> thread_matches(static_cast<size_t>(threads_use));
                 std::atomic<bool> invalid_index{false};
 
-                #pragma omp parallel num_threads(threads_use) if(threads_use > 1)
+                ParallelGuard guard(scan_policy);
+                #pragma omp parallel num_threads(threads_use)
                 {
-                    const unsigned int thread_id =
-                        static_cast<unsigned int>(omp_get_thread_num());
-                    auto& local_matches = thread_matches[thread_id];
+                    ParallelGuard::Worker worker(guard);
+                    auto& local_matches = thread_matches[static_cast<size_t>(omp_get_thread_num())];
 
-                    #pragma omp for schedule(static)
+                    #pragma omp for nowait schedule(static)
                     for (arma::sword rs = static_cast<arma::sword>(row_start);
                          rs < static_cast<arma::sword>(row_end);
                          ++rs) {
-                        const arma::uword r = static_cast<arma::uword>(rs);
-                        const arma::uword output_row =
-                            row_map == nullptr
-                                ? r
-                                : (*row_map)[static_cast<size_t>(r)];
-                        if (output_row == missing_row) {
-                            continue;
-                        }
-                        const unsigned long long local_start =
-                            indptr_[r] - nnz_start;
-                        const unsigned long long local_end =
-                            indptr_[r + 1] - nnz_start;
-                        for (unsigned long long p = local_start;
-                             p < local_end;
-                             ++p) {
-                            const RawIndex raw =
-                                raw_indices[static_cast<size_t>(p)];
-                            if constexpr (std::is_signed_v<RawIndex>) {
-                                if (raw < 0) {
+                        worker.run([&] {
+                            const arma::uword r = static_cast<arma::uword>(rs);
+                            const arma::uword output_row =
+                                row_map == nullptr
+                                    ? r
+                                    : (*row_map)[static_cast<size_t>(r)];
+                            if (output_row == missing_row) {
+                                return;
+                            }
+                            const unsigned long long local_start =
+                                indptr_[r] - nnz_start;
+                            const unsigned long long local_end =
+                                indptr_[r + 1] - nnz_start;
+                            bool increasing = true;
+                            for (unsigned long long p = local_start;
+                                 p < local_end;
+                                 ++p) {
+                                const RawIndex raw =
+                                    raw_indices[static_cast<size_t>(p)];
+                                if (p > local_start &&
+                                    !(raw_indices[static_cast<size_t>(p - 1)] < raw)) {
+                                    increasing = false;
+                                }
+                                if constexpr (std::is_signed_v<RawIndex>) {
+                                    if (raw < 0) {
+                                        invalid_index.store(
+                                            true, std::memory_order_relaxed);
+                                        continue;
+                                    }
+                                }
+                                const auto as_unsigned =
+                                    static_cast<unsigned long long>(raw);
+                                if (as_unsigned >=
+                                    static_cast<unsigned long long>(n_var_)) {
                                     invalid_index.store(
                                         true, std::memory_order_relaxed);
                                     continue;
                                 }
+                                const arma::uword output_col =
+                                    col_map[static_cast<size_t>(as_unsigned)];
+                                if (output_col != n_sel_cols) {
+                                    local_matches.push_back(Match{
+                                        static_cast<hsize_t>(nnz_start + p),
+                                        r,
+                                        output_row,
+                                        output_col});
+                                }
                             }
-                            const auto as_unsigned =
-                                static_cast<unsigned long long>(raw);
-                            if (as_unsigned >=
-                                static_cast<unsigned long long>(n_var_)) {
-                                invalid_index.store(
-                                    true, std::memory_order_relaxed);
-                                continue;
+                            if (!increasing) {
+                                not_canonical.store(true, std::memory_order_relaxed);
                             }
-                            const arma::uword output_col =
-                                col_map[static_cast<size_t>(as_unsigned)];
-                            if (output_col != n_sel_cols) {
-                                local_matches.push_back(Match{
-                                    static_cast<hsize_t>(nnz_start + p),
-                                    r,
-                                    output_row,
-                                    output_col});
-                            }
-                        }
+                        });
                     }
+                    worker.finish();
                 }
+                guard.rethrow();
 
                 check_h5(
                     !invalid_index.load(std::memory_order_relaxed),
@@ -778,6 +636,7 @@ namespace actionet {
                     nnz_count,
                     "Failed to read unsigned sparse indices"));
             }
+            return !not_canonical.load(std::memory_order_relaxed);
         };
 
         const hsize_t data_io_block_elements = reader_->data_io_block_elements();
@@ -840,20 +699,54 @@ namespace actionet {
             }
         };
 
+        // The selected entries of the rows of `block` into `out`. A row goes to output
+        // row `*fixed_output_row`, or to its slot in `row_map` (`missing_row`: not
+        // selected), or to its own index.
+        std::vector<Match> matches;
+        auto take_block = [&](const Block& block,
+                              const std::vector<arma::uword>* row_map,
+                              arma::uword missing_row,
+                              const arma::uword* fixed_output_row) {
+            const bool canonical = read_matches(
+                static_cast<arma::uword>(block.outer_begin),
+                static_cast<arma::uword>(block.outer_end),
+                row_map,
+                missing_row,
+                matches);
+            if (canonical) {
+                if (fixed_output_row != nullptr) {
+                    for (Match& match : matches) {
+                        match.output_row = *fixed_output_row;
+                    }
+                }
+                materialize_matches(matches, block.nnz_begin, block.nnz_end);
+                return;
+            }
+            // Not canonical: the decoded block has its duplicates summed before the
+            // transform, which the point reads above cannot do.
+            const DecodedBlock& decoded = load_block_(block, BlockContent::Values);
+            const std::int64_t n_rows = decoded.view().rows;
+            backed::visit_typed(decoded.view(), [&](const auto* indptr, const auto* indices, const auto* values) {
+                for (std::int64_t i = 0; i < n_rows; ++i) {
+                    const arma::uword r = static_cast<arma::uword>(block.outer_begin) + static_cast<arma::uword>(i);
+                    const arma::uword output_row =
+                        fixed_output_row != nullptr ? *fixed_output_row
+                                                    : (row_map == nullptr ? r : (*row_map)[static_cast<size_t>(r)]);
+                    if (output_row == missing_row) continue;
+                    for (auto p = indptr[i]; p < indptr[i + 1]; ++p) {
+                        const arma::uword output_col = col_map[static_cast<size_t>(indices[p])];
+                        if (output_col != n_sel_cols) {
+                            out(output_row, output_col) = static_cast<double>(values[p]);
+                        }
+                    }
+                }
+            });
+        };
+
         if (all_rows) {
-            std::vector<Match> matches;
-            for (arma::uword row_start = 0; row_start < n_obs_;) {
-                const arma::uword row_end = next_block_end_(row_start, n_obs_);
-                const unsigned long long nnz_start = indptr_[row_start];
-                const unsigned long long nnz_end = indptr_[row_end];
-                read_matches(
-                    row_start,
-                    row_end,
-                    nullptr,
-                    n_obs_,
-                    matches);
-                materialize_matches(matches, nnz_start, nnz_end);
-                row_start = row_end;
+            for (const Block& block : blocks_) {
+                cancellation_point();
+                take_block(block, nullptr, n_obs_, nullptr);
             }
         } else if (n_sel_rows <= kDirectSelectedRowLimit) {
             // Sparse row requests should not pay for a complete CSR scan.
@@ -868,24 +761,13 @@ namespace actionet {
                     return row_indices(lhs) < row_indices(rhs);
                 });
 
-            std::vector<Match> matches;
             size_t cursor = 0;
             while (cursor < order.size()) {
                 const arma::uword source_row = row_indices(order[cursor]);
                 const arma::uword first_output_row = order[cursor];
-                read_matches(
-                    source_row,
-                    source_row + 1,
-                    nullptr,
-                    n_obs_,
-                    matches);
-                for (Match& match : matches) {
-                    match.output_row = first_output_row;
-                }
-                materialize_matches(
-                    matches,
-                    indptr_[source_row],
-                    indptr_[source_row + 1]);
+                cancellation_point();
+                take_block(Block{source_row, source_row + 1, indptr_[source_row], indptr_[source_row + 1]},
+                           nullptr, n_obs_, &first_output_row);
 
                 size_t next = cursor + 1;
                 while (next < order.size() &&
@@ -907,19 +789,9 @@ namespace actionet {
                 }
             }
 
-            std::vector<Match> matches;
-            for (arma::uword row_start = 0; row_start < n_obs_;) {
-                const arma::uword row_end = next_block_end_(row_start, n_obs_);
-                const unsigned long long nnz_start = indptr_[row_start];
-                const unsigned long long nnz_end = indptr_[row_end];
-                read_matches(
-                    row_start,
-                    row_end,
-                    &row_map,
-                    n_sel_rows,
-                    matches);
-                materialize_matches(matches, nnz_start, nnz_end);
-                row_start = row_end;
+            for (const Block& block : blocks_) {
+                cancellation_point();
+                take_block(block, &row_map, n_sel_rows, nullptr);
             }
 
             for (arma::uword i = 0; i < n_sel_rows; ++i) {
@@ -963,24 +835,24 @@ namespace actionet {
             }
         }
 
-        // CSC: iterate directly over the requested columns' indptr ranges.
+        // CSC: each requested column is a block of one outer slice, decoded
+        // (and transformed) by the block source.
         for (arma::uword j = 0; j < n_sel_cols; ++j) {
             const arma::uword c = col_indices(j);
-            const unsigned long long nnz_start = indptr_[c];
-            const unsigned long long nnz_end = indptr_[c + 1];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-            if (nnz_count == 0) continue;
+            const Block column{c, c + 1, indptr_[c], indptr_[c + 1]};
+            if (column.nnz() == 0) continue;
 
-            std::vector<double> data;
-            std::vector<unsigned long long> indices;
-            read_data_indices_slice_(nnz_start, nnz_count, data, indices);
-
-            for (unsigned long long p = 0; p < nnz_count; ++p) {
-                const arma::uword row = static_cast<arma::uword>(indices[static_cast<size_t>(p)]);
-                const arma::uword out_row = all_rows ? row : row_map[row];
-                if (out_row == n_sel_rows) continue;
-                out(out_row, j) = transform_value_(row, data[static_cast<size_t>(p)]);
-            }
+            cancellation_point();
+            const DecodedBlock& block = load_block_(column, BlockContent::Values);
+            const std::int64_t nnz = block.view().nnz;
+            backed::visit_typed(block.view(), [&](const auto*, const auto* indices, const auto* values) {
+                for (std::int64_t p = 0; p < nnz; ++p) {
+                    const arma::uword row = static_cast<arma::uword>(indices[p]);
+                    const arma::uword out_row = all_rows ? row : row_map[row];
+                    if (out_row == n_sel_rows) continue;
+                    out(out_row, j) = static_cast<double>(values[p]);
+                }
+            });
         }
 
         if (!all_rows) {
@@ -1071,56 +943,48 @@ namespace actionet {
         std::vector<arma::uword> trip_cols;
         std::vector<double> trip_vals;
 
-        if (is_csr_) {
-            for (arma::uword row_start = 0; row_start < n_obs_;) {
-                // Cap the chunk by the NNZ-byte budget (next_block_end_), not
-                // raw chunk_size_, so a dense band cannot blow the buffer.
-                const arma::uword row_end = next_block_end_(row_start, n_obs_);
-                const unsigned long long nnz_start_chunk = indptr_[row_start];
-                const unsigned long long nnz_end_chunk = indptr_[row_end];
-                const unsigned long long nnz_count = nnz_end_chunk - nnz_start_chunk;
-                if (nnz_count == 0) {
-                    row_start = row_end;
-                    continue;
+        // One stored entry (row, col) with its transformed value, to every output slot.
+        const auto emit = [&](arma::uword row, const std::vector<arma::uword>& col_slots, double v) {
+            if (v == 0.0) return;
+            if (all_rows) {
+                for (arma::uword out_col : col_slots) {
+                    trip_rows.push_back(row);
+                    trip_cols.push_back(out_col);
+                    trip_vals.push_back(v);
                 }
-
-                const std::vector<double>* data;
-                const std::vector<unsigned long long>* indices;
-                load_chunk_cached_(nnz_start_chunk, nnz_count, data, indices);
-                ensure_chunk_transformed_csr_(row_start, row_end, nnz_start_chunk);
-
-                for (arma::uword r = row_start; r < row_end; ++r) {
-                    // Every output slot that maps back to source row r.
-                    const std::vector<arma::uword>* out_rows =
-                        all_rows ? nullptr : &row_to_slots[static_cast<size_t>(r)];
-                    if (!all_rows && out_rows->empty()) continue;
-
-                    const unsigned long long ls = indptr_[r] - nnz_start_chunk;
-                    const unsigned long long le = indptr_[r + 1] - nnz_start_chunk;
-                    for (unsigned long long p = ls; p < le; ++p) {
-                        const arma::uword col = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                        const auto& slots = col_to_slots[static_cast<size_t>(col)];
-                        if (slots.empty()) continue;
-                        const double v = (*data)[static_cast<size_t>(p)];
-                        if (v == 0.0) continue;
-                        if (all_rows) {
-                            for (arma::uword out_col : slots) {
-                                trip_rows.push_back(r);
-                                trip_cols.push_back(out_col);
-                                trip_vals.push_back(v);
-                            }
-                        } else {
-                            for (arma::uword out_row : *out_rows) {
-                                for (arma::uword out_col : slots) {
-                                    trip_rows.push_back(out_row);
-                                    trip_cols.push_back(out_col);
-                                    trip_vals.push_back(v);
-                                }
-                            }
-                        }
+            } else {
+                for (arma::uword out_row : row_to_slots[static_cast<size_t>(row)]) {
+                    for (arma::uword out_col : col_slots) {
+                        trip_rows.push_back(out_row);
+                        trip_cols.push_back(out_col);
+                        trip_vals.push_back(v);
                     }
                 }
-                row_start = row_end;
+            }
+        };
+
+        if (is_csr_) {
+            // The planned blocks, which are bounded by the byte budget, so a
+            // dense band cannot blow the buffers.
+            for (const Block& range : blocks_) {
+                if (range.nnz() == 0) continue;
+
+                cancellation_point();
+                const DecodedBlock& block = load_block_(range, BlockContent::Values);
+                const arma::uword row_start = range.outer_begin;
+                const std::int64_t n_rows = block.view().rows;
+                backed::visit_typed(block.view(), [&](const auto* indptr, const auto* indices, const auto* values) {
+                    for (std::int64_t i = 0; i < n_rows; ++i) {
+                        const arma::uword r = row_start + static_cast<arma::uword>(i);
+                        // Skip rows that no output slot maps back to.
+                        if (!all_rows && row_to_slots[static_cast<size_t>(r)].empty()) continue;
+                        for (auto p = indptr[i]; p < indptr[i + 1]; ++p) {
+                            const auto& slots = col_to_slots[static_cast<size_t>(indices[p])];
+                            if (slots.empty()) continue;
+                            emit(r, slots, static_cast<double>(values[p]));
+                        }
+                    }
+                });
             }
         } else {
             // CSC path — dedupe requested columns before the disk sweep so
@@ -1134,38 +998,18 @@ namespace actionet {
             }
 
             for (arma::uword c : unique_cols) {
-                const unsigned long long nnz_start = indptr_[c];
-                const unsigned long long nnz_end = indptr_[c + 1];
-                const unsigned long long nnz_count = nnz_end - nnz_start;
-                if (nnz_count == 0) continue;
+                const Block column{c, c + 1, indptr_[c], indptr_[c + 1]};
+                if (column.nnz() == 0) continue;
 
-                std::vector<double> data;
-                std::vector<unsigned long long> indices;
-                read_data_indices_slice_(nnz_start, nnz_count, data, indices);
-
+                cancellation_point();
+                const DecodedBlock& block = load_block_(column, BlockContent::Values);
+                const std::int64_t nnz = block.view().nnz;
                 const auto& slots = col_to_slots[static_cast<size_t>(c)];
-                for (unsigned long long p = 0; p < nnz_count; ++p) {
-                    const arma::uword row = static_cast<arma::uword>(indices[static_cast<size_t>(p)]);
-                    const double v = transform_value_(row, data[static_cast<size_t>(p)]);
-                    if (v == 0.0) continue;
-                    if (all_rows) {
-                        for (arma::uword out_col : slots) {
-                            trip_rows.push_back(row);
-                            trip_cols.push_back(out_col);
-                            trip_vals.push_back(v);
-                        }
-                    } else {
-                        // Scatter to every output slot for this source row.
-                        for (arma::uword out_row :
-                             row_to_slots[static_cast<size_t>(row)]) {
-                            for (arma::uword out_col : slots) {
-                                trip_rows.push_back(out_row);
-                                trip_cols.push_back(out_col);
-                                trip_vals.push_back(v);
-                            }
-                        }
+                backed::visit_typed(block.view(), [&](const auto*, const auto* indices, const auto* values) {
+                    for (std::int64_t p = 0; p < nnz; ++p) {
+                        emit(static_cast<arma::uword>(indices[p]), slots, static_cast<double>(values[p]));
                     }
-                }
+                });
             }
         }
 

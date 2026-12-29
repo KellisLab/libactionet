@@ -182,7 +182,7 @@ This document records **deliberate architectural and operational decisions** for
 
 - `runSVD`, `runSVD_InMemory`, `runSVD_Operator`, `reduceKernel` and `reduceKernel_Operator` throw `std::invalid_argument` when `k < 1` or a dimension is below 2 (`check_svd_request`), for both algorithms. A `k` above what the matrix allows is still clamped.
 - Block Lanczos (PI) uses a strictly scale-invariant breakdown threshold `max(eps^(3/4), 10 * sqrt(d) * eps) * sigma_scale` with pre-scaled CholeskyQR2 and column-wise DGKS + random/canonical orthogonal replacement across the full IEEE-754 float64 dynamic range (superseding IRLB's `3e-13 * min(1, b_max)`).
-- Lanczos and Halko call `cancellation_point()` before every product with the matrix, and the setup passes of reductions and corrections do so between passes. Backed solves stop after the pass they are in.
+- Lanczos and Halko call `cancellation_point()` before every product with the matrix, and the setup passes of reductions and corrections do so between passes. Backed solves stop within one block of the pass they are in (P8, 2026-12-29: the backed operators call `cancellation_point()` once per block; before, a solve stopped after its pass).
 - `perturbedSVD` throws `std::runtime_error` when its inner SVD fails.
 
 **Rationale:**
@@ -688,14 +688,15 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
   call it, and `h5ad::transform_matrix` does when the pseudocount is exactly 1. It replaces the float `fastlog`
   approximation (up to 0.3% relative error; a dense zero became about -1.65e-6).
 - `lazy_transform_blocks` runs a transform in blocks of values: on the operator's team from 2^20 values on, on the
-  calling thread below. Each value is transformed on its own, so results do not depend on the thread count. A chunk
-  whose transform throws or is cancelled is dropped from the cache.
+  calling thread below. Each value is transformed on its own, so results do not depend on the thread count. Since
+  slice C of P8 only the dense operator uses it; the sparse operator transforms in its decode pass (below).
 - No `#pragma omp simd`: compilers vectorize `log1p` only with `-ffast-math`.
 
 **Rationale:** lazy and persisted values are the same doubles, and a device `log1p` matches them. The threshold
-is above the kernels' because the products still run on teams of the block width, and libgomp ends and creates
-threads between a whole-team transform and such a product. Measurements are in `../../../context/DECISIONS.md`,
-"Lazy transforms use the exact `log1p`".
+is above the kernels' because the dense products run in BLAS, and a whole-team OpenMP region between two threaded
+BLAS calls competes with the BLAS thread pool (measured again in slice C: 30-60 ms instead of 3 ms per product of
+a 600 x 400 fixture at 48 threads with a threshold of 4,096 values). Measurements are in
+`../../../context/DECISIONS.md`, "Lazy transforms use the exact `log1p`".
 
 **Effect:** T3 for operators with `apply_log1p`, and in the last digits for `transform_matrix` at pseudocount 1.
 T0 without a transform or with row scaling only. R follow-ups are in `TODO.md`.
@@ -758,8 +759,9 @@ inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of 
 - The read helpers exist once, in `src/io/backed_h5ad/_h5_utils.hpp`: `read_1d_slice_raw`, `read_indices_slice`,
   `read_integer_1d`, `read_double_slice`, `read_double_points`, `read_2d_rows_raw`, `dataset_shape`. The transfer
   engine and the readers call them. The readers also offer reads at the stored width into a caller's buffer
-  (`read_data_native`, `read_indices_native`, `read_rows_native`) and column-selective dense reads, which the
-  operators do not use yet.
+  (`read_data_native`, `read_indices_native`, `read_rows_native`) and column-selective dense reads. The sparse
+  operator reads its blocks at the stored width since slice C (`read_block`); the dense operator does not use
+  them yet.
 - Thread safety, as documented in the headers: HDF5 calls are serialized for the process; one operator object is
   used from one thread at a time.
 
@@ -772,6 +774,77 @@ the alternatives and the measured cost are in `../../../context/DECISIONS.md`, "
 
 **Related:** `tests/test_backed_h5_layer.cpp` (lock order, nesting, release on a throw, no identifier left by a
 throwing constructor, one open per operator, moved-from and closed operators, the readers).
+
+### Backed sparse operators decode blocks and run the shared kernels
+
+**Decision:**
+
+- **Blocks.** `BackedSparseMatrixOperator` plans its blocks once, with `backed::plan_blocks`
+  (`io/backed_h5ad/block_planner.hpp`): consecutive outer slices (rows of a CSR file, columns of a CSC file), at
+  most `chunk_size` of them, ended by the nonzero target, and never above 2^31 - 1 nonzeros unless one slice has
+  more. `blocks()` returns the plan. The byte estimate of a nonzero is `backed::decode_bytes_per_nnz` with the
+  widths of the file and of the decoded block (12 for float64 with int32), not a fixed 16.
+- **Read and decode are separate steps** (`src/io/backed_h5ad/block_decode.hpp`).
+  - A read fills a `RawBlock`: `indices` and, unless only the pattern is wanted, `data`, at the widths of the file
+    (`SparseChunkReader::read_block`, one guarded section, no OpenMP). Values that are not float32, float64 or an
+    integer of 1 to 8 bytes are converted to double by HDF5.
+  - `decode_block` turns a `RawBlock` into a `backed::DecodedBlock` (`io/backed_h5ad/decoded_block.hpp`) in one
+    pass over the slices, in tasks of about 32,768 nonzeros. It has no HDF5 dependency. Per slice it checks every
+    index against the sign and the inner extent (the former messages; a negative index wins), checks that the
+    indices increase, converts them to `int32`, or `int64` when the inner extent or the block's nonzeros need it,
+    writes a block-local `indptr` of the same type, converts the values to float64 and applies
+    `lazy_transform_value`. float32 values without a transform stay float32.
+  - An array that has the same width in the file and decoded is decoded in place: the block takes over the buffer
+    of the raw block. A source that streams hands it back to the next read (`recycle_buffers`); a source that
+    keeps its blocks does not.
+- **A `DecodedBlock` owns its buffers.** It carries a canonical `SparseView` of the block (block-local `indptr`,
+  full inner dimension), its outer range and its entry range in the file. `pattern()` is the same view with
+  implicit ones. The operator streams with one block object; a resident store would keep one per block.
+- **Non-canonical blocks.** A slice whose indices do not increase is sorted (ties in stored order) and its
+  duplicates are summed in that order, before the transform, in float32 for float32 values and in float64
+  otherwise; explicit zeros stay. If duplicates were removed the block is compacted. Canonical blocks take no
+  extra pass. The decoded view always has `canonical == true`.
+- **Products.** `matmat`, `rmatmat`, `rmatmat_indicator` and `rowStats` call `spmm_block`, `group_sum_block` and
+  `sums_block` once per block, in file order: a same-format block writes its own output rows, a cross-format block
+  adds to a zeroed output that is stored by row and transposed once at the end. `X` is packed once per product
+  (`pack_rows`). The results are bitwise those of `SparseMatrixOperator` on the same matrix, for every block size
+  and thread count.
+- **`for_each_block(visitor, content)`** calls the visitor with every decoded block, in file order, on the
+  calling thread, outside any HDF5 section and OpenMP region. `BlockContent::Indices` does not read `data`. The
+  block is valid during the call only. The backed specificity scans use it: `Obs = S' H` is `spmm_block` per
+  block, the support passes read the pattern only, and `friend struct BackedSparseSpecificityWalker` is gone.
+- **Buffers.** The raw and the decoded buffers are allocated once, for the largest block, without
+  value-initialization, and reused. They hold one decoded block: a request for that block (same outer range, and
+  with values if values are asked for) reads nothing. A read or a decode that throws leaves no block. `close()`
+  frees them.
+- **Teams.** With GNU OpenMP every region of `src/io/backed_h5ad/` and of the backed sparse scans uses the
+  calling thread or the operator's whole team ("Sparse SVD runs in one thread pool"):
+  - the decode, below or above about 0.1 ms of work on one thread: 262,144 nonzeros for index checks alone,
+    65,536 with a conversion or row scaling, 10,923 with `log1p`;
+  - the kernels, with `block_execution_policy()`: the operator's policy with a parallel threshold of 131,072
+    multiply-adds per block instead of 32,768 (GNU OpenMP only; results do not depend on it);
+  - the index scan of `take_columns_dense_csr_`, below or above 32,768 entries (it was capped at 8 threads);
+  - `pack_rows` and the final transposes (`core/views_arma.hpp`).
+
+  LLVM and Intel OpenMP size these teams by the work. The dense operator is unchanged: its products run in BLAS
+  and its `log1p` pass keeps the threshold of 2^20 values.
+- **Cancellation.** Every loop over blocks calls `cancellation_point()` before each block (each slab of the
+  dense operator, each selected row of a direct column take), outside the guarded sections and the OpenMP
+  regions. The decode and the kernels poll inside their regions as before.
+
+**Rationale:** the decode allocated and zero-filled 32 bytes per nonzero for every chunk and made three serial
+passes over it, and the products ran on teams of the block width. Adding into one output block after block keeps
+the order of the additions of the in-memory kernels, so the change is T0 instead of T2. Measurements, the effect
+per tier and the known edges are in `../../../context/DECISIONS.md`, "Backed sparse products run on the shared
+kernels, block by block".
+
+**Effect:** T0 for canonical files; T2 for files with unsorted or duplicate indices. `targetChunkNnz()` changes
+for an explicit byte target and at the 256 MiB cap. R is not affected (it builds without HDF5).
+
+**Related:** `tests/test_block_decode.cpp` (widths, transforms, canonicalization, index errors, in-place
+buffers, team against one thread, cancellation), `tests/test_backed_h5_layer.cpp` (the visitor, one guarded
+section per block, the block in the buffers, closed operators), `tests/test_block_planner.cpp`;
+`docs/backed_io_chunking_api.md`.
 
 ---
 

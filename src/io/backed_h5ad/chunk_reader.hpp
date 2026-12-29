@@ -149,6 +149,15 @@ namespace actionet::detail::h5 {
         void read_chunk_native(unsigned long long start, unsigned long long count, void* data_destination,
                                void* indices_destination) const;
 
+        /// The read of one block (block_decode.hpp), in one guarded section:
+        /// ``indices[start, start + count)`` in ``indices_type()`` and,
+        /// unless ``data_destination`` is null, the same range of ``data``,
+        /// in ``data_type()`` or, with ``data_as_double``, converted by HDF5
+        /// to double. No HDF5 call for ``count == 0``. Uses no OpenMP, so it
+        /// can run on a thread of its own.
+        void read_block(unsigned long long start, unsigned long long count, void* indices_destination,
+                        void* data_destination, bool data_as_double) const;
+
     private:
         template <typename T>
         static hid_t memory_type_of() {

@@ -102,4 +102,11 @@ if (LIBACTIONET_ENABLE_HDF5)
     target_link_libraries(test_backed_h5_layer PRIVATE actionet)
     target_include_directories(test_backed_h5_layer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
     add_test(NAME backed_h5_layer COMMAND test_backed_h5_layer)
+
+    # Decode of one block of a backed sparse matrix, on raw buffers (no file).
+    # Includes a private header of src/io/backed_h5ad.
+    add_executable(test_block_decode test_block_decode.cpp)
+    target_link_libraries(test_block_decode PRIVATE actionet)
+    target_include_directories(test_block_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
+    add_test(NAME block_decode COMMAND test_block_decode)
 endif ()
