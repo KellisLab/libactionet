@@ -32,12 +32,20 @@ constexpr int64_t kLineBytes = 64;
 // row of the entry this many positions ahead.
 constexpr int64_t kEntriesAhead = 24;
 
+// The cross-format gather counts a sample of fewer entries on the calling
+// thread, and a larger one on as many threads as have this many entries each.
+constexpr int64_t kMinParallelSample = 16384;
+constexpr int64_t kMinSamplePerThread = 2048;
+
 // Where element c of output row o goes: y[o * rs + c * cs].
-struct Output {
-    double* y;
-    int64_t rs;
-    int64_t cs;
-};
+using Output = BlockOutput;
+
+// The first double at or after p that starts a cache line (p is a multiple of 8 bytes).
+inline double* line_aligned(double* p) {
+    const auto line = static_cast<std::uintptr_t>(kLineBytes);
+    const std::uintptr_t past = reinterpret_cast<std::uintptr_t>(p) % line;
+    return past == 0 ? p : p + (line - past) / sizeof(double);
+}
 
 inline void prefetch(const void* p) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -102,6 +110,10 @@ Compressed<I, Val> compressed(const SparseView& A) {
 // from cursor p while their index is below o1 into a row-major tile holding
 // output rows [o0, o1), and leaves p at the first entry it did not consume.
 // Both accumulate each output element in increasing inner index.
+//
+// For a block of a larger matrix (sparse_kernels.hpp, "Blocks"), o and q count
+// from the block's first slice: outer() reads X or the labels at the block's
+// indices, slice() at q.
 
 // Y(o, :) = sum over entries of A(o, j) X(j, :), with X packed as rows of k.
 struct DenseRhs {
@@ -306,8 +318,10 @@ void outer_gather(const A_t& A, const Rhs& rhs, const Output& out, const Executi
 
 // Chunk bounds over the inner (output) dimension, balanced on (nnz + 1) per
 // output, with nnz estimated from a deterministic sample of the outer slices.
+// A large sample is counted by the team, each thread in its own bins: the
+// counts are whole numbers, so the bounds do not depend on the thread count.
 template <class A_t>
-std::vector<int64_t> inner_bounds(const A_t& A, int64_t n_chunks) {
+std::vector<int64_t> inner_bounds(const A_t& A, int64_t n_chunks, const ExecutionPolicy& pol) {
     const int64_t n_out = A.n_inner;
     const int64_t n_q = A.n_outer;
     std::vector<int64_t> bounds(static_cast<size_t>(n_chunks) + 1, n_out);
@@ -318,31 +332,76 @@ std::vector<int64_t> inner_bounds(const A_t& A, int64_t n_chunks) {
     const int64_t n_bins = (n_out + bin_len - 1) / bin_len;
     const int64_t nnz = A.begin(n_q) - A.begin(0);
     const int64_t stride = std::max<int64_t>(1, nnz / (int64_t(1) << 18));
+    const int64_t n_sampled = (n_q + stride - 1) / stride;
+
+    // Adds the entries per bin of the sampled slices [s0, s1) to w.
+    const auto count = [&](int64_t s0, int64_t s1, double* w) {
+        for (int64_t q = s0 * stride; q < std::min(n_q, s1 * stride); q += stride) {
+            for (int64_t p = A.begin(q); p < A.end(q); ++p) {
+                const int64_t idx = A.index(p);
+                throw_if(static_cast<uint64_t>(idx) >= static_cast<uint64_t>(n_out),
+                         "sparse kernel: index ", idx, " out of range [0, ", n_out, ")");
+                w[idx / bin_len] += static_cast<double>(stride);
+            }
+        }
+    };
+
+    // Bounds from the sampled entries per bin; every output also weighs one.
+    const auto bounds_of = [&](std::vector<double>& weight) {
+        double total = 0.0;
+        for (int64_t b = 0; b < n_bins; ++b) {
+            weight[b] += static_cast<double>(std::min(bin_len, n_out - b * bin_len));
+            total += weight[b];
+        }
+        double cum = 0.0;
+        int64_t c = 1;
+        for (int64_t b = 0; b < n_bins && c < n_chunks; ++b) {
+            cum += weight[b];
+            while (c < n_chunks && cum >= total * static_cast<double>(c) / static_cast<double>(n_chunks)) {
+                bounds[c++] = std::min(n_out, (b + 1) * bin_len);
+            }
+        }
+        return bounds;
+    };
 
     std::vector<double> weight(static_cast<size_t>(n_bins), 0.0);
-    for (int64_t q = 0; q < n_q; q += stride) {
-        for (int64_t p = A.begin(q); p < A.end(q); ++p) {
-            const int64_t idx = A.index(p);
-            throw_if(static_cast<uint64_t>(idx) >= static_cast<uint64_t>(n_out),
-                     "sparse kernel: index ", idx, " out of range [0, ", n_out, ")");
-            weight[idx / bin_len] += static_cast<double>(stride);
+    const int64_t n_entries = nnz / stride;
+    const int n_threads = pol.resolved_threads();
+    const int64_t n_parts = n_entries < kMinParallelSample
+                                ? 1
+                                : std::min({n_sampled, int64_t{n_threads}, n_entries / kMinSamplePerThread});
+    if (n_parts <= 1) {
+        count(0, n_sampled, weight.data());
+        return bounds_of(weight);
+    }
+    std::unique_ptr<double[]> part(new double[static_cast<size_t>(n_parts * n_bins)]);
+    ParallelGuard guard(pol);
+    #pragma omp parallel num_threads(n_threads)
+    {
+        ParallelGuard::Worker w(guard);
+        #pragma omp for schedule(static)
+        for (int64_t t = 0; t < n_parts; ++t) {
+            w.run([&] {
+                double* mine = part.get() + t * n_bins;
+                std::fill(mine, mine + n_bins, 0.0);
+                count(n_sampled * t / n_parts, n_sampled * (t + 1) / n_parts, mine);
+            });
         }
-    }
-    double total = 0.0;
-    for (int64_t b = 0; b < n_bins; ++b) {
-        weight[b] += static_cast<double>(std::min(bin_len, n_out - b * bin_len));
-        total += weight[b];
-    }
-
-    double cum = 0.0;
-    int64_t c = 1;
-    for (int64_t b = 0; b < n_bins && c < n_chunks; ++b) {
-        cum += weight[b];
-        while (c < n_chunks && cum >= total * static_cast<double>(c) / static_cast<double>(n_chunks)) {
-            bounds[c++] = std::min(n_out, (b + 1) * bin_len);
+        #pragma omp for nowait schedule(static)
+        for (int64_t t = 0; t < n_parts; ++t) {
+            w.run([&] {
+                const int64_t b_end = n_bins * (t + 1) / n_parts;
+                for (int64_t b = n_bins * t / n_parts; b < b_end; ++b) {
+                    double sum = 0.0;
+                    for (int64_t u = 0; u < n_parts; ++u) sum += part[static_cast<size_t>(u * n_bins + b)];
+                    weight[static_cast<size_t>(b)] = sum;
+                }
+            });
         }
+        w.finish();
     }
-    return bounds;
+    guard.rethrow();
+    return bounds_of(weight);
 }
 
 // First position in [p, end) of a sorted slice whose index is >= key, given
@@ -399,12 +458,24 @@ inline void store_tile(const double* tile, int64_t len, int64_t w, const Output&
     }
 }
 
+// Reads output rows [o0, o0 + len) into a row-major tile.
+inline void load_tile(double* tile, int64_t len, int64_t w, const Output& out, int64_t o0) {
+    for (int64_t c = 0; c < w; ++c) {
+        const double* yc = out.y + o0 * out.rs + c * out.cs;
+        for (int64_t r = 0; r < len; ++r) tile[r * w + c] = yc[r * out.rs];
+    }
+}
+
+// accumulate: the tiles start from the values in the output instead of zero, so the terms of A
+// follow those of the blocks added before (sparse_kernels.hpp, "Blocks").
 template <class A_t, class Rhs>
-void inner_gather(const A_t& A, const Rhs& rhs, const Output& out, const ExecutionPolicy& pol) {
+void inner_gather(const A_t& A, const Rhs& rhs, const Output& out, bool accumulate, const ExecutionPolicy& pol) {
     const int64_t n_out = A.n_inner;
     const int64_t n_q = A.n_outer;
     const int64_t w = rhs.width();
     if (n_out == 0 || w == 0) return;
+    const int64_t nnz = A.begin(n_q) - A.begin(0);
+    if (accumulate && nnz == 0) return;
     const int64_t n_threads = pol.resolved_threads();
 
     // Width 1 uses one tile per chunk, and every chunk rescans all slices, so
@@ -414,12 +485,21 @@ void inner_gather(const A_t& A, const Rhs& rhs, const Output& out, const Executi
     // place, others in a buffer.
     const bool one_tile = (w == 1);
     const bool in_place = out.rs == w && (w == 1 || out.cs == 1);
-    const int64_t tile_len = one_tile ? n_out : std::max<int64_t>(16, kTileBytes / (8 * w));
-    const int64_t n_tiles = (n_out + tile_len - 1) / tile_len;
+    int64_t tile_len = one_tile ? n_out : std::max<int64_t>(16, kTileBytes / (8 * w));
+    int64_t n_tiles = (n_out + tile_len - 1) / tile_len;
+    if (accumulate && in_place && !one_tile) {
+        // Nothing is filled or copied, so a tile costs its entries and one pass over the
+        // cursors.  A block with few entries touches few output rows, and needs only the
+        // tiles those rows fill.
+        const int64_t n_touched = (nnz + tile_len - 1) / tile_len;
+        if (n_touched < n_tiles) {
+            n_tiles = n_touched;
+            tile_len = (n_out + n_tiles - 1) / n_tiles;
+        }
+    }
     const int64_t n_chunks =
         std::min(n_out, n_threads == 1 ? 1 : one_tile ? n_threads : std::clamp(n_tiles, n_threads, 4 * n_threads));
-    const int64_t nnz = A.begin(n_q) - A.begin(0);
-    const std::vector<int64_t> bounds = inner_bounds(A, n_chunks);
+    const std::vector<int64_t> bounds = inner_bounds(A, n_chunks, pol);
     std::unique_ptr<int64_t[]> cursors(new int64_t[static_cast<size_t>(std::max<int64_t>(1, n_chunks * n_q))]);
     chunk_cursors(A, bounds, cursors.get(), pol);
 
@@ -427,12 +507,19 @@ void inner_gather(const A_t& A, const Rhs& rhs, const Output& out, const Executi
         int64_t* cur = cursors.get() + chunk * n_q;
         const int64_t o_begin = bounds[chunk];
         const int64_t o_end = bounds[chunk + 1];
-        std::vector<double> tile(in_place ? 0 : static_cast<size_t>(std::min(tile_len, o_end - o_begin) * w));
+        // The buffer starts on a cache line boundary: a row of 8 columns is then one line, not two.
+        std::vector<double> storage(in_place ? 0 : static_cast<size_t>(std::min(tile_len, o_end - o_begin) * w) +
+                                                       kLineBytes / sizeof(double) - 1);
+        double* const tile = line_aligned(storage.data());
         for (int64_t o0 = o_begin; o0 < o_end; o0 += tile_len) {
             if (o0 != o_begin) cancellation_point();
             const int64_t o1 = std::min(o0 + tile_len, o_end);
-            double* buf = in_place ? out.y + o0 * w : tile.data();
-            std::fill(buf, buf + (o1 - o0) * w, 0.0);
+            double* buf = in_place ? out.y + o0 * w : tile;
+            if (!accumulate) {
+                std::fill(buf, buf + (o1 - o0) * w, 0.0);
+            } else if (!in_place) {
+                load_tile(buf, o1 - o0, w, out, o0);
+            }
             const double run = static_cast<double>(nnz) * static_cast<double>(o1 - o0) /
                                (static_cast<double>(n_out) * static_cast<double>(std::max<int64_t>(n_q, 1)));
             const int64_t run_ahead = static_cast<int64_t>(std::min(static_cast<double>(kRunPrefetch), run)) + 1;
@@ -458,10 +545,11 @@ void inner_gather(const A_t& A, const Rhs& rhs, const Output& out, const Executi
 // ---- Typed kernels -----------------------------------------------------------
 
 // same_format: the output rows are A's outer slices (CSR A X, CSC A^T X).
+// accumulate: A is a block whose cross-format terms are added to the output.
 template <class I, class Val>
 struct Typed {
     template <class Rhs>
-    static void run(const SparseView& A, bool same_format, const Rhs& rhs, const Output& out,
+    static void run(const SparseView& A, bool same_format, bool accumulate, const Rhs& rhs, const Output& out,
                     const ExecutionPolicy& pol) {
         const Compressed<I, Val> a = compressed<I, Val>(A);
         const int64_t work = (A.nnz + a.n_outer) * rhs.work_per_entry();
@@ -480,25 +568,26 @@ struct Typed {
         if (same_format) {
             outer_gather(a, rhs, out, team);
         } else {
-            inner_gather(a, rhs, out, team);
+            inner_gather(a, rhs, out, accumulate, team);
         }
     }
 
-    static void product(const SparseView& A, bool same_format, const double* xt, int64_t k, const Output& out,
-                        const ExecutionPolicy& pol) {
-        run(A, same_format, DenseRhs{xt, k}, out, pol);
+    static void product(const SparseView& A, bool same_format, bool accumulate, const double* xt, int64_t k,
+                        const Output& out, const ExecutionPolicy& pol) {
+        run(A, same_format, accumulate, DenseRhs{xt, k}, out, pol);
     }
 
-    static void group(const SparseView& A, bool same_format, const arma::sword* labels, int64_t n_levels, double* y,
-                      int64_t ldy, const ExecutionPolicy& pol) {
-        run(A, same_format, GroupRhs{labels, n_levels}, Output{y, 1, ldy}, pol);
+    static void group(const SparseView& A, bool same_format, bool accumulate, const arma::sword* labels,
+                      int64_t n_levels, const Output& out, const ExecutionPolicy& pol) {
+        run(A, same_format, accumulate, GroupRhs{labels, n_levels}, out, pol);
     }
 
-    static void sums(const SparseView& A, bool same_format, bool square, double* y, const ExecutionPolicy& pol) {
+    static void sums(const SparseView& A, bool same_format, bool accumulate, bool square, double* y,
+                     const ExecutionPolicy& pol) {
         if (square) {
-            run(A, same_format, SumRhs<true>{}, Output{y, 1, 0}, pol);
+            run(A, same_format, accumulate, SumRhs<true>{}, Output{y, 1, 0}, pol);
         } else {
-            run(A, same_format, SumRhs<false>{}, Output{y, 1, 0}, pol);
+            run(A, same_format, accumulate, SumRhs<false>{}, Output{y, 1, 0}, pol);
         }
     }
 };
@@ -530,31 +619,6 @@ void dispatch(const SparseView& A, F&& f) {
         case DType::I64: by_values(Tag<int64_t>{}); break;
         default: by_values(Tag<arma::uword>{}); break;
     }
-}
-
-// X as rows of k contiguous doubles: X itself when it already is (C-contiguous
-// float64, or a float64 vector with unit stride), else a packed copy.
-struct PackedRows {
-    arma::mat owned;  // k x n: column r is row r of X
-    const double* data = nullptr;
-};
-
-PackedRows pack_rows(const DenseView& X, const ExecutionPolicy& pol) {
-    PackedRows out;
-    if (X.size() == 0) return out;
-    const bool rows_contiguous = X.cols == 1 ? X.rs == 1 : (X.cs == 1 && X.rs == X.cols);
-    if (X.dtype == DType::F64 && rows_contiguous) {
-        out.data = static_cast<const double*>(X.data);
-        return out;
-    }
-    DenseView transposed = X;
-    transposed.rows = X.cols;
-    transposed.cols = X.rows;
-    transposed.rs = X.cs;
-    transposed.cs = X.rs;
-    out.owned = materialize(transposed, pol);
-    out.data = out.owned.memptr();
-    return out;
 }
 
 bool overlaps(const DenseView& X, const arma::mat& Y) {
@@ -594,7 +658,7 @@ void product(const SparseView& A, const DenseView& X, arma::mat& Y, bool transpo
         dispatch(A, [&](auto index_tag, auto value_tag) {
             using I = typename decltype(index_tag)::type;
             using V = typename decltype(value_tag)::type;
-            Typed<I, V>::product(A, same_format, xt.data, X.cols, Output{out.memptr(), 1, n_dst}, pol);
+            Typed<I, V>::product(A, same_format, false, xt.data(), X.cols, Output{out.memptr(), 1, n_dst}, pol);
         });
     }
     if (alias) Y = std::move(tmp);
@@ -609,10 +673,17 @@ arma::vec sums(const SparseView& A, bool over_cols, bool square, const Execution
         dispatch(A, [&](auto index_tag, auto value_tag) {
             using I = typename decltype(index_tag)::type;
             using V = typename decltype(value_tag)::type;
-            Typed<I, V>::sums(A, same_format, square, out.memptr(), pol);
+            Typed<I, V>::sums(A, same_format, false, square, out.memptr(), pol);
         });
     }
     return out;
+}
+
+// False when a block has nothing to write (same format) or to add (cross format) to an
+// output of the given width.
+bool block_has_work(const SparseView& A, bool same_format, int64_t width) {
+    if (width == 0) return false;
+    return same_format ? A.outer() > 0 : A.nnz > 0;
 }
 
 template <class I>
@@ -633,6 +704,23 @@ void check_indptr_ends(const SparseView& A, const char* who) {
 }
 
 } // namespace
+
+PackedRows pack_rows(const DenseView& X, const ExecutionPolicy& pol) {
+    validate(X, "pack_rows");
+    PackedRows out;
+    out.k = X.cols;
+    if (X.size() == 0) return out;
+    const bool rows_contiguous = X.cols == 1 ? X.rs == 1 : (X.cs == 1 && X.rs == X.cols);
+    if (X.dtype == DType::F64 && rows_contiguous) {
+        out.borrowed = static_cast<const double*>(X.data);
+        return out;
+    }
+    // Armadillo's memory starts on a multiple of 8 bytes, at most 7 doubles before a cache line.
+    out.owned.set_size(static_cast<arma::uword>(X.size()) + kLineBytes / sizeof(double) - 1);
+    out.offset = line_aligned(out.owned.memptr()) - out.owned.memptr();
+    materialize_into(X.t(), out.owned.memptr() + out.offset, pol);
+    return out;
+}
 
 void check_sparse_input(const SparseView& A, const char* who) {
     validate(A, who);
@@ -666,7 +754,7 @@ void spmm_rows(const SparseView& A, const arma::mat& Xt, arma::mat& Yt, const Ex
     dispatch(A, [&](auto index_tag, auto value_tag) {
         using I = typename decltype(index_tag)::type;
         using V = typename decltype(value_tag)::type;
-        Typed<I, V>::product(A, same_format, Xt.memptr(), k, Output{Yt.memptr(), k, 1}, pol);
+        Typed<I, V>::product(A, same_format, false, Xt.memptr(), k, Output{Yt.memptr(), k, 1}, pol);
     });
 }
 
@@ -700,11 +788,55 @@ arma::mat group_sum(const SparseView& A, const arma::Col<arma::sword>& labels, a
         dispatch(A, [&](auto index_tag, auto value_tag) {
             using I = typename decltype(index_tag)::type;
             using V = typename decltype(value_tag)::type;
-            Typed<I, V>::group(A, same_format, labels.memptr(), static_cast<int64_t>(n_levels), G.memptr(), n_dst,
-                               pol);
+            Typed<I, V>::group(A, same_format, false, labels.memptr(), static_cast<int64_t>(n_levels),
+                               Output{G.memptr(), 1, n_dst}, pol);
         });
     }
     return G;
+}
+
+void spmm_block(const SparseView& A, const double* xt, int64_t k, bool transpose, const BlockOutput& out,
+                const ExecutionPolicy& pol) {
+    check_sparse_input(A, "spmm_block");
+    throw_if(k < 0, "spmm_block: k must not be negative, got ", k);
+    const bool same_format = (A.fmt == SparseFormat::CSR) != transpose;
+    check_cross_format(A, same_format, "spmm_block");
+    if (!block_has_work(A, same_format, k)) return;
+    throw_if(out.y == nullptr || (A.nnz > 0 && xt == nullptr), "spmm_block: null output or X");
+    dispatch(A, [&](auto index_tag, auto value_tag) {
+        using I = typename decltype(index_tag)::type;
+        using V = typename decltype(value_tag)::type;
+        Typed<I, V>::product(A, same_format, !same_format, xt, k, out, pol);
+    });
+}
+
+void group_sum_block(const SparseView& A, const arma::sword* labels, int64_t n_levels, int axis,
+                     const BlockOutput& out, const ExecutionPolicy& pol) {
+    check_sparse_input(A, "group_sum_block");
+    throw_if(axis != 0 && axis != 1, "group_sum_block: axis must be 0 or 1, got ", axis);
+    throw_if(n_levels < 0, "group_sum_block: n_levels must not be negative, got ", n_levels);
+    const bool same_format = (A.fmt == SparseFormat::CSR) != (axis == 0);
+    check_cross_format(A, same_format, "group_sum_block");
+    if (!block_has_work(A, same_format, n_levels)) return;
+    throw_if(out.y == nullptr || (A.nnz > 0 && labels == nullptr), "group_sum_block: null output or labels");
+    dispatch(A, [&](auto index_tag, auto value_tag) {
+        using I = typename decltype(index_tag)::type;
+        using V = typename decltype(value_tag)::type;
+        Typed<I, V>::group(A, same_format, !same_format, labels, n_levels, out, pol);
+    });
+}
+
+void sums_block(const SparseView& A, bool over_cols, bool square, double* y, const ExecutionPolicy& pol) {
+    check_sparse_input(A, "sums_block");
+    const bool same_format = (A.fmt == SparseFormat::CSR) != over_cols;
+    check_cross_format(A, same_format, "sums_block");
+    if (!block_has_work(A, same_format, 1)) return;
+    throw_if(y == nullptr, "sums_block: null output");
+    dispatch(A, [&](auto index_tag, auto value_tag) {
+        using I = typename decltype(index_tag)::type;
+        using V = typename decltype(value_tag)::type;
+        Typed<I, V>::sums(A, same_format, !same_format, square, y, pol);
+    });
 }
 
 arma::vec row_sums(const SparseView& A, const ExecutionPolicy& pol) { return sums(A, false, false, pol, "row_sums"); }

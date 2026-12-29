@@ -11,6 +11,9 @@
 //     Armadillo on the float32 values widened to float64, outside T2).
 // Every kernel must also be bitwise identical for n_threads 1, 2, 7 and 16, with full teams
 // (min_parallel_work = 1) also for small matrices, and with the default rule.
+// A matrix processed in consecutive blocks of its outer slices (spmm_block, group_sum_block,
+// sums_block) must give the bits of the whole-matrix kernels for every partition into blocks,
+// for n_threads 1, 2, 8 and 48 and for column-major and row-major outputs.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_sparse_kernels
 
@@ -24,6 +27,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -394,6 +399,300 @@ void test_shapes() {
     }
 }
 
+// ---- Blocks --------------------------------------------------------------------
+//
+// A matrix processed in consecutive blocks of its outer slices must give the bits of the
+// whole-matrix kernel, for every partition, thread count and output layout.
+
+const arma::uword kBlockWidths[] = {1, 3, 8, 40};
+const int kBlockThreadCounts[] = {1, 2, 8, 48};
+long long g_block_sequences = 0;
+long long g_block_calls = 0;
+
+// Slices [q0, q1) of c as a block: indptr (copied, from 0) lives in `indptr`; indices and values
+// alias c's arrays.
+template <class I>
+SparseView block_view(const Csx<I>& c, Vals vals, size_t q0, size_t q1, std::vector<I>& indptr) {
+    const I base = c.indptr[q0];
+    indptr.resize(q1 - q0 + 1);
+    for (size_t q = q0; q <= q1; ++q) indptr[q - q0] = static_cast<I>(c.indptr[q] - base);
+    SparseView v = c.view(vals);
+    (c.fmt == SparseFormat::CSR ? v.rows : v.cols) = static_cast<int64_t>(q1 - q0);
+    v.nnz = static_cast<int64_t>(indptr.back());
+    v.indptr = indptr.data();
+    v.indices = c.indices.data() + base;
+    if (vals == Vals::F64) v.values = c.f64.data() + base;
+    if (vals == Vals::F32) v.values = c.f32.data() + base;
+    return v;
+}
+
+struct Partition {
+    std::string name;
+    std::vector<size_t> cuts;  // block b is slices [cuts[b], cuts[b + 1])
+    bool single_slices = false;
+    size_t n_blocks() const { return cuts.size() - 1; }
+};
+
+// Every slice its own block; random cut points with empty blocks at both ends and inside (a few
+// large blocks, and many small ones); one block.
+std::vector<Partition> make_partitions(size_t n_outer, uint64_t seed) {
+    std::vector<Partition> parts;
+    Partition each{"every slice", {}, true};
+    for (size_t q = 0; q <= n_outer; ++q) each.cuts.push_back(q);
+    parts.push_back(each);
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<size_t> cut(0, n_outer);
+    for (const size_t n_cuts : {size_t{5}, n_outer / 9 + 2}) {
+        Partition random{"random cuts (" + std::to_string(n_cuts) + ")", {0, 0, n_outer, n_outer}};
+        for (size_t i = 0; i < n_cuts; ++i) random.cuts.push_back(cut(rng));
+        random.cuts.push_back(random.cuts.back());
+        std::sort(random.cuts.begin(), random.cuts.end());
+        parts.push_back(random);
+    }
+    parts.push_back({"one block", {0, n_outer}});
+    return parts;
+}
+
+// Every thread count with full teams for every block (min_parallel_work = 1), and with the default
+// rule, under which blocks below 32768 multiply-adds run on the calling thread and larger ones on
+// the team.
+std::vector<ExecutionPolicy> block_policies() {
+    std::vector<ExecutionPolicy> pols;
+    for (const int t : kBlockThreadCounts) pols.push_back(threads(t));
+    for (const int t : kBlockThreadCounts) {
+        ExecutionPolicy by_work;
+        by_work.n_threads = t;
+        if (t > 1) pols.push_back(by_work);
+    }
+    return pols;
+}
+
+// A team per tiny block takes long, so partitions with many blocks skip the larger full teams,
+// and single slices, which the default rule runs on the calling thread, use it at 48 threads only.
+bool uses_policy(const Partition& part, const ExecutionPolicy& pol) {
+    if (part.n_blocks() <= 16) return true;
+    if (pol.min_parallel_work == 1) return pol.n_threads == 1 || (pol.n_threads == 2 && part.n_blocks() <= 1000);
+    return pol.n_threads == 48 || !part.single_slices;
+}
+
+std::string policy_name(const ExecutionPolicy& pol) {
+    return "n_threads=" + std::to_string(pol.n_threads) + (pol.min_parallel_work == 1 ? " (full teams)" : "");
+}
+
+// A whole-matrix result and the call that adds one block to an output of its shape.
+struct BlockCase {
+    std::string name;
+    arma::mat want;
+    bool same_format;
+    bool both_layouts;
+    // B: the block; q0: its first slice; out: row 0 of the whole output.
+    std::function<void(const SparseView& B, int64_t q0, const kn::BlockOutput& out, const ExecutionPolicy& pol)> run;
+};
+
+// Runs the blocks of a partition in order into a column-major and a row-major output.
+template <class I>
+std::string run_block_case(const Csx<I>& c, Vals vals, const BlockCase& bc, const Partition& part,
+                           const ExecutionPolicy& pol) {
+    const auto n = static_cast<int64_t>(bc.want.n_rows);
+    const auto w = static_cast<int64_t>(bc.want.n_cols);
+    std::vector<I> indptr;
+    for (const bool by_row : {false, true}) {
+        if (by_row && !bc.both_layouts) continue;
+        const int64_t rs = by_row ? w : 1;
+        const int64_t cs = by_row ? 1 : n;
+        // Same-format blocks must write every element of their rows; cross-format blocks add to zeros.
+        arma::mat Y(by_row ? bc.want.n_cols : bc.want.n_rows, by_row ? bc.want.n_rows : bc.want.n_cols,
+                    arma::fill::value(bc.same_format ? 123.0 : 0.0));
+        for (size_t b = 0; b + 1 < part.cuts.size(); ++b) {
+            const SparseView B = block_view(c, vals, part.cuts[b], part.cuts[b + 1], indptr);
+            const auto q0 = static_cast<int64_t>(part.cuts[b]);
+            bc.run(B, q0, {Y.memptr() + (bc.same_format ? q0 * rs : 0), rs, cs}, pol);
+            ++g_block_calls;
+        }
+        ++g_block_sequences;
+        if (!bitwise(by_row ? arma::mat(Y.t()) : Y, bc.want)) {
+            return bc.name + ", " + part.name + ", " + policy_name(pol) + ": " +
+                   (by_row ? "row-major" : "column-major") + " output differs from the whole matrix";
+        }
+    }
+    return "";
+}
+
+// Products in both directions, group sums on both axes (with negative labels) and the four sums
+// of one view, each as a whole-matrix reference with its block call.
+template <class I>
+std::vector<BlockCase> block_cases(const Csx<I>& c, Vals vals, uint64_t seed) {
+    const SparseView A = c.view(vals);
+    const bool csr = c.fmt == SparseFormat::CSR;
+    std::vector<BlockCase> cases;
+
+    for (const bool transpose : {false, true}) {
+        const bool same_format = csr != transpose;
+        for (const arma::uword ku : kBlockWidths) {
+            const auto k = static_cast<int64_t>(ku);
+            const auto X = std::make_shared<const arma::mat>(random_dense(transpose ? c.rows : c.cols, ku, seed + ku));
+            BlockCase bc{std::string(transpose ? "A' X" : "A X") + " k=" + std::to_string(k), {}, same_format, true,
+                         {}};
+            if (transpose) {
+                kn::spmm_t(A, *X, bc.want);
+            } else {
+                kn::spmm(A, *X, bc.want);
+            }
+            // One column is used in place, so X lives as long as its packed rows.
+            const auto xt = std::make_shared<const kn::PackedRows>(kn::pack_rows(actionet::view_of(*X)));
+            bc.run = [=](const SparseView& B, int64_t q0, const kn::BlockOutput& out, const ExecutionPolicy& pol) {
+                const double* rows = X->n_elem == 0 ? nullptr : xt->data();
+                kn::spmm_block(B, same_format ? rows : rows + q0 * k, k, transpose, out, pol);
+            };
+            cases.push_back(std::move(bc));
+        }
+    }
+
+    const arma::uword n_levels = 5;
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<int> label(-2, static_cast<int>(n_levels) - 1);
+    for (const int axis : {0, 1}) {
+        const bool same_format = csr != (axis == 0);
+        const auto labels = std::make_shared<arma::Col<arma::sword>>(axis == 0 ? c.rows : c.cols);
+        for (arma::sword& l : *labels) l = label(rng);
+        BlockCase bc{"group sums axis " + std::to_string(axis), kn::group_sum(A, *labels, n_levels, axis),
+                     same_format, true, {}};
+        bc.run = [=](const SparseView& B, int64_t q0, const kn::BlockOutput& out, const ExecutionPolicy& pol) {
+            kn::group_sum_block(B, same_format ? labels->memptr() : labels->memptr() + q0,
+                                static_cast<int64_t>(n_levels), axis, out, pol);
+        };
+        cases.push_back(std::move(bc));
+    }
+
+    for (const bool over_cols : {false, true}) {
+        for (const bool square : {false, true}) {
+            const bool same_format = csr != over_cols;
+            BlockCase bc{std::string(over_cols ? "column" : "row") + (square ? " sums of squares" : " sums"),
+                         over_cols ? (square ? kn::col_sum_sq(A) : kn::col_sums(A))
+                                   : (square ? kn::row_sum_sq(A) : kn::row_sums(A)),
+                         same_format, false, {}};
+            bc.run = [=](const SparseView& B, int64_t, const kn::BlockOutput& out, const ExecutionPolicy& pol) {
+                kn::sums_block(B, over_cols, square, out.y, pol);
+            };
+            cases.push_back(std::move(bc));
+        }
+    }
+    return cases;
+}
+
+template <class I>
+void check_blocks(const Shape& shape, const arma::sp_mat& S, const char* index_name) {
+    for (const SparseFormat fmt : {SparseFormat::CSR, SparseFormat::CSC}) {
+        const Csx<I> c = to_csx<I>(S, fmt);
+        const std::vector<Partition> parts =
+            make_partitions(fmt == SparseFormat::CSR ? c.rows : c.cols, shape.seed + 5);
+        for (const Vals vals : {Vals::F64, Vals::F32, Vals::Ones}) {
+            const std::vector<BlockCase> cases = block_cases(c, vals, shape.seed + 41);
+            std::string failure;
+            // The policy is the outer loop: libgomp takes milliseconds to change the team size.
+            for (const ExecutionPolicy& pol : block_policies()) {
+                for (const BlockCase& bc : cases) {
+                    for (const Partition& part : parts) {
+                        if (failure.empty() && uses_policy(part, pol)) failure = run_block_case(c, vals, bc, part, pol);
+                    }
+                }
+            }
+            report(failure.empty(),
+                   shape.name + " " + (fmt == SparseFormat::CSR ? "CSR" : "CSC") + " " + index_name + " " +
+                       vals_name(vals) + ": blocks give the bits of the whole matrix",
+                   failure);
+        }
+    }
+}
+
+void test_blocks() {
+    // Both index types on the first shape, one on each of the others.
+    struct Case {
+        Shape shape;
+        bool i32, i64;
+    };
+    const std::vector<Case> cases = {
+        // Below the parallel threshold at k = 1, above it as one block from k = 3; empty rows and columns.
+        {{"blocks 700x500", 700, 500, 0.05, 1301, 100, 260, 50, 130}, true, true},
+        // Three tiles of output rows at k = 40 in the CSR cross-format product; empty column tiles.
+        {{"blocks 300x7000", 300, 7000, 0.02, 1302, 0, 0, 2000, 5000}, false, true},
+        // Above the threshold for the sums as one block; a dense row and column.
+        {{"blocks 2400x1500", 2400, 1500, 0.02, 1303, 1800, 2000, 0, 0, 10, 20}, true, false},
+        {{"blocks nnz=0 50x40", 50, 40, 0.0, 1304}, true, false},
+        {{"blocks empty 0x7", 0, 7, 0.0, 1305}, false, true},
+        {{"blocks single 1x1", 1, 1, 1.0, 1306}, true, false},
+    };
+    for (const Case& c : cases) {
+        const arma::sp_mat S = make_matrix(c.shape);
+        if (c.i32) check_blocks<int32_t>(c.shape, S, "i32");
+        if (c.i64) check_blocks<int64_t>(c.shape, S, "i64");
+    }
+    std::fprintf(stderr, "block sequences compared bitwise: %lld (%lld block calls)\n", g_block_sequences,
+                 g_block_calls);
+}
+
+void test_block_inputs() {
+    const arma::sp_mat S = make_matrix({"blk", 40, 30, 0.1, 1311});
+    const Csx<int32_t> csr = to_csx<int32_t>(S, SparseFormat::CSR);
+    const SparseView A = csr.view(Vals::F64);
+    SparseView non_canonical = A;
+    non_canonical.canonical = false;
+    const arma::mat X = random_dense(30, 3, 1);
+    const arma::mat X2 = random_dense(40, 3, 2);
+    const arma::Col<arma::sword> labels(40, arma::fill::zeros);
+    arma::mat Y(40, 3), Y2(30, 3, arma::fill::zeros), want;
+    arma::vec y(40);
+
+    const kn::BlockOutput out2{Y2.memptr(), 1, 30};
+    report(throws_invalid_argument([&] { kn::spmm_block(non_canonical, X2.memptr(), 1, true, out2); }) &&
+               throws_invalid_argument([&] { kn::group_sum_block(non_canonical, labels.memptr(), 1, 0, out2); }) &&
+               throws_invalid_argument([&] { kn::sums_block(non_canonical, true, false, Y2.memptr()); }) &&
+               !throws_invalid_argument([&] { kn::sums_block(non_canonical, false, false, y.memptr()); }),
+           "blocks: cross-format products, group sums and sums need canonical input");
+    report(throws_invalid_argument([&] { kn::spmm_block(A, X.memptr(), -1, false, {Y.memptr(), 1, 40}); }) &&
+               throws_invalid_argument([&] { kn::spmm_block(A, nullptr, 3, false, {Y.memptr(), 1, 40}); }) &&
+               throws_invalid_argument([&] { kn::spmm_block(A, X.memptr(), 3, false, {nullptr, 1, 40}); }) &&
+               throws_invalid_argument([&] { kn::group_sum_block(A, labels.memptr(), 1, 2, {Y.memptr(), 1, 40}); }) &&
+               throws_invalid_argument([&] { kn::group_sum_block(A, labels.memptr(), -1, 1, {Y.memptr(), 1, 40}); }) &&
+               throws_invalid_argument([&] { kn::sums_block(A, false, false, nullptr); }),
+           "blocks: negative widths, a bad axis and null pointers throw std::invalid_argument");
+
+    // Corrupt blocks throw as corrupt matrices do: an index out of range in both directions, and
+    // an unsorted slice marked canonical in the cross-format one.
+    Csx<int32_t> hi_idx = csr;
+    hi_idx.indices[0] = 30;
+    Csx<int32_t> unsorted = csr;
+    for (size_t q = 0; q < 40; ++q) {
+        if (unsorted.indptr[q + 1] - unsorted.indptr[q] >= 2) {
+            std::swap(unsorted.indices[unsorted.indptr[q]], unsorted.indices[unsorted.indptr[q] + 1]);
+            break;
+        }
+    }
+    std::vector<int32_t> indptr;
+    const SparseView hi_block = block_view(hi_idx, Vals::F64, 0, 20, indptr);
+    std::vector<int32_t> indptr2;
+    const SparseView unsorted_block = block_view(unsorted, Vals::F64, 0, 20, indptr2);
+    report(throws_invalid_argument([&] { kn::spmm_block(hi_block, X.memptr(), 1, false, {Y.memptr(), 1, 40}); }) &&
+               throws_invalid_argument([&] { kn::spmm_block(hi_block, X2.memptr(), 1, true, {Y2.memptr(), 1, 30}); }) &&
+               throws_invalid_argument(
+                   [&] { kn::spmm_block(unsorted_block, X2.memptr(), 1, true, {Y2.memptr(), 1, 30}); }) &&
+               throws_invalid_argument([&] { kn::sums_block(hi_block, false, false, y.memptr()); }),
+           "blocks: corrupt indices and falsely-canonical unsorted slices throw std::invalid_argument");
+
+    // pack_rows: a copy by rows for a column-major X, X itself when its rows are contiguous.
+    const kn::PackedRows packed = kn::pack_rows(actionet::view_of(X));
+    const arma::mat Xt = X.t();
+    const kn::PackedRows in_place = kn::pack_rows(actionet::dense_view_c(Xt.memptr(), 30, 3));
+    const kn::PackedRows moved = kn::PackedRows(kn::pack_rows(actionet::view_of(X)));
+    kn::spmm(A, X, want);
+    kn::spmm_block(A, moved.data(), moved.k, false, {Y.memptr(), 1, 40});
+    report(packed.k == 3 && packed.borrowed == nullptr && in_place.data() == Xt.memptr() &&
+               reinterpret_cast<std::uintptr_t>(packed.data()) % 64 == 0 &&
+               std::memcmp(packed.data(), Xt.memptr(), Xt.n_elem * sizeof(double)) == 0 && bitwise(Y, want),
+           "pack_rows: rows of X as the block products read them, from a cache line boundary; X itself when it "
+           "is stored by row");
+}
+
 // ---- Inputs, aliasing, nesting and errors -----------------------------------
 
 void test_dense_inputs() {
@@ -588,6 +887,8 @@ int main() {
     std::fprintf(stderr, "Running sparse kernel tests (%u threads available)\n", actionet::get_max_threads());
 
     test_shapes();
+    test_blocks();
+    test_block_inputs();
     test_dense_inputs();
     test_errors();
     test_operators();

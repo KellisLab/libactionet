@@ -76,9 +76,8 @@ inline ExecutionPolicy capped_policy_(const ExecutionPolicy& pol, int64_t tasks)
 }
 
 template <class T>
-void materialize_into_(const DenseView& v, arma::mat& out, const ExecutionPolicy& pol) {
+void materialize_into_(const DenseView& v, double* dst, const ExecutionPolicy& pol) {
     const T* src = static_cast<const T*>(v.data);
-    double* dst = out.memptr();
     const int64_t rows = v.rows;
     const int64_t cols = v.cols;
     const int64_t rs = v.rs;
@@ -117,11 +116,11 @@ void materialize_into_(const DenseView& v, arma::mat& out, const ExecutionPolicy
 }
 } // namespace detail
 
-// Owned float64 copy of any view (any dtype and strides) in one parallel pass.
-inline arma::mat materialize(const DenseView& v, const ExecutionPolicy& pol = {}) {
+// float64 copy of any view (any dtype and strides) into out, v.rows x v.cols in column-major
+// order, in one parallel pass.
+inline void materialize_into(const DenseView& v, double* out, const ExecutionPolicy& pol = {}) {
     validate(v, "materialize");
-    arma::mat out(static_cast<arma::uword>(v.rows), static_cast<arma::uword>(v.cols), arma::fill::none);
-    if (v.size() == 0) return out;
+    if (v.size() == 0) return;
     switch (v.dtype) {
         case DType::F32: detail::materialize_into_<float>(v, out, pol); break;
         case DType::F64: detail::materialize_into_<double>(v, out, pol); break;
@@ -130,6 +129,13 @@ inline arma::mat materialize(const DenseView& v, const ExecutionPolicy& pol = {}
         case DType::U32: detail::materialize_into_<uint32_t>(v, out, pol); break;
         case DType::U64: detail::materialize_into_<uint64_t>(v, out, pol); break;
     }
+}
+
+// Owned float64 copy of any view.
+inline arma::mat materialize(const DenseView& v, const ExecutionPolicy& pol = {}) {
+    validate(v, "materialize");
+    arma::mat out(static_cast<arma::uword>(v.rows), static_cast<arma::uword>(v.cols), arma::fill::none);
+    materialize_into(v, out.memptr(), pol);
     return out;
 }
 

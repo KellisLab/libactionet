@@ -123,6 +123,16 @@ set_target_properties(actionet PROPERTIES
         POSITION_INDEPENDENT_CODE ON
 )
 
+# The inner loops of the sparse kernels are a few instructions long.  One that crosses a 64-byte
+# boundary takes two lookups per iteration in the decoded-instruction cache, and the cross-format
+# products are then 25% slower from 16 columns on (Xeon 8581C, GCC 13).  Where a loop lands
+# changes with any edit of the file, so the loops of this file start on 64-byte boundaries.
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-falign-loops=64 LIBACTIONET_HAS_ALIGN_LOOPS)
+if (LIBACTIONET_HAS_ALIGN_LOOPS)
+    set_source_files_properties(src/kernels/sparse_kernels.cpp PROPERTIES COMPILE_OPTIONS -falign-loops=64)
+endif ()
+
 ############# FUNCTIONS AND MACROS
 ## Handle R build configuration FIRST (before CONFIGURE_APPLE) to extract architecture
 if (LIBACTIONET_BUILD_R)

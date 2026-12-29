@@ -11,9 +11,17 @@
 // GB/s counts the minimum traffic: indptr, indices and values once, X read
 // once, Y written once.
 //
+// --blocks N,M,... adds the cross-format product of a backed operator: CSR A^T X
+// as one spmm_t call against N (then M, ...) equal blocks of rows through
+// spmm_block into a row-major output.  blocks_s covers pack_rows, zeroing the
+// output and the block calls; total_s adds the transpose into the n x k matrix
+// spmm_t returns; ratio is total_s / whole_s.  The output starts --out-offset
+// doubles after a cache line boundary: 0 keeps a row of 8 columns in one line,
+// 4 is the other alignment an arma::mat can have.
+//
 // Usage: bench_sparse_kernels [--threads 1,4,8,14] [--rows 200000] [--cols 30000]
 //        [--nnz 100000000] [--k 1,30,60,128] [--reps 3] [--arma-reps N (0: skip)]
-//        [--index u64|i32] [--seed 1]
+//        [--index u64|i32] [--seed 1] [--blocks 8,64] [--out-offset 0] [--skip-products]
 
 #include "core/parallel.hpp"
 #include "core/views.hpp"
@@ -50,6 +58,9 @@ struct Options {
     int arma_reps = -1;  // -1: same as reps
     std::string index = "u64";
     uint64_t seed = 1;
+    std::vector<int> blocks;     // block counts of the whole-against-blocks section
+    int out_offset = 0;          // doubles from a cache line boundary to the output of that section
+    bool skip_products = false;  // only the --blocks section
 };
 
 std::vector<int> parse_list(const char* s) {
@@ -81,10 +92,14 @@ Options parse(int argc, char** argv) {
         else if (a == "--arma-reps") { o.arma_reps = std::atoi(v); ++i; }
         else if (a == "--index") { o.index = v; ++i; }
         else if (a == "--seed") { o.seed = static_cast<uint64_t>(std::atoll(v)); ++i; }
+        else if (a == "--blocks") { o.blocks = parse_list(v); ++i; }
+        else if (a == "--out-offset") { o.out_offset = std::atoi(v) & 7; ++i; }
+        else if (a == "--skip-products") { o.skip_products = true; }
         else {
             std::fprintf(stderr,
                          "usage: %s [--threads 1,4,8,14] [--rows N] [--cols N] [--nnz N] [--k 1,30,60,128] "
-                         "[--reps N] [--arma-reps N] [--index u64|i32] [--seed N]\n",
+                         "[--reps N] [--arma-reps N] [--index u64|i32] [--seed N] [--blocks 8,64] "
+                         "[--out-offset N] [--skip-products]\n",
                          argv[0]);
             std::exit(a == "--help" ? 0 : 2);
         }
@@ -203,6 +218,69 @@ bool bitwise(const arma::mat& a, const arma::mat& b) {
            std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
 }
 
+// Rows [q0, q1) of a CSR matrix as a block: its own indptr from 0; indices and values alias A's.
+template <class I>
+struct RowBlock {
+    std::vector<I> indptr;
+    SparseView view;
+    int64_t q0 = 0;
+};
+
+template <class I>
+std::vector<RowBlock<I>> row_blocks(const SparseView& A, int n_blocks) {
+    const I* indptr = static_cast<const I*>(A.indptr);
+    std::vector<RowBlock<I>> blocks(static_cast<size_t>(n_blocks));
+    for (int b = 0; b < n_blocks; ++b) {
+        RowBlock<I>& blk = blocks[static_cast<size_t>(b)];
+        const int64_t q0 = A.rows * b / n_blocks;
+        const int64_t q1 = A.rows * (b + 1) / n_blocks;
+        const I base = indptr[q0];
+        for (int64_t q = q0; q <= q1; ++q) blk.indptr.push_back(static_cast<I>(indptr[q] - base));
+        blk.q0 = q0;
+        blk.view = A;
+        blk.view.rows = q1 - q0;
+        blk.view.nnz = static_cast<int64_t>(blk.indptr.back());
+        blk.view.indptr = blk.indptr.data();
+        blk.view.indices = static_cast<const I*>(A.indices) + base;
+        blk.view.values = static_cast<const double*>(A.values) + base;
+    }
+    return blocks;
+}
+
+// CSR A^T X: one spmm_t call against n_blocks equal blocks of rows added into a row-major output.
+template <class I>
+void bench_blocks(const SparseView& csr, const Options& opt, int n_blocks) {
+    const std::vector<RowBlock<I>> blocks = row_blocks<I>(csr, n_blocks);
+    for (const int k : opt.k) {
+        const auto ku = static_cast<arma::uword>(k);
+        const arma::mat X = random_dense(static_cast<arma::uword>(csr.rows), ku, opt.seed + 20 + ku);
+        for (const int t : opt.threads) {
+            const ExecutionPolicy pol = threads_policy(t);
+            arma::mat whole, Y;
+            const double whole_s = best_of(opt.reps, [&] { actionet::kernels::spmm_t(csr, X, whole, pol); });
+            // k x n by row, from out_offset doubles after a cache line boundary.
+            const size_t n_out = static_cast<size_t>(k) * static_cast<size_t>(csr.cols);
+            std::vector<double> storage(n_out + 16);
+            const size_t to_line = (64 - reinterpret_cast<std::uintptr_t>(storage.data()) % 64) % 64 / sizeof(double);
+            double* const yt = storage.data() + to_line + opt.out_offset;
+            double blocks_s = INFINITY;
+            const double total_s = best_of(opt.reps, [&] {
+                const auto t0 = Clock::now();
+                const actionet::kernels::PackedRows xt = actionet::kernels::pack_rows(actionet::view_of(X), pol);
+                std::fill(yt, yt + n_out, 0.0);
+                for (const RowBlock<I>& blk : blocks) {
+                    actionet::kernels::spmm_block(blk.view, xt.data() + blk.q0 * k, k, true, {yt, k, 1}, pol);
+                }
+                blocks_s = std::min(blocks_s, seconds_since(t0));
+                Y = arma::mat(yt, ku, static_cast<arma::uword>(csr.cols), false, true).t();
+            });
+            std::printf("%-8s %4d %7d %7d %9.4f %9.4f %9.4f %7.2f %5s\n", "CSR_ATX", k, t, n_blocks, whole_s, blocks_s,
+                        total_s, total_s / whole_s, bitwise(Y, whole) ? "yes" : "no");
+            std::fflush(stdout);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -247,9 +325,12 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
 
-    std::printf("%-8s %4s %7s %9s %8s %8s %9s %8s %8s %7s\n", "op", "k", "threads", "time_s", "GB/s", "%STREAM",
-                "arma_s", "speedup", "eff", "T0");
+    if (!opt.skip_products) {
+        std::printf("%-8s %4s %7s %9s %8s %8s %9s %8s %8s %7s\n", "op", "k", "threads", "time_s", "GB/s", "%STREAM",
+                    "arma_s", "speedup", "eff", "T0");
+    }
     for (const int k : opt.k) {
+        if (opt.skip_products) break;
         const auto ku = static_cast<arma::uword>(k);
         const arma::mat X_cols = random_dense(A.n_cols, ku, opt.seed + 10 + ku);
         const arma::mat X_rows = random_dense(A.n_rows, ku, opt.seed + 20 + ku);
@@ -299,6 +380,22 @@ int main(int argc, char** argv) {
                             100.0 * gbs / stream[t], arma_t, speedup, speedup / t,
                             R.is_empty() ? "-" : bitwise(Y, R) ? "yes" : "no");
                 std::fflush(stdout);
+            }
+        }
+    }
+
+    if (!opt.blocks.empty()) {
+        std::printf("# blocks: CSR A^T X, one spmm_t call against equal blocks of rows through spmm_block "
+                    "(out-offset %d)\n",
+                    opt.out_offset);
+        std::printf("%-8s %4s %7s %7s %9s %9s %9s %7s %5s\n", "op", "k", "threads", "blocks", "whole_s", "blocks_s",
+                    "total_s", "ratio", "T0");
+        for (const int n_blocks : opt.blocks) {
+            if (n_blocks < 1 || n_blocks > csr.rows) continue;
+            if (opt.index == "i32") {
+                bench_blocks<int32_t>(csr, opt, n_blocks);
+            } else {
+                bench_blocks<arma::uword>(csr, opt, n_blocks);
             }
         }
     }

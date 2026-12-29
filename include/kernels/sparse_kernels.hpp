@@ -81,6 +81,75 @@ arma::vec col_sums(const SparseView& A, const ExecutionPolicy& pol = {});
 arma::vec row_sum_sq(const SparseView& A, const ExecutionPolicy& pol = {});
 arma::vec col_sum_sq(const SparseView& A, const ExecutionPolicy& pol = {});
 
+// ---- Blocks ------------------------------------------------------------------
+//
+// The kernels above on a matrix that is processed in consecutive blocks of its outer slices
+// (rows of a CSR matrix, columns of a CSC matrix), as the backed operators read it.  A block is a
+// SparseView of those slices: A.outer() slices, indptr from 0 to the block's nnz, and the full
+// inner dimension.
+//
+//   - same format (CSR: A X, row sums, group_sum axis 1; CSC: A^T X, column sums, group_sum axis 0):
+//     a block writes its own output rows.  The output pointer addresses the block's first output
+//     row, and X or the labels, which the block's indices select, address source index 0.
+//   - cross format (CSR: A^T X, column sums, group_sum axis 0; CSC: A X, row sums, group_sum axis 1):
+//     a block adds its terms to the output.  The output pointer addresses output row 0 of the whole
+//     output, which holds the sum over the earlier blocks: the caller zeroes it before the first
+//     block.  X or the labels address the entry of the block's first slice.  Needs canonical A.
+//
+// Every output element receives the additions of the whole-matrix kernel in the same order, so
+// blocks processed in order, one call after the other, give the bits of spmm, spmm_t, group_sum
+// and the sums on the whole matrix, for every partition into blocks, thread count and output
+// layout.
+//
+// A cross-format block adds straight into an output stored by row (rs == width, and cs == 1 or
+// width == 1): the call costs the block's nonzeros, not the size of the output.  Other layouts
+// are read and written back once per block.
+//
+// The block is checked as in the kernels above.  Pointers are not: they must cover the rows
+// described here, and labels must be below n_levels (group_sum checks that; a caller of
+// group_sum_block checks its labels once per product).
+
+// Element c of output row r is y[r * rs + c * cs]: {Y.memptr() + r0, 1, n} addresses a
+// column-major n x w output from row r0, {Yt.memptr() + r0 * w, w, 1} a row-major one (the
+// w x n matrix Yt).
+struct BlockOutput {
+    double* y;
+    int64_t rs;
+    int64_t cs;
+};
+
+// X as rows of k contiguous doubles, the layout the kernels read: X itself when it already is
+// (C-contiguous float64, or a float64 vector with unit stride), else a packed copy.  Row r
+// starts at data() + r * k.  Build it once per product.
+//
+// A copy starts on a cache line boundary (Armadillo aligns to 32 bytes), so that a row of 8
+// columns is one line: the same-format gather with rows across two lines is 1.5x slower.
+struct PackedRows {
+    arma::mat owned;                   // storage of the copy; empty when X is used in place
+    int64_t offset = 0;                // the copy starts at owned.memptr() + offset
+    const double* borrowed = nullptr;  // X's buffer when it is used in place, valid while X is
+    int64_t k = 0;
+
+    const double* data() const noexcept { return borrowed != nullptr ? borrowed : owned.memptr() + offset; }
+};
+PackedRows pack_rows(const DenseView& X, const ExecutionPolicy& pol = {});
+
+// One block of spmm (transpose = false) or spmm_t (transpose = true) with a k-column X; the
+// output is (output rows) x k.  xt: rows of X packed as in PackedRows, from row 0 (same format)
+// or from the row of the block's first slice (cross format).
+void spmm_block(const SparseView& A, const double* xt, int64_t k, bool transpose, const BlockOutput& out,
+                const ExecutionPolicy& pol = {});
+
+// One block of group_sum; the output is (output rows) x n_levels.  labels: from source index 0
+// (same format) or from the block's first slice (cross format); negative labels are skipped.
+void group_sum_block(const SparseView& A, const arma::sword* labels, int64_t n_levels, int axis,
+                     const BlockOutput& out, const ExecutionPolicy& pol = {});
+
+// One block of col_sums (over_cols) or row_sums, or with square of col_sum_sq or row_sum_sq.
+// y: the block's first output element (same format) or element 0 of the whole output (cross
+// format).
+void sums_block(const SparseView& A, bool over_cols, bool square, double* y, const ExecutionPolicy& pol = {});
+
 } // namespace actionet::kernels
 
 #endif //ACTIONET_KERNELS_SPARSE_KERNELS_HPP

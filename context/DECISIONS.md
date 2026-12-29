@@ -518,6 +518,19 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
     and `col_sum_sq` equal `spmm_t` with a column of ones, and are T2 against
     `sum(S, 0)`.
   - Cross-format products (CSC `A X`, CSR `A^T X`) require canonical input.
+  - Blocks (P8, 2026-12-29): `spmm_block`, `group_sum_block` and `sums_block`
+    process a matrix in consecutive blocks of its outer slices, as the backed
+    operators read it. A same-format block writes its own output rows; a
+    cross-format block adds to the output, straight into an output stored by
+    row. Blocks in order give the bits of the whole-matrix kernel (T0) for
+    every partition, thread count and output layout.
+  - Memory and code layout (2026-12-29): the packed rows of `X` (`pack_rows`)
+    and the tile buffers start on cache line boundaries, and
+    `sparse_kernels.cpp` is compiled with `-falign-loops=64` where the compiler
+    has it. Before, a same-format product with `k = 8` was 1.5x slower when
+    Armadillo's 32-byte alignment left the rows of `X` across two lines, and
+    the cross-format products from `k = 16` on were 25% slower when the inner
+    loop crossed a 64-byte boundary, which changed with any edit of the file.
 - `MatrixOperator` gains a virtual `normal_matmat(P, Y, Z)` (default:
   `matmat`, then `rmatmat`), the seam for fused passes. `SparseMatrixOperator`
   runs on the kernels, from an `sp_mat` (aliased through `view_of`) or a
