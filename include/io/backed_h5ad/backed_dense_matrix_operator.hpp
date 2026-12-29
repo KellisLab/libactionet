@@ -90,8 +90,6 @@ namespace actionet {
             return pol;
         }
 
-        void matvec(const arma::vec& x, arma::vec& y) const override;
-        void rmatvec(const arma::vec& x, arma::vec& y) const override;
         void matmat(const arma::mat& X, arma::mat& Y) const override;
         void rmatmat(const arma::mat& X, arma::mat& Y) const override;
 

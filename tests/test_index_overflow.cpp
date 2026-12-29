@@ -1,13 +1,13 @@
 // 64-bit index arithmetic in ACTION's active-set solvers, the inline dense
-// kernels, and the IRLB workspace guard.
+// kernels, and the Lanczos workspace guard.
 //
 // The sizes involved (tens of millions of cells) cannot be allocated in a unit
-// test, so the shared helpers are checked directly and the IRLB guard is driven
+// test, so the shared helpers are checked directly and the Lanczos guard is driven
 // through an operator that only reports a shape.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_index_overflow
 
-#include "decomposition/svd_irbla.hpp"
+#include "decomposition/svd_lanczos.hpp"
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
@@ -75,8 +75,6 @@ public:
     arma::uword rows() const override { return rows_; }
     arma::uword cols() const override { return cols_; }
 
-    void matvec(const arma::vec&, arma::vec&) const override { fail(); }
-    void rmatvec(const arma::vec&, arma::vec&) const override { fail(); }
     void matmat(const arma::mat&, arma::mat&) const override { fail(); }
     void rmatmat(const arma::mat&, arma::mat&) const override { fail(); }
 
@@ -89,9 +87,9 @@ private:
     arma::uword cols_;
 };
 
-std::string irlb_failure(const ShapeOnlyOperator& op, int dim) {
+std::string lanczos_failure(const ShapeOnlyOperator& op, int dim) {
     try {
-        actionet::svdIRLB(op, dim, 1, 0, false);
+        actionet::svdLanczos(op, dim, 1, 0, false);
         return "no exception";
     } catch (const std::length_error&) {
         return "";
@@ -101,16 +99,16 @@ std::string irlb_failure(const ShapeOnlyOperator& op, int dim) {
 }
 
 // The guard runs before any workspace is allocated.
-void test_irlb_workspace_guard() {
+void test_lanczos_workspace_guard() {
     const ShapeOnlyOperator op(INT_MAX, INT_MAX);
 
     // INT_MAX x (2^30 + 7) doubles exceeds PTRDIFF_MAX bytes.
-    std::string failure = irlb_failure(op, 1 << 30);
-    report(failure.empty(), "svdIRLB rejects an unaddressable Lanczos workspace", failure);
+    std::string failure = lanczos_failure(op, 1 << 30);
+    report(failure.empty(), "svdLanczos rejects an unaddressable Lanczos workspace", failure);
 
     // dim is clamped to INT_MAX - 1 and the basis width to INT_MAX columns.
-    failure = irlb_failure(op, INT_MAX);
-    report(failure.empty(), "svdIRLB rejects an INT_MAX-wide Lanczos workspace", failure);
+    failure = lanczos_failure(op, INT_MAX);
+    report(failure.empty(), "svdLanczos rejects an INT_MAX-wide Lanczos workspace", failure);
 }
 
 } // anonymous namespace
@@ -120,7 +118,7 @@ int main() {
 
     test_active_set_iteration_cap();
     test_small_dense_offset();
-    test_irlb_workspace_guard();
+    test_lanczos_workspace_guard();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

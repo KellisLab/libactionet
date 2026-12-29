@@ -11,7 +11,7 @@
 namespace actionet::utils_internal::small_dense {
 
 // Serial inline kernels for ACTION's outer OpenMP loop over archetype levels.
-// For team-parallel iterative solver kernels (IRLB, orthogonalization), see
+// For team-parallel iterative solver kernels (Lanczos, orthogonalization), see
 // include/kernels/dense_kernels.hpp.
 //
 // BLAS dispatch overhead and threaded-BLAS coordination dominate ACTION's

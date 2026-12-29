@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <omp.h>
+
 namespace actionet {
 
 namespace {
@@ -18,29 +20,289 @@ namespace {
 // CholeskyQR2 is accurate while cond(Y) stays well below eps^(-1/2) (about 6.7e7).
 constexpr double kCholeskyQrMinRcond = 1e-7;
 
-// Y <- Y R^-1 with R upper triangular, in place.
-void right_solve_upper(arma::mat& Y, const arma::mat& R) {
+// Row tile size and parallel threshold for Engine::Team triangular solves.
+constexpr std::int64_t kSolveTileRows = 64;
+constexpr std::int64_t kMinParallelSolveWork = 131072;
+
+// Y <- Y R^-1 with R upper triangular, in place (BLAS path).
+void right_solve_upper_blas(arma::mat& Y, const arma::mat& R) {
     constexpr arma::uword int_max = static_cast<arma::uword>(std::numeric_limits<int>::max());
     if (Y.n_rows > int_max) {
         throw std::overflow_error("orthonormalize: more than INT_MAX rows");
+    }
+    if (Y.n_rows == 0 || Y.n_cols == 0) {
+        return;
     }
     cblas_dtrsm(CblasColMajor, CblasRight, CblasUpper, CblasNoTrans, CblasNonUnit,
                 static_cast<int>(Y.n_rows), static_cast<int>(Y.n_cols), 1.0,
                 R.memptr(), static_cast<int>(R.n_rows), Y.memptr(), static_cast<int>(Y.n_rows));
 }
 
-// One CholeskyQR pass. False (Y untouched) when Y'Y is not numerically positive definite
-// or R is too ill-conditioned for the second pass to repair the orthogonality.
-bool cholesky_qr_pass(arma::mat& Y, bool check_condition) {
-    arma::mat R;
-    if (!arma::chol(R, arma::mat(Y.t() * Y))) {
-        return false;
+// Pure C++ upper Cholesky R' R = G on a tiny l x l symmetric matrix G (reads upper triangle).
+bool cholesky_upper_small(const arma::mat& G, arma::mat& R) {
+    const arma::uword l = G.n_rows;
+    R.zeros(l, l);
+    for (arma::uword j = 0; j < l; ++j) {
+        double* rj = R.colptr(j);
+        for (arma::uword i = 0; i < j; ++i) {
+            const double* ri = R.colptr(i);
+            double s = G(i, j);
+            for (arma::uword k = 0; k < i; ++k) {
+                s -= ri[k] * rj[k];
+            }
+            rj[i] = s / ri[i];
+        }
+        double d = G(j, j);
+        for (arma::uword k = 0; k < j; ++k) {
+            d -= rj[k] * rj[k];
+        }
+        if (!(d > 0.0) || !std::isfinite(d)) {
+            return false;
+        }
+        rj[j] = std::sqrt(d);
     }
-    if (check_condition && !(arma::rcond(arma::trimatu(R)) >= kCholeskyQrMinRcond)) {
-        return false;
-    }
-    right_solve_upper(Y, R);
     return true;
+}
+
+// Pure C++ 1-norm reciprocal condition number of an l x l upper triangular matrix R.
+// Exact 1 / (||R||_1 * ||R^-1||_1), scaled by ||R||_1 to avoid overflow/underflow.
+double rcond_upper_small(const arma::mat& R) {
+    const arma::uword l = R.n_rows;
+    if (l != R.n_cols) {
+        throw std::invalid_argument("right_solve_triangular: R must be square");
+    }
+    if (l == 0) {
+        return 1.0;
+    }
+    double norm1 = 0.0;
+    for (arma::uword j = 0; j < l; ++j) {
+        double col_sum = 0.0;
+        for (arma::uword i = 0; i <= j; ++i) {
+            const double v = R(i, j);
+            if (!std::isfinite(v)) return 0.0;
+            col_sum += std::abs(v);
+        }
+        norm1 = std::max(norm1, col_sum);
+        if (R(j, j) == 0.0) return 0.0;
+    }
+    if (!(norm1 > 0.0) || !std::isfinite(norm1)) return 0.0;
+
+    std::vector<double> x(l);
+    double inv_norm1 = 0.0;
+    for (arma::uword j = 0; j < l; ++j) {
+        const double djj = R(j, j) / norm1;
+        if (djj == 0.0) return 0.0;
+        x[j] = 1.0 / djj;
+        if (!std::isfinite(x[j])) return 0.0;
+        double col_sum = std::abs(x[j]);
+        for (arma::uword ii = j; ii > 0; --ii) {
+            const arma::uword i = ii - 1;
+            double s = 0.0;
+            for (arma::uword k = i + 1; k <= j; ++k) {
+                s += (R(i, k) / norm1) * x[k];
+            }
+            const double dii = R(i, i) / norm1;
+            if (dii == 0.0) return 0.0;
+            x[i] = -s / dii;
+            if (!std::isfinite(x[i])) return 0.0;
+            col_sum += std::abs(x[i]);
+        }
+        inv_norm1 = std::max(inv_norm1, col_sum);
+        if (!std::isfinite(inv_norm1)) return 0.0;
+    }
+    return inv_norm1 > 0.0 ? (1.0 / inv_norm1) : 0.0;
+}
+
+// Pure C++ product of two small l x l upper triangular matrices A * B (zero BLAS calls).
+arma::mat mul_upper_small(const arma::mat& A, const arma::mat& B) {
+    const arma::uword l = A.n_rows;
+    arma::mat C(l, l, arma::fill::zeros);
+    for (arma::uword j = 0; j < l; ++j) {
+        for (arma::uword i = 0; i <= j; ++i) {
+            double s = 0.0;
+            for (arma::uword k = i; k <= j; ++k) {
+                s += A(i, k) * B(k, j);
+            }
+            C(i, j) = s;
+        }
+    }
+    return C;
+}
+
+std::int64_t work_product(std::int64_t a, std::int64_t b) {
+    if (a <= 0 || b <= 0) return 0;
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    return a > kMax / b ? kMax : a * b;
+}
+
+int resolve_solve_team(std::int64_t n_blocks, std::int64_t work, const ExecutionPolicy& pol) {
+    const std::int64_t min_work = pol.min_parallel_work > 0 ? pol.min_parallel_work : kMinParallelSolveWork;
+    if (work < min_work || n_blocks < 2) return 1;
+    const int resolved = pol.resolved_threads();
+    if (resolved <= 1) return 1;
+#if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
+    return static_cast<int>(std::min<std::int64_t>(resolved, n_blocks));
+#else
+    return resolved;
+#endif
+}
+
+// Y <- Y R^-1 in place on the OpenMP team in row tiles, without calling BLAS.
+void right_solve_upper_team(arma::mat& Y, const arma::mat& R, const ExecutionPolicy& pol) {
+    const auto rows = static_cast<std::int64_t>(Y.n_rows);
+    const auto l = static_cast<std::int64_t>(Y.n_cols);
+    if (rows == 0 || l == 0) return;
+
+    const std::int64_t n_blocks = (rows - 1) / kSolveTileRows + 1;
+    const std::int64_t tri = (l % 2 == 0) ? work_product(l / 2, l + 1) : work_product(l, (l / 2) + 1);
+    const std::int64_t work = work_product(rows, tri);
+    const int team = resolve_solve_team(n_blocks, work, pol);
+    double* y_data = Y.memptr();
+
+    const auto solve_tile = [&](std::int64_t row0, std::int64_t mr, double* tile) {
+        for (std::int64_t j = 0; j < l; ++j) {
+            std::copy_n(y_data + row0 + j * rows, mr, tile + j * kSolveTileRows);
+        }
+        for (std::int64_t j = 0; j < l; ++j) {
+            double* bj = tile + j * kSolveTileRows;
+            std::int64_t k = 0;
+            for (; k + 4 <= j; k += 4) {
+                const double* b0 = tile + k * kSolveTileRows;
+                const double* b1 = b0 + kSolveTileRows;
+                const double* b2 = b1 + kSolveTileRows;
+                const double* b3 = b2 + kSolveTileRows;
+                const double r0 = R(static_cast<arma::uword>(k), static_cast<arma::uword>(j));
+                const double r1 = R(static_cast<arma::uword>(k + 1), static_cast<arma::uword>(j));
+                const double r2 = R(static_cast<arma::uword>(k + 2), static_cast<arma::uword>(j));
+                const double r3 = R(static_cast<arma::uword>(k + 3), static_cast<arma::uword>(j));
+                #pragma omp simd
+                for (std::int64_t i = 0; i < mr; ++i) {
+                    bj[i] -= b0[i] * r0 + b1[i] * r1 + b2[i] * r2 + b3[i] * r3;
+                }
+            }
+            for (; k < j; ++k) {
+                const double* bk = tile + k * kSolveTileRows;
+                const double rk = R(static_cast<arma::uword>(k), static_cast<arma::uword>(j));
+                #pragma omp simd
+                for (std::int64_t i = 0; i < mr; ++i) {
+                    bj[i] -= bk[i] * rk;
+                }
+            }
+            const double diag = R(static_cast<arma::uword>(j), static_cast<arma::uword>(j));
+            const double inv = 1.0 / diag;
+            if (std::isfinite(inv)) {
+                #pragma omp simd
+                for (std::int64_t i = 0; i < mr; ++i) bj[i] *= inv;
+            } else {
+                #pragma omp simd
+                for (std::int64_t i = 0; i < mr; ++i) bj[i] /= diag;
+            }
+        }
+        for (std::int64_t j = 0; j < l; ++j) {
+            std::copy_n(tile + j * kSolveTileRows, mr, y_data + row0 + j * rows);
+        }
+    };
+
+    const std::size_t tile_stride = static_cast<std::size_t>(kSolveTileRows * l);
+    if (team == 1) {
+        std::vector<double> tile(tile_stride);
+        for (std::int64_t b = 0; b < n_blocks; ++b) {
+            const std::int64_t row0 = b * kSolveTileRows;
+            const std::int64_t mr = std::min(kSolveTileRows, rows - row0);
+            solve_tile(row0, mr, tile.data());
+        }
+        return;
+    }
+
+    std::vector<double> tiles(static_cast<std::size_t>(team) * tile_stride);
+    #pragma omp parallel num_threads(team)
+    {
+        double* tile = tiles.data() + static_cast<std::size_t>(omp_get_thread_num()) * tile_stride;
+        #pragma omp for schedule(static)
+        for (std::int64_t b = 0; b < n_blocks; ++b) {
+            const std::int64_t row0 = b * kSolveTileRows;
+            const std::int64_t mr = std::min(kSolveTileRows, rows - row0);
+            solve_tile(row0, mr, tile);
+        }
+    }
+}
+
+// One CholeskyQR pass on Engine::Blas. False (Y untouched) when Y'Y is not numerically
+// positive definite or R is too ill-conditioned for the second pass to repair orthogonality.
+bool cholesky_qr_pass_blas(arma::mat& Y, bool check_condition, arma::mat& R_out) {
+    if (!arma::chol(R_out, arma::mat(Y.t() * Y))) {
+        return false;
+    }
+    if (check_condition && !(arma::rcond(arma::trimatu(R_out)) >= kCholeskyQrMinRcond)) {
+        return false;
+    }
+    right_solve_upper_blas(Y, R_out);
+    return true;
+}
+
+// One CholeskyQR pass on Engine::Team (zero BLAS/LAPACK calls).
+bool cholesky_qr_pass_team(arma::mat& Y, bool check_condition, const ExecutionPolicy& pol, arma::mat& R_out) {
+    arma::mat G(Y.n_cols, Y.n_cols, arma::fill::none);
+    kernels::gram_cross(Y, Y, G.memptr(), kernels::Engine::Team, pol);
+    if (!cholesky_upper_small(G, R_out)) {
+        return false;
+    }
+    if (check_condition && !(rcond_upper_small(R_out) >= kCholeskyQrMinRcond)) {
+        return false;
+    }
+    right_solve_upper_team(Y, R_out, pol);
+    return true;
+}
+
+// Complete any zeroed dependent columns of Y (identified by R_gs(j, j) == 0) with deterministic
+// unit vectors orthogonal to all other columns of Y. Leaves Y * R_gs unchanged since row j of
+// R_gs is zero whenever column j of Y was zeroed by gram_schmidt.
+void complete_zero_columns_team(arma::mat& Y, const arma::mat& R_gs, const ExecutionPolicy& pol) {
+    const arma::uword m = Y.n_rows;
+    const arma::uword l = Y.n_cols;
+    const auto n_rows = static_cast<std::int64_t>(m);
+    arma::vec v(m);
+    arma::vec t(l);
+    arma::uword row_cursor = 0;
+
+    for (arma::uword j = 0; j < l; ++j) {
+        if (R_gs(j, j) != 0.0) continue;
+
+        arma::uword best_row = row_cursor;
+        double best_proj = std::numeric_limits<double>::infinity();
+        for (arma::uword step = 0; step < m; ++step) {
+            const arma::uword r = (row_cursor + step) % m;
+            double p = 0.0;
+            for (arma::uword c = 0; c < l; ++c) {
+                const double yc = Y(r, c);
+                p += yc * yc;
+            }
+            if (p < best_proj) {
+                best_proj = p;
+                best_row = r;
+                if (p <= 0.5) break;
+            }
+        }
+        row_cursor = (best_row + 1) % m;
+
+        v.zeros();
+        v(best_row) = 1.0;
+        double norm = 1.0;
+        for (int pass = 0; pass < 3; ++pass) {
+            const double prev = norm;
+            norm = kernels::project_out(Y, v.memptr(), t.memptr(), 0.0, nullptr, kernels::Engine::Team, pol);
+            if (pass >= 1 && norm > 0.5 * prev) break;
+        }
+        if (!(norm > 0.0)) {
+            throw std::runtime_error("orthonormalize: failed to complete orthonormal basis");
+        }
+        const double inv_norm = 1.0 / norm;
+        if (std::isfinite(inv_norm)) {
+            kernels::scaled_copy(v.memptr(), n_rows, inv_norm, Y.colptr(j), kernels::Engine::Team, pol);
+        } else {
+            for (arma::uword i = 0; i < m; ++i) Y(i, j) = v(i) / norm;
+        }
+    }
 }
 
 // Elementwise division without multiplying by 1.0 / scale (which overflows for subnormal scale).
@@ -55,15 +317,35 @@ arma::mat divide_by_scale(const arma::mat& A, double scale) {
 
 } // namespace
 
-bool right_solve_triangular(arma::mat& Z, const arma::mat& R) {
-    if (!(arma::rcond(arma::trimatu(R)) >= kCholeskyQrMinRcond)) {
+bool right_solve_triangular(arma::mat& Z, const arma::mat& R, kernels::Engine engine, const ExecutionPolicy& pol) {
+    if (R.n_rows != R.n_cols) {
+        throw std::invalid_argument("right_solve_triangular: R must be square");
+    }
+    if (Z.n_cols != R.n_rows) {
+        throw std::invalid_argument("right_solve_triangular: Z.n_cols must match R.n_rows");
+    }
+    if (Z.n_cols == 0) {
+        return true;
+    }
+    if (engine == kernels::Engine::Blas) {
+        if (!(arma::rcond(arma::trimatu(R)) >= kCholeskyQrMinRcond)) {
+            return false;
+        }
+        right_solve_upper_blas(Z, R);
+        return true;
+    }
+    if (!(rcond_upper_small(R) >= kCholeskyQrMinRcond)) {
         return false;
     }
-    right_solve_upper(Z, R);
+    right_solve_upper_team(Z, R, pol);
     return true;
 }
 
-bool orthonormalize(arma::mat& Y) {
+bool right_solve_triangular(arma::mat& Z, const arma::mat& R) {
+    return right_solve_triangular(Z, R, kernels::Engine::Blas, {});
+}
+
+bool orthonormalize(arma::mat& Y, kernels::Engine engine, const ExecutionPolicy& pol, arma::mat* R_out) {
     if (Y.n_cols > Y.n_rows) {
         throw std::invalid_argument("orthonormalize: more columns than rows");
     }
@@ -71,23 +353,58 @@ bool orthonormalize(arma::mat& Y) {
         throw std::runtime_error("orthonormalize: input contains NaN or Inf");
     }
     if (Y.n_cols == 0) {
-        return false;
-    }
-    if (cholesky_qr_pass(Y, true) && cholesky_qr_pass(Y, false)) {
+        if (R_out != nullptr) R_out->set_size(0, 0);
         return false;
     }
 
-    arma::mat Q, R;
-    if (!arma::qr_econ(Q, R, Y)) {
-        throw std::runtime_error("orthonormalize: QR factorization failed");
-    }
-    for (arma::uword i = 0; i < Q.n_cols; ++i) {
-        if (R(i, i) < 0.0) {
-            Q.col(i) *= -1.0;
+    if (engine == kernels::Engine::Blas) {
+        arma::mat R1, R2;
+        const bool pass1_ok = cholesky_qr_pass_blas(Y, true, R1);
+        if (pass1_ok && cholesky_qr_pass_blas(Y, false, R2)) {
+            if (R_out != nullptr) {
+                *R_out = arma::trimatu(R2 * R1);
+            }
+            return false;
         }
+
+        arma::mat Q, R_qr;
+        if (!arma::qr_econ(Q, R_qr, Y)) {
+            throw std::runtime_error("orthonormalize: QR factorization failed");
+        }
+        for (arma::uword i = 0; i < Q.n_cols; ++i) {
+            if (R_qr(i, i) < 0.0) {
+                Q.col(i) *= -1.0;
+                if (R_out != nullptr) {
+                    R_qr.row(i) *= -1.0;
+                }
+            }
+        }
+        Y = std::move(Q);
+        if (R_out != nullptr) {
+            *R_out = pass1_ok ? arma::mat(arma::trimatu(R_qr * R1)) : arma::mat(arma::trimatu(R_qr));
+        }
+        return true;
     }
-    Y = std::move(Q);
+
+    arma::mat R1, R2;
+    const bool pass1_ok = cholesky_qr_pass_team(Y, true, pol, R1);
+    if (pass1_ok && cholesky_qr_pass_team(Y, false, pol, R2)) {
+        if (R_out != nullptr) {
+            *R_out = mul_upper_small(R2, R1);
+        }
+        return false;
+    }
+
+    arma::mat R_gs = gram_schmidt(Y, pol);
+    complete_zero_columns_team(Y, R_gs, pol);
+    if (R_out != nullptr) {
+        *R_out = pass1_ok ? mul_upper_small(R_gs, R1) : std::move(R_gs);
+    }
     return true;
+}
+
+bool orthonormalize(arma::mat& Y) {
+    return orthonormalize(Y, kernels::Engine::Blas, {}, nullptr);
 }
 
 namespace {
@@ -463,103 +780,6 @@ bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V, con
     V.set_size(n_u, n_u);
     s.set_size(n_u);
     for (arma::uword j = 0; j < n_u; ++j) {
-        const arma::uword from = order[j];
-        s(j) = scale * std::abs(d[from]);
-        U.col(j) = P.col(from);
-        if (d[from] < 0.0) {
-            V.col(j) = -Q.col(from);
-        } else {
-            V.col(j) = Q.col(from);
-        }
-    }
-    return true;
-}
-
-bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& s, arma::mat& V,
-                 const ExecutionPolicy& pol) {
-    if (B.n_rows != B.n_cols || B.is_empty() || kept >= B.n_cols) {
-        throw std::invalid_argument("svd_lanczos: the matrix must be square with more than `kept` columns");
-    }
-    const auto n = static_cast<std::int64_t>(B.n_cols);
-    const auto k = static_cast<std::int64_t>(kept);
-
-    // d: diagonal, e: superdiagonal, z: the entries of column k above the diagonal.
-    std::vector<double> d(B.n_cols), e(B.n_cols, 0.0), z(kept);
-    double scale = 0.0;
-    bool finite = true;
-    const auto read = [&](std::int64_t i, std::int64_t j) {
-        const double x = B(static_cast<arma::uword>(i), static_cast<arma::uword>(j));
-        finite = finite && std::isfinite(x);
-        scale = std::max(scale, std::abs(x));
-        return x;
-    };
-    for (std::int64_t j = 0; j < n; ++j) d[static_cast<std::size_t>(j)] = read(j, j);
-    for (std::int64_t j = 0; j < k; ++j) z[static_cast<std::size_t>(j)] = read(j, k);
-    for (std::int64_t j = k; j + 1 < n; ++j) e[static_cast<std::size_t>(j)] = read(j, j + 1);
-    if (!finite) return false;
-    if (scale > 0.0) {
-        for (auto* values : {&d, &e, &z}) {
-            for (double& x : *values) x /= scale;
-        }
-    }
-
-    // Rotations of rows are collected for U, rotations of columns for V.
-    std::vector<kernels::Rotation> left, right;
-    const auto expected = static_cast<std::size_t>(2 * n * n);
-    left.reserve(expected);
-    right.reserve(expected);
-
-    // Move column k's entries down into its last one, z[k - 1] = B(k - 1, k). Each step leaves an
-    // entry below the diagonal, which is chased up and out at the top.
-    for (std::int64_t i = 0; i + 1 < k; ++i) {
-        const auto ui = static_cast<std::size_t>(i);
-        if (z[ui] == 0.0) continue;
-        const Givens down(z[ui + 1], -z[ui]);
-        left.push_back({i, down.c, down.s});
-        z[ui + 1] = down.r;
-        double below = -down.s * d[ui];
-        d[ui] *= down.c;
-        e[ui] = down.s * d[ui + 1];
-        d[ui + 1] *= down.c;
-        for (std::int64_t j = i; below != 0.0; --j) {
-            const auto uj = static_cast<std::size_t>(j);
-            const Givens col(d[uj + 1], -below);
-            right.push_back({j, col.c, col.s});
-            d[uj + 1] = col.r;
-            const double diagonal = col.c * d[uj] + col.s * e[uj];
-            e[uj] = col.c * e[uj] - col.s * d[uj];
-            d[uj] = diagonal;
-            if (j == 0) break;
-            const double above = -col.s * e[uj - 1];
-            e[uj - 1] *= col.c;
-            const Givens row(e[uj], -above);
-            left.push_back({j - 1, row.c, row.s});
-            e[uj] = row.r;
-            below = -row.s * d[uj - 1];
-            d[uj - 1] *= row.c;
-            const double super = row.c * e[uj - 1] + row.s * d[uj];
-            d[uj] = row.c * d[uj] - row.s * e[uj - 1];
-            e[uj - 1] = super;
-        }
-    }
-    if (k > 0) e[static_cast<std::size_t>(k - 1)] = z[static_cast<std::size_t>(k - 1)];
-
-    if (!svd_bidiagonal_(d, e, left, right)) {
-        return false;
-    }
-
-    arma::mat P(B.n_rows, B.n_cols, arma::fill::eye), Q(B.n_rows, B.n_cols, arma::fill::eye);
-    kernels::rotate_columns(left, P, pol);
-    kernels::rotate_columns(right, Q, pol);
-
-    std::vector<arma::uword> order(B.n_cols);
-    std::iota(order.begin(), order.end(), arma::uword{0});
-    std::stable_sort(order.begin(), order.end(),
-                     [&](arma::uword a, arma::uword b) { return std::abs(d[a]) > std::abs(d[b]); });
-    U.set_size(B.n_rows, B.n_cols);
-    V.set_size(B.n_rows, B.n_cols);
-    s.set_size(B.n_cols);
-    for (arma::uword j = 0; j < B.n_cols; ++j) {
         const arma::uword from = order[j];
         s(j) = scale * std::abs(d[from]);
         U.col(j) = P.col(from);

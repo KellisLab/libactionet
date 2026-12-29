@@ -198,50 +198,6 @@ namespace actionet {
     }
 
     // S = X (obs x var), operator shape: rows = n_obs_, cols = n_var_.
-    // matvec: y = S * x, where x is (n_var,), y is (n_obs,) — S is cells x genes.
-    // Iterate over obs-chunks of X, each chunk is (obs_count x n_var); y_chunk = chunk * x.
-    void BackedDenseMatrixOperator::matvec(const arma::vec& x, arma::vec& y) const {
-        if (x.n_elem != n_var_) {
-            throw std::runtime_error("BackedDenseMatrixOperator::matvec dimension mismatch");
-        }
-
-        y.set_size(n_obs_);
-        arma::mat slab;
-
-        for (arma::uword obs_start = 0; obs_start < n_obs_; obs_start += effective_chunk_size_) {
-            const arma::uword obs_end = std::min(n_obs_, obs_start + effective_chunk_size_);
-            const arma::uword obs_count = obs_end - obs_start;
-
-            read_slab_(obs_start, obs_count, slab);
-            apply_transforms_(obs_start, slab);
-
-            // y_chunk = slab * x  =>  (obs_count x n_var) * (n_var,) = (obs_count,)
-            y.subvec(obs_start, obs_end - 1) = slab * x;
-        }
-    }
-
-    // rmatvec: y = S' * x, where x is (n_obs,), y is (n_var,).
-    // Iterate over obs-chunks; accumulate slab.t() * x_chunk into y.
-    void BackedDenseMatrixOperator::rmatvec(const arma::vec& x, arma::vec& y) const {
-        if (x.n_elem != n_obs_) {
-            throw std::runtime_error("BackedDenseMatrixOperator::rmatvec dimension mismatch");
-        }
-
-        y.zeros(n_var_);
-        arma::mat slab;
-
-        for (arma::uword obs_start = 0; obs_start < n_obs_; obs_start += effective_chunk_size_) {
-            const arma::uword obs_end = std::min(n_obs_, obs_start + effective_chunk_size_);
-            const arma::uword obs_count = obs_end - obs_start;
-
-            read_slab_(obs_start, obs_count, slab);
-            apply_transforms_(obs_start, slab);
-
-            // y += slab.t() * x_chunk  =>  (n_var x obs_count) * (obs_count,) = (n_var,)
-            y += slab.t() * x.subvec(obs_start, obs_end - 1);
-        }
-    }
-
     // matmat: Y = S * X, where X is (n_var, k), Y is (n_obs, k).
     void BackedDenseMatrixOperator::matmat(const arma::mat& X, arma::mat& Y) const {
         if (X.n_rows != n_var_) {

@@ -14,8 +14,8 @@
 
 // SVD algorithm options.
 namespace actionet {
-    constexpr int ALG_IRLB   = 0;
-    constexpr int ALG_HALKO  = 1;
+    constexpr int ALG_LANCZOS = 0;
+    constexpr int ALG_HALKO   = 1;
 }
 
 // Exported
@@ -23,8 +23,8 @@ namespace actionet {
 
     /// @brief Solver diagnostics of a truncated SVD.
     struct SVDDiagnostics {
-        bool converged = true;      ///< False when IRLB stopped at its iteration limit.
-        int n_restarts = 0;         ///< IRLB restarts (0 for Halko).
+        bool converged = true;      ///< False when Lanczos stopped at its iteration limit.
+        int n_restarts = 0;         ///< Lanczos restarts (0 for Halko).
         std::int64_t n_matvec = 0;  ///< Products with A or A', counted per vector.
     };
 
@@ -66,29 +66,29 @@ namespace actionet {
     /// @param k Number of singular vectors/values, at least 1; clamped to what the matrix allows.
     /// @param max_it Maximum iterations (0 = auto).
     /// @param seed Random seed.
-    /// @param algorithm SVD algorithm code. Must be ALG_IRLB or ALG_HALKO.
+    /// @param algorithm SVD algorithm code. Must be ALG_LANCZOS or ALG_HALKO.
     /// @param verbose Print progress messages.
     ///
     /// @return Structured SVD result {U (m×k), sigma (k), V (n×k)} with solver diagnostics.
     /// @throws std::invalid_argument for an invalid request (check_svd_request).
     template <typename T>
-    SVDResult runSVD_InMemory(const T& A, int k, int max_it = 0, int seed = 0, int algorithm = ALG_IRLB,
+    SVDResult runSVD_InMemory(const T& A, int k, int max_it = 0, int seed = 0, int algorithm = ALG_LANCZOS,
                               bool verbose = true);
 
     /// @brief Field-returning form of runSVD_InMemory, kept for the R wrappers.
     ///
     /// @return Field containing {U, sigma, V}.
     template <typename T>
-    arma::field<arma::mat> runSVD(const T& A, int k, int max_it = 0, int seed = 0, int algorithm = ALG_IRLB, bool verbose = true);
+    arma::field<arma::mat> runSVD(const T& A, int k, int max_it = 0, int seed = 0, int algorithm = ALG_LANCZOS, bool verbose = true);
 
     /// @brief Compute truncated SVD with a matrix operator and explicit algorithm.
     ///
     /// Dispatches to the selected operator overload. Backed operators do not
-    /// have a hidden fast path: ALG_IRLB calls the MatrixOperator IRLB
+    /// have a hidden fast path: ALG_LANCZOS calls the MatrixOperator Lanczos
     /// implementation directly, and ALG_HALKO calls Halko.
     ///
     /// @note Default is @c ALG_HALKO — this differs from the in-memory
-    /// @c runSVD default (@c ALG_IRLB).  Halko is preferred for backed
+    /// @c runSVD default (@c ALG_LANCZOS).  Halko is preferred for backed
     /// operators because its matvec count is fixed at @c 2*(iters+1) passes,
     /// giving a predictable NNZ-proportional I/O cost model.  See
     /// @c context/DECISIONS.md.
@@ -98,7 +98,7 @@ namespace actionet {
     ///                  the matrix allows.
     /// @param max_it    Maximum iterations (0 = auto).
     /// @param seed      Random seed.
-    /// @param algorithm SVD algorithm code. Must be ALG_IRLB or ALG_HALKO.
+    /// @param algorithm SVD algorithm code. Must be ALG_LANCZOS or ALG_HALKO.
     /// @param verbose   Print progress messages if true.
     ///
     /// @return Structured SVD result {U (m×k), sigma (k), V (n×k)}.

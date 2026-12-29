@@ -1,6 +1,6 @@
 // Singular value decomposition (SVD) algorithms
 #include "decomposition/svd_main.hpp"
-#include "decomposition/svd_irbla.hpp"
+#include "decomposition/svd_lanczos.hpp"
 #include "decomposition/svd_halko.hpp"
 #include "utils_internal/utils_decomp.hpp"
 #include <sstream>
@@ -15,7 +15,7 @@ namespace actionet {
             switch (algorithm) {
                 case ALG_HALKO:
                     return 5;
-                case ALG_IRLB:
+                case ALG_LANCZOS:
                     return 1000;
                 default:
                     return 1000;
@@ -25,11 +25,11 @@ namespace actionet {
         // Enforce the header contract that ``algorithm`` is one of the two
         // supported codes.  Retired algorithm ids (Feng=2, PRIMME=3) or any
         // other unknown code should surface as an error rather than silently
-        // falling through to IRLB.
+        // falling through to Lanczos.
         [[noreturn]] void throw_unknown_svd_algorithm(int algorithm, const char* label) {
             std::ostringstream oss;
             oss << label << ": unsupported SVD algorithm id " << algorithm
-                << "; valid ids are ALG_IRLB (" << ALG_IRLB << ") and ALG_HALKO ("
+                << "; valid ids are ALG_LANCZOS (" << ALG_LANCZOS << ") and ALG_HALKO ("
                 << ALG_HALKO << ").";
             throw std::invalid_argument(oss.str());
         }
@@ -60,8 +60,8 @@ namespace actionet {
         switch (algorithm) {
             case ALG_HALKO:
                 return svdHalko(A, k, max_it, seed, verbose);
-            case ALG_IRLB:
-                return svdIRLB(A, k, max_it, seed, verbose);
+            case ALG_LANCZOS:
+                return svdLanczos(A, k, max_it, seed, verbose);
             default:
                 throw_unknown_svd_algorithm(algorithm, "runSVD");
         }
@@ -91,8 +91,8 @@ namespace actionet {
         switch (algorithm) {
             case ALG_HALKO:
                 return svdHalko(op, k, max_it, seed, verbose);
-            case ALG_IRLB:
-                return svdIRLB(op, k, max_it, seed, verbose);
+            case ALG_LANCZOS:
+                return svdLanczos(op, k, max_it, seed, verbose);
             default:
                 throw_unknown_svd_algorithm(algorithm, "runSVD_Operator");
         }

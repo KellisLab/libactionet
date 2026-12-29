@@ -101,8 +101,6 @@ namespace actionet {
             return pol;
         }
 
-        void matvec(const arma::vec& x, arma::vec& y) const override;
-        void rmatvec(const arma::vec& x, arma::vec& y) const override;
         void matmat(const arma::mat& X, arma::mat& Y) const override;
         void rmatmat(const arma::mat& X, arma::mat& Y) const override;
         /// One pass over the file, whatever the number of factors and levels.
@@ -180,25 +178,15 @@ namespace actionet {
         }
         void close_handles_();
 
-        // Private CSR/CSC kernels.
+        // Private CSR/CSC block kernels.
         //
         // Naming reflects true semantics of the operator's public interface
         // (S is n_obs × n_var):
-        //   * ``matvec_*_impl_``  : y = S  * x  (x n_var-length -> y n_obs-length)
-        //   * ``rmatvec_*_impl_`` : y = S' * x  (x n_obs-length -> y n_var-length)
-        //
-        // For CSR storage, rmatvec is the natural row-wise walk (each row of
-        // S accumulates into y[col] with weight x[row]).  For CSC storage,
-        // rmatvec is the natural column-wise walk (each column of S is dotted
-        // with x to yield y[col]).  matvec is the other direction in each
-        // case.
-        void matvec_csr_impl_(const arma::vec& x, arma::vec& y) const;
-        void rmatvec_csr_impl_(const arma::vec& x, arma::vec& y) const;
+        //   * ``matmat_*_impl_``  : Y = S  * X  (X (n_var × q) -> Y (n_obs × q))
+        //   * ``rmatmat_*_impl_`` : Y = S' * X  (X (n_obs × q) -> Y (n_var × q))
         void matmat_csr_impl_(const arma::mat& X, arma::mat& Y) const;
         void rmatmat_csr_impl_(const arma::mat& X, arma::mat& Y) const;
 
-        void matvec_csc_impl_(const arma::vec& x, arma::vec& y) const;
-        void rmatvec_csc_impl_(const arma::vec& x, arma::vec& y) const;
         void matmat_csc_impl_(const arma::mat& X, arma::mat& Y) const;
         void rmatmat_csc_impl_(const arma::mat& X, arma::mat& Y) const;
 

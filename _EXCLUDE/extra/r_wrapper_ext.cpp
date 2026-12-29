@@ -380,8 +380,8 @@ Rcpp::List compute_AA_coreset(arma::sp_mat &S, int m = 0) {
 //'
 //' @examples
 //' S = logcounts(sce)
-//' irlba.out = irlba::irlba(S, nv = 50)
-//' red.out = SVD2ACTIONred_full(S, irlba.out$u, as.matrix(irlba.out$d), irlba.out$v)
+//' svd.out = runSVD(S, k = 50)
+//' red.out = SVD2ACTIONred_full(S, svd.out$u, as.matrix(svd.out$d), svd.out$v)
 //' Sr = red.out$S_r
 Rcpp::List SVD2ACTIONred(arma::sp_mat &S, arma::mat u, arma::vec d, arma::mat v) {
     if (1 < d.n_cols)
@@ -459,8 +459,8 @@ Rcpp::List SVD2ACTIONred_full(arma::mat &S, arma::mat u, arma::vec d, arma::mat 
 //'
 //' @examples
 //' S = logcounts(sce)
-//' irlba.out = irlba::prcomp_irlba(S, n = 50, retx = TRUE, center = T)
-//' red.out = PCA2ACTIONred_full(S, irlba.out$x, irlba.out$rotation, as.matrix(irlba.out$sdev))
+//' pca.out = prcomp(t(as.matrix(S)), rank. = 50, center = TRUE)
+//' red.out = PCA2ACTIONred_full(S, pca.out$x, pca.out$rotation, as.matrix(pca.out$sdev))
 //' Sr = red.out$S_r
 Rcpp::List PCA2ACTIONred(arma::sp_mat &S, arma::mat x, arma::vec sdev, arma::mat rotation) {
     arma::field<arma::mat> SVD_results(3);

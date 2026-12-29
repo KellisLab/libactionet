@@ -163,7 +163,7 @@ namespace {
         return Z;
     }
 
-    // A x, on the operator's engine so sparse solves do not wake BLAS before IRLB.
+    // A x, on the operator's engine so sparse solves do not wake BLAS before Lanczos.
     arma::vec times_(const arma::mat& A, const arma::vec& x,
                      actionet::kernels::Engine engine,
                      const actionet::ExecutionPolicy& pol) {
@@ -321,10 +321,8 @@ namespace actionet {
 
         stdout_printf("\tSolving for the corrected reduction ... ");
         FLUSH;
-        // Removing batch directions tends to leave components k and k + 1 close; two spare
-        // components then roughly halve IRLB's iterations. Halko oversamples by itself.
         const arma::uword k = reduction.sigma.n_elem;
-        const int k_solve = static_cast<int>(k) + (svd_alg == ALG_IRLB ? 2 : 0);
+        const int k_solve = static_cast<int>(k);
         const RightFilteredOperator corrected(S, out.A, C);
         SVDResult svd = runSVD_Operator(corrected, k_solve, max_it, seed, svd_alg, false);
         stdout_printf("done\n");

@@ -46,9 +46,24 @@ void gemv_add(const ColumnMajor& A, const double* x, double* y, const ExecutionP
 // y = A' x
 void gemv_t(const ColumnMajor& A, const double* x, double* y, const ExecutionPolicy& pol = {});
 
-// Y = A W for a small A.cols x W.cols matrix W.  Y is A.rows x W.cols.
+// G = X' * Y (X.cols x Y.cols, column-major with leading dimension X.cols). Requires X.rows == Y.rows.
+void gram_cross(const ColumnMajor& X, const ColumnMajor& Y, double* G, Engine engine = Engine::Team,
+                const ExecutionPolicy& pol = {});
+
+// Y = beta * Y + alpha * A * W for a small A.cols x W.cols matrix W.  Y is A.rows x W.cols.
+// When beta == 0.0, Y is overwritten without reading its prior values (NaN-safe).
+void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, double alpha, double beta,
+                Engine engine = Engine::Team, const ExecutionPolicy& pol = {});
+
+// Y = A * W for a small A.cols x W.cols matrix W.  Y is A.rows x W.cols.
 void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, Engine engine = Engine::Team,
                 const ExecutionPolicy& pol = {});
+
+// Overwrite Q(:, 0 : transform.n_cols - 1) in place with Q(:, 0 : active_cols - 1) * transform
+// without allocating a full Q.n_rows x transform.n_cols copy.
+// Requires transform.n_rows == active_cols and transform.n_cols <= active_cols <= Q.n_cols.
+void compact_columns(arma::mat& Q, arma::uword active_cols, const arma::mat& transform,
+                     Engine engine = Engine::Team, const ExecutionPolicy& pol = {});
 
 // Euclidean norm of the n values of x.
 double norm2(const double* x, std::int64_t n, Engine engine = Engine::Team, const ExecutionPolicy& pol = {});

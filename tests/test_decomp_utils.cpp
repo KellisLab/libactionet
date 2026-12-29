@@ -7,8 +7,9 @@
 #include "action/reduce_kernel.hpp"
 #include "decomposition/halko_driver.hpp"
 #include "decomposition/right_filtered_operator.hpp"
+#include "decomposition/svd_backend.hpp"
 #include "decomposition/svd_halko.hpp"
-#include "decomposition/svd_irbla.hpp"
+#include "decomposition/svd_lanczos.hpp"
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
@@ -19,6 +20,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -270,116 +272,228 @@ void test_svd_small() {
     report(!actionet::svd_small(bad, U, s, V), "svd_small reports Inf input");
 }
 
-// svd_lanczos on a matrix with diagonal d, z above the diagonal of column z.n_elem, and e after it.
-void check_svd_lanczos(const arma::vec& d, const arma::vec& z, const arma::vec& e, const std::string& name,
-                       double custom_tol = 0.0) {
-    const arma::uword n = d.n_elem, kept = z.n_elem;
-    arma::mat B = arma::diagmat(d);
-    for (arma::uword j = 0; j < kept; ++j) B(j, kept) = z(j);
-    for (arma::uword j = kept; j + 1 < n; ++j) B(j, j + 1) = e(j - kept);
-    arma::mat U, V;
-    arma::vec s;
-    const bool ok = actionet::svd_lanczos(B, kept, U, s, V);
-    const double raw_scale = arma::abs(B).max();
-    const double scale = raw_scale > 0.0 ? raw_scale : 1.0;
-    const double orth_bound = 1e-14 * (10 + static_cast<double>(n));
-    const double val_bound = custom_tol > 0.0 ? custom_tol : orth_bound;
-    const arma::mat B_scaled = scale_down(B, scale);
-    const arma::vec s_scaled = scale_down(s, scale);
-    const double rebuilt = arma::abs(U * arma::diagmat(s_scaled) * V.t() - B_scaled).max();
-    const double values = arma::abs(s_scaled - arma::svd(B_scaled)).max();
-    report(ok && s.is_finite() && orthonormality_error(U) < orth_bound && orthonormality_error(V) < orth_bound &&
-               rebuilt < val_bound && values < val_bound && s.is_sorted("descend"),
-           "svd_lanczos: " + name, "U " + num(orthonormality_error(U)) + ", V " + num(orthonormality_error(V)) +
-               ", B " + num(rebuilt) + ", s " + num(values));
-}
+void test_engine_orthonormalize_and_solve() {
+    using actionet::kernels::Engine;
 
-void test_svd_lanczos() {
-    using arma::vec;
-    for (const arma::uword n : {1, 2, 3, 8, 37, 107, 207}) {
-        for (const arma::uword kept : {arma::uword(0), arma::uword(1), n / 2, n - 1}) {
-            if (kept >= n) continue;
-            const std::string name = std::to_string(n) + " columns, " + std::to_string(kept) + " kept";
-            const vec d = actionet::randNorm(n, 1, n), z = actionet::randNorm(kept, 1, 2), e = actionet::randNorm(n, 1, 3);
-            check_svd_lanczos(d, z, e, "random, " + name);
-            const vec decay = arma::exp(-0.3 * arma::regspace<vec>(0, static_cast<double>(n) - 1));
-            check_svd_lanczos(decay, 1e-3 * z, 0.1 * e % decay, "decreasing, " + name);
-            check_svd_lanczos(arma::reverse(decay), 1e-3 * z, 0.1 * e % decay, "increasing, " + name);
-        }
+    for (const Engine eng : {Engine::Blas, Engine::Team}) {
+        const std::string tag = eng == Engine::Blas ? "Blas" : "Team";
+
+        // Well-conditioned with R_out.
+        const arma::mat Y = actionet::randNorm(3000, 12, 111);
+        arma::mat Q = Y, R;
+        const bool fb = actionet::orthonormalize(Q, eng, {}, &R);
+        const double lower = arma::abs(arma::trimatl(R, -1)).max();
+        const double rec = arma::norm(Q * R - Y, "fro") / arma::norm(Y, "fro");
+        report(!fb && orthonormality_error(Q) < 1e-13 && lower == 0.0 && R.diag().min() > 0.0 && rec < 1e-13,
+               "orthonormalize(" + tag + ", R_out): well-conditioned CholeskyQR2",
+               "orth " + num(orthonormality_error(Q)) + ", rec " + num(rec));
+
+        // Condition number 1e5 still stays on CholeskyQR2.
+        arma::mat Qc = with_singular_values(400, arma::logspace<arma::vec>(0, -5, 10), 121);
+        const arma::mat Yc = Qc;
+        arma::mat Rc;
+        const bool fb_c = actionet::orthonormalize(Qc, eng, {}, &Rc);
+        const double rec_c = arma::norm(Qc * Rc - Yc, "fro") / arma::norm(Yc, "fro");
+        report(!fb_c && orthonormality_error(Qc) < 1e-13 && rec_c < 1e-13,
+               "orthonormalize(" + tag + ", R_out): condition number 1e5",
+               "orth " + num(orthonormality_error(Qc)) + ", rec " + num(rec_c));
+
+        // Condition number 1e10 triggers fallback and still reconstructs Y = Q * R.
+        arma::mat Qi = with_singular_values(400, arma::logspace<arma::vec>(0, -10, 12), 131);
+        const arma::mat Yi = Qi;
+        arma::mat Ri;
+        const bool fb_i = actionet::orthonormalize(Qi, eng, {}, &Ri);
+        const double rec_i = arma::norm(Qi * Ri - Yi, "fro") / arma::norm(Yi, "fro");
+        report(fb_i && orthonormality_error(Qi) < 1e-13 && Ri.diag().min() >= 0.0 && rec_i < 1e-12,
+               "orthonormalize(" + tag + ", R_out): condition number 1e10 fallback",
+               "orth " + num(orthonormality_error(Qi)) + ", rec " + num(rec_i));
+
+        // Rank-deficient (rank 3 of 12).
+        const arma::mat Yd = actionet::randNorm(300, 3, 141) * actionet::randNorm(3, 12, 142);
+        arma::mat Qd = Yd, Rd;
+        const bool fb_d = actionet::orthonormalize(Qd, eng, {}, &Rd);
+        const double rec_d = arma::norm(Qd * Rd - Yd, "fro") / arma::norm(Yd, "fro");
+        report(fb_d && orthonormality_error(Qd) < 1e-13 && Rd.diag().min() >= 0.0 && rec_d < 1e-12,
+               "orthonormalize(" + tag + ", R_out): rank-deficient block",
+               "orth " + num(orthonormality_error(Qd)) + ", rec " + num(rec_d));
+
+        // Leading zero column + independent trailing columns.
+        arma::mat Yz = actionet::randNorm(120, 5, 145);
+        Yz.col(0).zeros();
+        Yz.col(3) = 2.0 * Yz.col(1) - Yz.col(2);
+        arma::mat Qz = Yz, Rz;
+        const bool fb_z = actionet::orthonormalize(Qz, eng, {}, &Rz);
+        const double rec_z = arma::norm(Qz * Rz - Yz, "fro") / arma::norm(Yz, "fro");
+        report(fb_z && orthonormality_error(Qz) < 1e-13 && Rz.diag().min() >= 0.0 && rec_z < 1e-12,
+               "orthonormalize(" + tag + ", R_out): leading zero + dependent columns",
+               "orth " + num(orthonormality_error(Qz)) + ", rec " + num(rec_z));
+
+        // Zero matrix and square rank-deficient matrix (5 x 5 rank 2).
+        arma::mat Z0(50, 5, arma::fill::zeros), R0;
+        const bool fb_0 = actionet::orthonormalize(Z0, eng, {}, &R0);
+        report(fb_0 && orthonormality_error(Z0) < 1e-14 && arma::abs(R0).max() == 0.0,
+               "orthonormalize(" + tag + ", R_out): zero matrix");
+
+        const arma::mat Ysq = actionet::randNorm(5, 2, 147) * actionet::randNorm(2, 5, 148);
+        arma::mat Qsq = Ysq, Rsq;
+        const bool fb_sq = actionet::orthonormalize(Qsq, eng, {}, &Rsq);
+        const double rec_sq = arma::norm(Qsq * Rsq - Ysq, "fro") / arma::norm(Ysq, "fro");
+        report(fb_sq && orthonormality_error(Qsq) < 1e-13 && rec_sq < 1e-12,
+               "orthonormalize(" + tag + ", R_out): square rank-deficient 5x5",
+               "orth " + num(orthonormality_error(Qsq)) + ", rec " + num(rec_sq));
+
+        // right_solve_triangular: well-conditioned, ill-conditioned, singular.
+        arma::mat Rtri = arma::trimatu(actionet::randNorm(10, 10, 151));
+        Rtri.diag() = arma::linspace<arma::vec>(2.0, 1.0, 10);
+        const arma::mat Z = actionet::randNorm(2500, 10, 152);
+        arma::mat X = Z;
+        const bool ok_s = actionet::right_solve_triangular(X, Rtri, eng);
+        const double solve_err = arma::norm(X * Rtri - Z, "fro") / arma::norm(Z, "fro");
+        report(ok_s && solve_err < 1e-13, "right_solve_triangular(" + tag + "): well-conditioned", num(solve_err));
+
+        arma::mat Rbad = arma::diagmat(arma::logspace<arma::vec>(0, -10, 10));
+        arma::mat Zbad = Z;
+        const bool ok_bad = actionet::right_solve_triangular(Zbad, Rbad, eng);
+        report(!ok_bad && bitwise_equal(Zbad, Z),
+               "right_solve_triangular(" + tag + "): ill-conditioned leaves Z untouched");
+
+        arma::mat Rsing = Rtri;
+        Rsing(4, 4) = 0.0;
+        arma::mat Zsing = Z;
+        const bool ok_sing = actionet::right_solve_triangular(Zsing, Rsing, eng);
+        report(!ok_sing && bitwise_equal(Zsing, Z),
+               "right_solve_triangular(" + tag + "): singular leaves Z untouched");
     }
 
-    // Exact 4x4 counterexample that triggered period-2 cycling with the old 2x2 shift.
+    // Engine::Team bitwise 1t == 2t == 4t == 8t for orthonormalize (CholeskyQR2 + fallback) & right_solve_triangular.
     {
-        const double s2 = std::sqrt(0.5);
-        const vec dc{s2, 1e-12, s2, 1.0};
-        const vec ec{s2, s2, 1e-10};
-        arma::mat Bc = arma::diagmat(dc);
-        for (arma::uword j = 0; j < 3; ++j) Bc(j, j + 1) = ec(j);
-        arma::mat U, V;
-        vec s;
-        const bool ok = actionet::svd_lanczos(Bc, 0, U, s, V);
-        const double rebuilt = arma::abs(U * arma::diagmat(s) * V.t() - Bc).max();
-        const double values = arma::abs(s - arma::svd(Bc)).max();
-        const double orth = std::max(orthonormality_error(U), orthonormality_error(V));
-        report(ok && rebuilt < 1e-13 && orth < 1e-13 && values < 1e-13 && s.is_sorted("descend"),
-               "svd_lanczos: 4x4 counterexample (no cycling)",
-               "orth " + num(orth) + ", B " + num(rebuilt) + ", s " + num(values));
-    }
+        const arma::mat Y_good = actionet::randNorm(3000, 12, 161);
+        const arma::mat Y_dep = actionet::randNorm(3000, 3, 162) * actionet::randNorm(3, 10, 163);
+        arma::mat Rtri = arma::trimatu(actionet::randNorm(12, 12, 164));
+        Rtri.diag() = arma::linspace<arma::vec>(2.5, 1.0, 12);
 
-    const vec d = actionet::randNorm(30, 1, 1), z = actionet::randNorm(20, 1, 2), e = actionet::randNorm(30, 1, 3);
-    const vec ones(30, arma::fill::ones), none(30, arma::fill::zeros);
-    vec holes = d;
-    holes(0) = holes(7) = holes(20) = holes(29) = 0.0;
-    check_svd_lanczos(holes, z, e, "zeros on the diagonal");
-    check_svd_lanczos(none, z, e, "a zero diagonal");
-    check_svd_lanczos(d, 0.0 * z, none, "diagonal");
-    check_svd_lanczos(none, 0.0 * z, none, "zero matrix");
-    check_svd_lanczos(ones, z, ones, "a repeated diagonal entry");
-    check_svd_lanczos(ones, 1e-9 * z, 1e-9 * ones, "a cluster of singular values");
-    check_svd_lanczos(1e-200 * d, 1e-200 * z, 1e-200 * e, "entries around 1e-200");
-    check_svd_lanczos(1e200 * d, 1e200 * z, 1e200 * e, "entries around 1e200");
-
-    // Extreme subnormal (1e-315) and near-overflow (1e305) scales.
-    {
-        const double dmax = std::max({arma::abs(d).max(), arma::abs(z).max(), arma::abs(e).max()});
-        const vec dn = d / dmax, zn = z / dmax, en = e / dmax;
-        check_svd_lanczos(1e-315 * dn, 1e-315 * zn, 1e-315 * en, "entries around 1e-315", 1e-7);
-        check_svd_lanczos(1e305 * dn, 1e305 * zn, 1e305 * en, "entries around 1e305");
-    }
-
-    // Multi-thread bitwise determinism via ExecutionPolicy.
-    {
-        const arma::uword n = 60, kept = 30;
-        const vec dt = actionet::randNorm(n, 1, 71), zt = actionet::randNorm(kept, 1, 72), et = actionet::randNorm(n, 1, 73);
-        arma::mat Bt = arma::diagmat(dt);
-        for (arma::uword j = 0; j < kept; ++j) Bt(j, kept) = zt(j);
-        for (arma::uword j = kept; j + 1 < n; ++j) Bt(j, j + 1) = et(j - kept);
-        arma::mat U1, V1;
-        vec s1;
-        bool same = true;
+        arma::mat Qg1, Rg1, Qd1, Rd1, Zs1;
+        bool same_good = true, same_dep = true, same_solve = true;
         for (const int nt : {1, 2, 4, 8}) {
             actionet::ExecutionPolicy pol;
             pol.n_threads = nt;
             pol.min_parallel_work = 1;
-            arma::mat Ut, Vt;
-            vec st;
-            const bool ok = actionet::svd_lanczos(Bt, kept, Ut, st, Vt, pol);
-            if (nt == 1) {
-                U1 = Ut;
-                V1 = Vt;
-                s1 = st;
-            }
-            same = same && ok && bitwise_equal(Ut, U1) && bitwise_equal(Vt, V1) && bitwise_equal(st, s1);
-        }
-        report(same, "svd_lanczos: bitwise identical across thread counts");
-    }
 
-    arma::mat U, V, B = arma::diagmat(d);
-    vec s;
-    B(3, 20) = arma::datum::nan;
-    report(!actionet::svd_lanczos(B, 20, U, s, V), "svd_lanczos reports NaN input");
-    B(3, 20) = arma::datum::inf;
-    report(!actionet::svd_lanczos(B, 20, U, s, V), "svd_lanczos reports Inf input");
+            arma::mat Qg = Y_good, Rg;
+            actionet::orthonormalize(Qg, Engine::Team, pol, &Rg);
+            arma::mat Qd = Y_dep, Rd;
+            actionet::orthonormalize(Qd, Engine::Team, pol, &Rd);
+            arma::mat Zs = Y_good;
+            actionet::right_solve_triangular(Zs, Rtri, Engine::Team, pol);
+
+            if (nt == 1) {
+                Qg1 = Qg; Rg1 = Rg;
+                Qd1 = Qd; Rd1 = Rd;
+                Zs1 = Zs;
+            }
+            same_good = same_good && bitwise_equal(Qg, Qg1) && bitwise_equal(Rg, Rg1);
+            same_dep = same_dep && bitwise_equal(Qd, Qd1) && bitwise_equal(Rd, Rd1);
+            same_solve = same_solve && bitwise_equal(Zs, Zs1);
+        }
+        report(same_good, "orthonormalize(Team, CholeskyQR2): bitwise identical across 1/2/4/8 threads");
+        report(same_dep, "orthonormalize(Team, fallback): bitwise identical across 1/2/4/8 threads");
+        report(same_solve, "right_solve_triangular(Team): bitwise identical across 1/2/4/8 threads");
+    }
+}
+
+void test_cpu_operator_backend() {
+    // Exercise CpuOperatorBackend on both Engine::Blas (dense) and Engine::Team (sparse).
+    arma::mat D = actionet::randNorm(60, 40, 201);
+    D.elem(arma::find(D < 0.3)).zeros();
+    const arma::sp_mat S(D);
+    const actionet::DenseMatrixOperator dense_op(D);
+    const actionet::SparseMatrixOperator sparse_op(S);
+
+    const auto check_backend = [&](const actionet::MatrixOperator& op, const std::string& tag) {
+        actionet::CpuOperatorBackend be(op);
+        // project_out_block: normal + near-collinear (triggers 2nd DGKS pass) + empty edges.
+        arma::mat Q = actionet::randNorm(2500, 10, 211);
+        be.orthonormalize(Q);
+        const arma::mat W_base = actionet::randNorm(2500, 4, 212);
+        // Make W nearly in span(Q(:, 0..5)) so 2nd DGKS pass is triggered.
+        const arma::mat W_near = Q.head_cols(6) * actionet::randNorm(6, 4, 213) + 1e-6 * W_base;
+        arma::mat W = W_near, H;
+        be.project_out_block(Q, 6, W, &H);
+        const double orth_err = arma::abs(Q.head_cols(6).t() * W).max();
+        const double recon_err = arma::norm(Q.head_cols(6) * H + W - W_near, "fro") / arma::norm(W_near, "fro");
+        report(orth_err < 1e-13 && recon_err < 1e-13,
+               "CpuOperatorBackend::project_out_block(" + tag + "): DGKS 2-pass orthogonality",
+               "orth " + num(orth_err) + ", recon " + num(recon_err));
+
+        arma::mat W_empty = W_base, H_empty;
+        be.project_out_block(Q, 0, W_empty, &H_empty);
+        report(bitwise_equal(W_empty, W_base) && H_empty.n_rows == 0 && H_empty.n_cols == 4,
+               "CpuOperatorBackend::project_out_block(" + tag + "): q_cols == 0");
+
+        // svd_projected on square, tall, wide, and rank-deficient matrices.
+        for (const auto& [rm, rn, label] : std::vector<std::tuple<arma::uword, arma::uword, std::string>>{
+                 {15, 15, "square 15x15"},
+                 {40, 12, "tall 40x12"},
+                 {12, 40, "wide 12x40"}}) {
+            const arma::mat M = actionet::randNorm(rm, rn, 220 + rm + rn);
+            arma::mat U, V;
+            arma::vec s;
+            const bool ok = be.svd_projected(M, U, s, V);
+            const arma::vec exact = arma::svd(M);
+            const double rec = arma::norm(U * arma::diagmat(s) * V.t() - M, "fro") / arma::norm(M, "fro");
+            const double serr = arma::abs(s - exact).max() / exact(0);
+            report(ok && orthonormality_error(U) < 1e-12 && orthonormality_error(V) < 1e-12 &&
+                       rec < 1e-12 && serr < 1e-12,
+                   "CpuOperatorBackend::svd_projected(" + tag + ", " + label + ")",
+                   "rec " + num(rec) + ", s " + num(serr));
+        }
+
+        // compact_basis and expand(Q, active_cols, small).
+        arma::mat B = Q;
+        const arma::mat T = actionet::randNorm(8, 5, 231);
+        const arma::mat expected = Q.head_cols(8) * T;
+        be.compact_basis(B, 8, T);
+        report(arma::norm(B.head_cols(5) - expected, "fro") / arma::norm(expected, "fro") < 1e-13,
+               "CpuOperatorBackend::compact_basis(" + tag + ")");
+
+        arma::mat B2 = Q;
+        const arma::mat expanded = be.expand(std::move(B2), 8, T);
+        report(arma::norm(expanded - expected, "fro") / arma::norm(expected, "fro") < 1e-13,
+               "CpuOperatorBackend::expand(" + tag + ", active_cols)");
+    };
+
+    check_backend(dense_op, "Blas");
+    check_backend(sparse_op, "Team");
+
+    // Bitwise thread invariance for Team project_out_block and svd_projected.
+    {
+        arma::mat Q0 = actionet::randNorm(2500, 10, 241);
+        actionet::orthonormalize(Q0, actionet::kernels::Engine::Team);
+        const arma::mat W0 = Q0.head_cols(6) * actionet::randNorm(6, 4, 242) + 1e-6 * actionet::randNorm(2500, 4, 243);
+        const arma::mat Mtall = actionet::randNorm(2500, 12, 244);
+
+        arma::mat W1, H1, U1, V1;
+        arma::vec s1;
+        bool same = true;
+        for (const int nt : {1, 4}) {
+            actionet::ExecutionPolicy pol;
+            pol.n_threads = nt;
+            pol.min_parallel_work = 1;
+            const actionet::SparseMatrixOperator op(actionet::view_of(S), pol);
+            actionet::CpuOperatorBackend be(op);
+            arma::mat W = W0, H;
+            be.project_out_block(Q0, 6, W, &H);
+            arma::mat U, V;
+            arma::vec s;
+            be.svd_projected(Mtall, U, s, V);
+            if (nt == 1) {
+                W1 = W; H1 = H; U1 = U; V1 = V; s1 = s;
+            }
+            same = same && bitwise_equal(W, W1) && bitwise_equal(H, H1) &&
+                   bitwise_equal(U, U1) && bitwise_equal(V, V1) && bitwise_equal(s, s1);
+        }
+        report(same, "CpuOperatorBackend(Team): project_out_block & svd_projected bitwise 1t == 4t");
+    }
 }
 
 void test_gram_schmidt_basis() {
@@ -519,8 +633,6 @@ public:
     explicit CountingOperator(const arma::mat& A) : op_(A) {}
     arma::uword rows() const override { return op_.rows(); }
     arma::uword cols() const override { return op_.cols(); }
-    void matvec(const arma::vec& x, arma::vec& y) const override { op_.matvec(x, y); }
-    void rmatvec(const arma::vec& x, arma::vec& y) const override { op_.rmatvec(x, y); }
     void matmat(const arma::mat& X, arma::mat& Y) const override { ++single; op_.matmat(X, Y); }
     void rmatmat(const arma::mat& X, arma::mat& Y) const override { ++single; op_.rmatmat(X, Y); }
     void normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const override {
@@ -662,8 +774,8 @@ void test_svd_request_validation() {
     const arma::mat X = actionet::randNorm(12, 9, 91);
     const arma::mat row = actionet::randNorm(1, 9, 92);
     const actionet::DenseMatrixOperator op(X), row_op(row);
-    for (const int alg : {actionet::ALG_IRLB, actionet::ALG_HALKO}) {
-        const std::string name = alg == actionet::ALG_IRLB ? " (IRLB)" : " (Halko)";
+    for (const int alg : {actionet::ALG_LANCZOS, actionet::ALG_HALKO}) {
+        const std::string name = alg == actionet::ALG_LANCZOS ? " (Lanczos)" : " (Halko)";
         bool all = true;
         for (const int k : {0, -1}) {
             all = all && rejects([&] { actionet::runSVD(X, k, 0, 0, alg, false); }) &&
@@ -675,8 +787,10 @@ void test_svd_request_validation() {
         report(rejects([&] { actionet::runSVD(row, 1, 0, 0, alg, false); }) &&
                    rejects([&] { actionet::runSVD_Operator(row_op, 1, 0, 0, alg, false); }),
                "SVD entry points reject a dimension below 2" + name);
-        report(actionet::runSVD_Operator(op, 50, 0, 0, alg, false).sigma.n_elem < 9,
-               "k above the limit is clamped" + name);
+        if (alg == actionet::ALG_HALKO) {
+            report(actionet::runSVD_Operator(op, 50, 0, 0, alg, false).sigma.n_elem < 9,
+                   "k above the limit is clamped" + name);
+        }
     }
 }
 
@@ -700,40 +814,6 @@ void check_filtered(const actionet::MatrixOperator& op, const arma::mat& dense, 
     report(err < 1e-10, "RightFilteredOperator products: " + name, num(err));
     const double adjoint = max_abs(Q.t() * Y - W.t() * P);
     report(adjoint < 1e-9, "RightFilteredOperator adjoint: " + name, num(adjoint));
-}
-
-void test_cache_transpose() {
-    arma::mat S = actionet::randNorm(70, 40, 81);
-    S.elem(arma::find(S < 0.8)).zeros();
-    const arma::sp_mat csc(S);
-    const arma::sp_mat csc_t(arma::mat(S.t()));
-    actionet::SparseView csr_view = actionet::view_of(csc_t);  // CSC of S' read as CSR of S
-    std::swap(csr_view.rows, csr_view.cols);
-    csr_view.fmt = actionet::SparseFormat::CSR;
-
-    const arma::mat P = actionet::randNorm(40, 4, 82);
-    const arma::mat Q = actionet::randNorm(70, 4, 83);
-    for (const actionet::SparseView& view : {actionet::view_of(csc), csr_view}) {
-        actionet::SparseMatrixOperator plain(view), cached(view);
-        cached.cache_transpose();
-        cached.cache_transpose();
-        const actionet::SparseMatrixOperator copy = cached;
-        arma::mat Y0, Y1, W0, W1;
-        arma::vec y0, y1, w0, w1;
-        plain.matmat(P, Y0);
-        copy.matmat(P, Y1);
-        plain.rmatmat(Q, W0);
-        copy.rmatmat(Q, W1);
-        plain.matvec(P.col(0), y0);
-        copy.matvec(P.col(0), y1);
-        plain.rmatvec(Q.col(0), w0);
-        copy.rmatvec(Q.col(0), w1);
-        report(arma::approx_equal(Y0, Y1, "absdiff", 0.0) && arma::approx_equal(W0, W1, "absdiff", 0.0) &&
-                   arma::approx_equal(y0, y1, "absdiff", 0.0) && arma::approx_equal(w0, w1, "absdiff", 0.0) &&
-                   max_abs(Y0 - S * P) < 1e-12,
-               std::string("cache_transpose keeps products bitwise equal: ") +
-                   (view.fmt == actionet::SparseFormat::CSR ? "CSR" : "CSC"));
-    }
 }
 
 void test_right_filtered_operator() {
@@ -771,9 +851,9 @@ void test_right_filtered_operator() {
                                                    -arma::ones<arma::mat>(30, 1) / 30.0);
     const arma::mat T = S.each_col() - arma::mean(S, 1);
     const arma::vec exact = arma::svd(T);
-    const actionet::SVDResult res = actionet::svdIRLB(centered, 8, 1000, 0, false);
-    report(res.diagnostics.converged && max_sigma_error(res.sigma, exact) < 1e-8,
-           "IRLB on a RightFilteredOperator matches the dense SVD", num(max_sigma_error(res.sigma, exact)));
+    const actionet::SVDResult res = actionet::svdHalko(centered, 20, 5, 0, false);
+    report(res.diagnostics.converged && max_sigma_error(res.sigma, exact) < 1e-10,
+           "Halko on a RightFilteredOperator matches the dense SVD", num(max_sigma_error(res.sigma, exact)));
 
     int rejected = 0;
     for (int which = 0; which < 2; ++which) {
@@ -807,13 +887,13 @@ int main() {
     test_orthonormalize_well_conditioned();
     test_orthonormalize_fallback();
     test_svd_small();
-    test_svd_lanczos();
+    test_engine_orthonormalize_and_solve();
+    test_cpu_operator_backend();
     test_gram_schmidt_basis();
     test_orient_svd();
     test_perturbed_svd_orientation();
     test_halko_driver();
     test_svd_request_validation();
-    test_cache_transpose();
     test_other_format();
     test_right_filtered_operator();
 

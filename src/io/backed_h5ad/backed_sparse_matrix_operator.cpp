@@ -394,30 +394,6 @@ namespace actionet {
         return std::max<arma::uword>(start + 1, end);
     }
 
-    void BackedSparseMatrixOperator::matvec(const arma::vec& x, arma::vec& y) const {
-        // S is n_obs × n_var.  matvec: y = S * x  (x n_var-length, y n_obs-length).
-        if (x.n_elem != n_var_) {
-            throw std::runtime_error("BackedSparseMatrixOperator::matvec dimension mismatch");
-        }
-        if (is_csr_) {
-            matvec_csr_impl_(x, y);
-        } else {
-            matvec_csc_impl_(x, y);
-        }
-    }
-
-    void BackedSparseMatrixOperator::rmatvec(const arma::vec& x, arma::vec& y) const {
-        // S is n_obs × n_var.  rmatvec: y = S' * x  (x n_obs-length, y n_var-length).
-        if (x.n_elem != n_obs_) {
-            throw std::runtime_error("BackedSparseMatrixOperator::rmatvec dimension mismatch");
-        }
-        if (is_csr_) {
-            rmatvec_csr_impl_(x, y);
-        } else {
-            rmatvec_csc_impl_(x, y);
-        }
-    }
-
     void BackedSparseMatrixOperator::matmat(const arma::mat& X, arma::mat& Y) const {
         // S is n_obs × n_var.  matmat: Y = S * X  (X (n_var × q) -> Y (n_obs × q)).
         if (X.n_rows != n_var_) {
@@ -512,69 +488,11 @@ namespace actionet {
     //   for r in [0, n_obs):
     //     for p in [indptr[r], indptr[r+1]):
     //       c = indices[p]; v = data[p]
-    //       ...update y with (r, c, v)...
+    //       ...update Y with (r, c, v)...
     //
     // Two useful accumulations fall out:
-    //   * y[r] += v * x[c]    → y = S * x   (matvec)
-    //   * y[c] += v * x[r]    → y = S' * x  (rmatvec)
-    //
-    // ``rmatvec_csr_impl_`` is therefore the storage-native walk; matvec on
-    // CSR requires per-row accumulation into a scalar before writing y[r].
-
-    void BackedSparseMatrixOperator::rmatvec_csr_impl_(const arma::vec& x, arma::vec& y) const {
-        y.zeros(n_var_);
-
-        for (arma::uword row_start = 0; row_start < n_obs_;) {
-            const arma::uword row_end = next_block_end_(row_start, n_obs_);
-            const unsigned long long nnz_start = indptr_[row_start];
-            const unsigned long long nnz_end = indptr_[row_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csr_(row_start, row_end, nnz_start);
-
-            for (arma::uword r = row_start; r < row_end; ++r) {
-                const unsigned long long local_start = indptr_[r] - nnz_start;
-                const unsigned long long local_end = indptr_[r + 1] - nnz_start;
-                const double xval = x(r);
-                for (unsigned long long p = local_start; p < local_end; ++p) {
-                    const arma::uword col = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                    y(col) += (*data)[static_cast<size_t>(p)] * xval;
-                }
-            }
-            row_start = row_end;
-        }
-    }
-
-    void BackedSparseMatrixOperator::matvec_csr_impl_(const arma::vec& x, arma::vec& y) const {
-        y.zeros(n_obs_);
-
-        for (arma::uword row_start = 0; row_start < n_obs_;) {
-            const arma::uword row_end = next_block_end_(row_start, n_obs_);
-            const unsigned long long nnz_start = indptr_[row_start];
-            const unsigned long long nnz_end = indptr_[row_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csr_(row_start, row_end, nnz_start);
-
-            for (arma::uword r = row_start; r < row_end; ++r) {
-                const unsigned long long local_start = indptr_[r] - nnz_start;
-                const unsigned long long local_end = indptr_[r + 1] - nnz_start;
-                double acc = 0.0;
-                for (unsigned long long p = local_start; p < local_end; ++p) {
-                    const arma::uword col = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                    acc += (*data)[static_cast<size_t>(p)] * x(col);
-                }
-                y(r) = acc;
-            }
-            row_start = row_end;
-        }
-    }
+    //   * Y(r, j) += v * X(c, j)  → Y = S  * X  (matmat)
+    //   * Y(c, j) += v * X(r, j)  → Y = S' * X  (rmatmat)
 
     void BackedSparseMatrixOperator::rmatmat_csr_impl_(const arma::mat& X, arma::mat& Y) const {
         Y.zeros(n_var_, X.n_cols);
@@ -657,69 +575,11 @@ namespace actionet {
     //   for c in [0, n_var):
     //     for p in [indptr[c], indptr[c+1]):
     //       r = indices[p]; v = data[p]
-    //       ...update y with (r, c, v)...
+    //       ...update Y with (r, c, v)...
     //
     // The natural accumulations are the mirror of the CSR case:
-    //   * y[c] += v * x[r]    → y = S' * x  (rmatvec, per-column dot)
-    //   * y[r] += v * x[c]    → y = S  * x  (matvec, scatter into rows)
-    //
-    // As for CSR, ``rmatvec_csc_impl_`` is therefore the storage-native
-    // walk; matvec on CSC scatters into y[r] across the same NNZ pass.
-
-    void BackedSparseMatrixOperator::rmatvec_csc_impl_(const arma::vec& x, arma::vec& y) const {
-        y.zeros(n_var_);
-
-        for (arma::uword col_start = 0; col_start < n_var_;) {
-            const arma::uword col_end = next_block_end_(col_start, n_var_);
-            const unsigned long long nnz_start = indptr_[col_start];
-            const unsigned long long nnz_end = indptr_[col_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csc_();
-
-            for (arma::uword c = col_start; c < col_end; ++c) {
-                const unsigned long long local_start = indptr_[c] - nnz_start;
-                const unsigned long long local_end = indptr_[c + 1] - nnz_start;
-                double acc = 0.0;
-                for (unsigned long long p = local_start; p < local_end; ++p) {
-                    const arma::uword row = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                    acc += (*data)[static_cast<size_t>(p)] * x(row);
-                }
-                y(c) = acc;
-            }
-            col_start = col_end;
-        }
-    }
-
-    void BackedSparseMatrixOperator::matvec_csc_impl_(const arma::vec& x, arma::vec& y) const {
-        y.zeros(n_obs_);
-
-        for (arma::uword col_start = 0; col_start < n_var_;) {
-            const arma::uword col_end = next_block_end_(col_start, n_var_);
-            const unsigned long long nnz_start = indptr_[col_start];
-            const unsigned long long nnz_end = indptr_[col_end];
-            const unsigned long long nnz_count = nnz_end - nnz_start;
-
-            const std::vector<double>* data;
-            const std::vector<unsigned long long>* indices;
-            load_chunk_cached_(nnz_start, nnz_count, data, indices);
-            ensure_chunk_transformed_csc_();
-
-            for (arma::uword c = col_start; c < col_end; ++c) {
-                const unsigned long long local_start = indptr_[c] - nnz_start;
-                const unsigned long long local_end = indptr_[c + 1] - nnz_start;
-                const double xval = x(c);
-                for (unsigned long long p = local_start; p < local_end; ++p) {
-                    const arma::uword row = static_cast<arma::uword>((*indices)[static_cast<size_t>(p)]);
-                    y(row) += (*data)[static_cast<size_t>(p)] * xval;
-                }
-            }
-            col_start = col_end;
-        }
-    }
+    //   * Y(c, j) += v * X(r, j)  → Y = S' * X  (rmatmat, per-column dot)
+    //   * Y(r, j) += v * X(c, j)  → Y = S  * X  (matmat, scatter into rows)
 
     void BackedSparseMatrixOperator::rmatmat_csc_impl_(const arma::mat& X, arma::mat& Y) const {
         Y.zeros(n_var_, X.n_cols);

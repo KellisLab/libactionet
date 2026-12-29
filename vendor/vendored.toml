@@ -44,7 +44,7 @@ archive = "https://github.com/LTLA/aarand/archive/refs/tags/v1.1.0.tar.gz"
 license = "MIT"
 sha256 = "faca4ee2aa16c00164ca8d79629673b49971f2d1986f3aa4fafe1679f5a57bcf"
 used_by = ["src/utils_internal/utils_decomp.cpp", "src/tools/xicor.cpp"]
-note = "The random streams of IRLB, Halko and XICOR depend on it (tests/test_decomp_utils.cpp pins them)."
+note = "The random streams of Lanczos, Halko and XICOR depend on it (tests/test_decomp_utils.cpp pins them)."
 
 [aarand.files]
 "include/extern/aarand/aarand.hpp" = "include/aarand/aarand.hpp"

@@ -9,6 +9,8 @@
 #include <limits>
 #include <vector>
 
+#include <omp.h>
+
 namespace actionet::kernels {
 
 namespace {
@@ -121,9 +123,97 @@ void add_columns(const double* A, std::int64_t ld, std::int64_t cols, const doub
     }
 }
 
-// Register-blocked SIMD microkernels for Y(0..m-1, 0..Cols-1) = A(0..m-1, 0..k-1) * W(0..k-1, 0..Cols-1).
+// G_blk(0..p-1, 0..q-1) = X_blk' * Y_blk for m rows, column-major with leading dimension p.
+// When symmetric is true (X.data == Y.data && p == q), computes only the upper triangle (i <= j).
+void gram_cross_block(const double* X, std::int64_t ldx, std::int64_t p,
+                      const double* Y, std::int64_t ldy, std::int64_t q,
+                      std::int64_t m, double* out, bool symmetric) {
+    std::int64_t j = 0;
+    for (; j + 2 <= q; j += 2) {
+        const double* y0 = Y + j * ldy;
+        const double* y1 = y0 + ldy;
+        double* g0 = out + j * p;
+        double* g1 = g0 + p;
+        const std::int64_t i_limit = symmetric ? std::min(p, j + 2) : p;
+        std::int64_t i = 0;
+        for (; i + 4 <= i_limit; i += 4) {
+            const double* x0 = X + i * ldx;
+            const double* x1 = x0 + ldx;
+            const double* x2 = x1 + ldx;
+            const double* x3 = x2 + ldx;
+            double s00 = 0.0, s10 = 0.0, s20 = 0.0, s30 = 0.0;
+            double s01 = 0.0, s11 = 0.0, s21 = 0.0, s31 = 0.0;
+            #pragma omp simd reduction(+ : s00, s10, s20, s30, s01, s11, s21, s31)
+            for (std::int64_t t = 0; t < m; ++t) {
+                const double yt0 = y0[t];
+                const double yt1 = y1[t];
+                const double xt0 = x0[t], xt1 = x1[t], xt2 = x2[t], xt3 = x3[t];
+                s00 += xt0 * yt0;
+                s10 += xt1 * yt0;
+                s20 += xt2 * yt0;
+                s30 += xt3 * yt0;
+                s01 += xt0 * yt1;
+                s11 += xt1 * yt1;
+                s21 += xt2 * yt1;
+                s31 += xt3 * yt1;
+            }
+            g0[i] = s00;
+            g0[i + 1] = s10;
+            g0[i + 2] = s20;
+            g0[i + 3] = s30;
+            g1[i] = s01;
+            g1[i + 1] = s11;
+            g1[i + 2] = s21;
+            g1[i + 3] = s31;
+        }
+        for (; i < i_limit; ++i) {
+            const double* xi = X + i * ldx;
+            double s0 = 0.0, s1 = 0.0;
+            #pragma omp simd reduction(+ : s0, s1)
+            for (std::int64_t t = 0; t < m; ++t) {
+                const double xit = xi[t];
+                s0 += xit * y0[t];
+                s1 += xit * y1[t];
+            }
+            g0[i] = s0;
+            g1[i] = s1;
+        }
+    }
+    if (j < q) {
+        const std::int64_t i_limit = symmetric ? std::min(p, j + 1) : p;
+        dot_columns(X, ldx, i_limit, Y + j * ldy, m, out + j * p);
+    }
+}
+
+inline void store_tile_col(double* dst, const double* acc, std::int64_t m, double alpha, double beta) {
+    if (beta == 0.0) {
+        if (alpha == 1.0) {
+            std::copy_n(acc, m, dst);
+        } else {
+            #pragma omp simd
+            for (std::int64_t i = 0; i < m; ++i) dst[i] = alpha * acc[i];
+        }
+    } else if (beta == 1.0) {
+        if (alpha == 1.0) {
+            #pragma omp simd
+            for (std::int64_t i = 0; i < m; ++i) dst[i] += acc[i];
+        } else if (alpha == -1.0) {
+            #pragma omp simd
+            for (std::int64_t i = 0; i < m; ++i) dst[i] -= acc[i];
+        } else {
+            #pragma omp simd
+            for (std::int64_t i = 0; i < m; ++i) dst[i] += alpha * acc[i];
+        }
+    } else {
+        #pragma omp simd
+        for (std::int64_t i = 0; i < m; ++i) dst[i] = beta * dst[i] + alpha * acc[i];
+    }
+}
+
+// Register-blocked SIMD microkernels for Y(0..m-1, 0..Cols-1) = beta * Y + alpha * A * W.
 void gemm_tile_4(const double* A, std::int64_t lda, std::int64_t m, std::int64_t k,
-                 const double* W, std::int64_t ldw, double* Y, std::int64_t ldy) {
+                 const double* W, std::int64_t ldw, double* Y, std::int64_t ldy,
+                 double alpha, double beta) {
     alignas(64) double y0[static_cast<std::size_t>(kTileRows)] = {};
     alignas(64) double y1[static_cast<std::size_t>(kTileRows)] = {};
     alignas(64) double y2[static_cast<std::size_t>(kTileRows)] = {};
@@ -144,14 +234,15 @@ void gemm_tile_4(const double* A, std::int64_t lda, std::int64_t m, std::int64_t
             y3[i] += ai * v3;
         }
     }
-    std::copy_n(y0, m, Y);
-    std::copy_n(y1, m, Y + ldy);
-    std::copy_n(y2, m, Y + 2 * ldy);
-    std::copy_n(y3, m, Y + 3 * ldy);
+    store_tile_col(Y, y0, m, alpha, beta);
+    store_tile_col(Y + ldy, y1, m, alpha, beta);
+    store_tile_col(Y + 2 * ldy, y2, m, alpha, beta);
+    store_tile_col(Y + 3 * ldy, y3, m, alpha, beta);
 }
 
 void gemm_tile_2(const double* A, std::int64_t lda, std::int64_t m, std::int64_t k,
-                 const double* W, std::int64_t ldw, double* Y, std::int64_t ldy) {
+                 const double* W, std::int64_t ldw, double* Y, std::int64_t ldy,
+                 double alpha, double beta) {
     alignas(64) double y0[static_cast<std::size_t>(kTileRows)] = {};
     alignas(64) double y1[static_cast<std::size_t>(kTileRows)] = {};
     const double* w0 = W;
@@ -166,12 +257,12 @@ void gemm_tile_2(const double* A, std::int64_t lda, std::int64_t m, std::int64_t
             y1[i] += ai * v1;
         }
     }
-    std::copy_n(y0, m, Y);
-    std::copy_n(y1, m, Y + ldy);
+    store_tile_col(Y, y0, m, alpha, beta);
+    store_tile_col(Y + ldy, y1, m, alpha, beta);
 }
 
 void gemm_tile_1(const double* A, std::int64_t lda, std::int64_t m, std::int64_t k,
-                 const double* W, double* Y) {
+                 const double* W, double* Y, double alpha, double beta) {
     alignas(64) double y0[static_cast<std::size_t>(kTileRows)] = {};
     for (std::int64_t c = 0; c < k; ++c) {
         const double* a = A + c * lda;
@@ -181,7 +272,7 @@ void gemm_tile_1(const double* A, std::int64_t lda, std::int64_t m, std::int64_t
             y0[i] += a[i] * v0;
         }
     }
-    std::copy_n(y0, m, Y);
+    store_tile_col(Y, y0, m, alpha, beta);
 }
 
 double sum_squares(const double* x, std::int64_t n) {
@@ -258,15 +349,80 @@ void gemv_t(const ColumnMajor& A, const double* x, double* y, const ExecutionPol
     sum_blocks(partial, A.cols, y);
 }
 
-void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, Engine engine, const ExecutionPolicy& pol) {
+void gram_cross(const ColumnMajor& X, const ColumnMajor& Y, double* G, Engine engine, const ExecutionPolicy& pol) {
+    throw_if(X.rows < 0 || X.cols < 0 || Y.rows < 0 || Y.cols < 0,
+             "dense kernels: negative matrix dimensions");
+    throw_if(X.rows != Y.rows, "dense kernels: gram_cross row mismatch (",
+             X.rows, " vs ", Y.rows, ")");
+    const std::int64_t p = X.cols;
+    const std::int64_t q = Y.cols;
+    if (p == 0 || q == 0) return;
+    if (X.rows == 0) {
+        std::fill_n(G, p * q, 0.0);
+        return;
+    }
+    if (engine == Engine::Blas) {
+        const int mb = blas_int(p);
+        const int nb = blas_int(q);
+        const int kb = blas_int(X.rows);
+        cblas_dgemm(CblasColMajor, CblasTrans, CblasNoTrans, mb, nb, kb, 1.0,
+                    X.data, kb, Y.data, kb, 0.0, G, mb);
+        return;
+    }
+    const bool symmetric = (X.data == Y.data && p == q);
+    const Blocks blocks{X.rows};
+    const std::int64_t n_blocks = blocks.count();
+    const std::int64_t block_elems = p * q;
+    const std::int64_t work = symmetric ? work_product(X.rows, p, (q + 1) / 2) : work_product(X.rows, p, q);
+
+    if (n_blocks == 1) {
+        gram_cross_block(X.data, X.rows, p, Y.data, Y.rows, q, X.rows, G, symmetric);
+    } else {
+        std::vector<double> partial(static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(block_elems), 0.0);
+        for_blocks(blocks, work, pol, [&](std::int64_t r, std::int64_t m, std::int64_t b) {
+            gram_cross_block(X.data + r, X.rows, p, Y.data + r, Y.rows, q, m,
+                             partial.data() + b * block_elems, symmetric);
+        });
+        if (symmetric) {
+            for (std::int64_t j = 0; j < q; ++j) {
+                for (std::int64_t i = 0; i <= j; ++i) {
+                    const std::int64_t idx = j * p + i;
+                    double acc = 0.0;
+                    for (std::int64_t b = 0; b < n_blocks; ++b) {
+                        acc += partial[static_cast<std::size_t>(b * block_elems + idx)];
+                    }
+                    G[idx] = acc;
+                }
+            }
+        } else {
+            sum_blocks(partial, block_elems, G);
+        }
+    }
+    if (symmetric) {
+        for (std::int64_t j = 0; j < p; ++j) {
+            for (std::int64_t i = 0; i < j; ++i) {
+                G[i * p + j] = G[j * p + i];
+            }
+        }
+    }
+}
+
+void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, double alpha, double beta,
+                Engine engine, const ExecutionPolicy& pol) {
     throw_if(A.rows < 0 || A.cols < 0 || W.rows < 0 || W.cols < 0,
              "dense kernels: negative matrix dimensions");
     throw_if(W.rows != A.cols, "dense kernels: gemm_small inner dimension mismatch (",
              A.cols, " vs ", W.rows, ")");
     const std::int64_t n = W.cols;
     if (A.rows == 0 || n == 0) return;
-    if (A.cols == 0) {
-        std::fill_n(Y, A.rows * n, 0.0);
+    if (A.cols == 0 || alpha == 0.0) {
+        if (beta == 0.0) {
+            std::fill_n(Y, A.rows * n, 0.0);
+        } else if (beta != 1.0) {
+            for (std::int64_t j = 0; j < n; ++j) {
+                scaled_copy(Y + j * A.rows, A.rows, beta, Y + j * A.rows, engine, pol);
+            }
+        }
         return;
     }
     if (engine == Engine::Blas) {
@@ -274,8 +430,8 @@ void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, Engine en
         const int nb = blas_int(n);
         const int k = blas_int(A.cols);
         const int ldw = blas_int(W.rows);
-        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, nb, k, 1.0,
-                    A.data, m, W.data, ldw, 0.0, Y, m);
+        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, nb, k, alpha,
+                    A.data, m, W.data, ldw, beta, Y, m);
         return;
     }
     const std::int64_t k = A.cols;
@@ -284,17 +440,103 @@ void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, Engine en
                    std::int64_t j = 0;
                    for (; j + 4 <= n; j += 4) {
                        gemm_tile_4(A.data + r, A.rows, m, k, W.data + j * W.rows, W.rows,
-                                   Y + r + j * A.rows, A.rows);
+                                   Y + r + j * A.rows, A.rows, alpha, beta);
                    }
                    for (; j + 2 <= n; j += 2) {
                        gemm_tile_2(A.data + r, A.rows, m, k, W.data + j * W.rows, W.rows,
-                                   Y + r + j * A.rows, A.rows);
+                                   Y + r + j * A.rows, A.rows, alpha, beta);
                    }
                    if (j < n) {
                        gemm_tile_1(A.data + r, A.rows, m, k, W.data + j * W.rows,
-                                   Y + r + j * A.rows);
+                                   Y + r + j * A.rows, alpha, beta);
                    }
                });
+}
+
+void gemm_small(const ColumnMajor& A, const ColumnMajor& W, double* Y, Engine engine, const ExecutionPolicy& pol) {
+    gemm_small(A, W, Y, 1.0, 0.0, engine, pol);
+}
+
+void compact_columns(arma::mat& Q, arma::uword active_cols, const arma::mat& transform,
+                     Engine engine, const ExecutionPolicy& pol) {
+    throw_if(active_cols > Q.n_cols,
+             "dense kernels: compact_columns active_cols (", active_cols,
+             ") exceeds Q.n_cols (", Q.n_cols, ")");
+    throw_if(transform.n_rows != active_cols,
+             "dense kernels: compact_columns transform rows (", transform.n_rows,
+             ") != active_cols (", active_cols, ")");
+    throw_if(transform.n_cols > active_cols,
+             "dense kernels: compact_columns transform cols (", transform.n_cols,
+             ") exceeds active_cols (", active_cols, ")");
+
+    const auto rows = static_cast<std::int64_t>(Q.n_rows);
+    const auto k = static_cast<std::int64_t>(active_cols);
+    const auto r = static_cast<std::int64_t>(transform.n_cols);
+    if (rows == 0 || r == 0) return;
+
+    double* q_data = Q.memptr();
+    const double* w_data = transform.memptr();
+
+    if (engine == Engine::Blas) {
+        constexpr std::int64_t kBlasTileRows = 256;
+        std::vector<double> buf(static_cast<std::size_t>(std::min(rows, kBlasTileRows) * r));
+        const int ldq = blas_int(rows);
+        const int kb = blas_int(k);
+        const int rb = blas_int(r);
+        for (std::int64_t row0 = 0; row0 < rows; row0 += kBlasTileRows) {
+            const std::int64_t m = std::min(kBlasTileRows, rows - row0);
+            const int mb = blas_int(m);
+            cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, mb, rb, kb, 1.0,
+                        q_data + row0, ldq, w_data, kb, 0.0, buf.data(), mb);
+            for (std::int64_t j = 0; j < r; ++j) {
+                std::copy_n(buf.data() + j * m, m, q_data + row0 + j * rows);
+            }
+        }
+        return;
+    }
+
+    const Blocks blocks{rows, kTileRows};
+    const std::int64_t n_blocks = blocks.count();
+    const std::int64_t work = work_product(rows, k, r);
+    const int team = resolve_team(n_blocks, work, pol);
+
+    const auto run_tile = [&](std::int64_t row0, std::int64_t m, double* buf) {
+        std::int64_t j = 0;
+        for (; j + 4 <= r; j += 4) {
+            gemm_tile_4(q_data + row0, rows, m, k, w_data + j * k, k,
+                        buf + j * m, m, 1.0, 0.0);
+        }
+        for (; j + 2 <= r; j += 2) {
+            gemm_tile_2(q_data + row0, rows, m, k, w_data + j * k, k,
+                        buf + j * m, m, 1.0, 0.0);
+        }
+        if (j < r) {
+            gemm_tile_1(q_data + row0, rows, m, k, w_data + j * k,
+                        buf + j * m, 1.0, 0.0);
+        }
+        for (std::int64_t col = 0; col < r; ++col) {
+            std::copy_n(buf + col * m, m, q_data + row0 + col * rows);
+        }
+    };
+
+    if (team == 1) {
+        std::vector<double> buf(static_cast<std::size_t>(std::min(rows, kTileRows) * r));
+        for (std::int64_t b = 0; b < n_blocks; ++b) {
+            run_tile(blocks.begin(b), blocks.length(b), buf.data());
+        }
+        return;
+    }
+
+    const std::size_t stride = static_cast<std::size_t>(kTileRows * r);
+    std::vector<double> buffers(static_cast<std::size_t>(team) * stride);
+    #pragma omp parallel num_threads(team)
+    {
+        double* buf = buffers.data() + static_cast<std::size_t>(omp_get_thread_num()) * stride;
+        #pragma omp for schedule(static)
+        for (std::int64_t b = 0; b < n_blocks; ++b) {
+            run_tile(blocks.begin(b), blocks.length(b), buf);
+        }
+    }
 }
 
 double norm2(const double* x, std::int64_t n, Engine engine, const ExecutionPolicy& pol) {

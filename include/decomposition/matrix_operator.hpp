@@ -1,10 +1,10 @@
 // Matrix operator abstraction for out-of-memory (OOM) SVD and kernel reduction.
 //
-// This header defines a lightweight abstract interface for matrix-vector products
+// This header defines a lightweight abstract interface for matrix-block products
 // without requiring the full matrix to be materialised in memory. The primary
 // consumers are the operator overloads of the randomized/Lanczos SVD algorithms
-// (svd_halko.cpp, svd_irbla.cpp), which call matvec/rmatvec and
-// matmat/rmatmat repeatedly during iterative solves.
+// (svd_halko.cpp, svd_lanczos.cpp), which call matmat/rmatmat repeatedly during
+// iterative solves.
 //
 // Design notes:
 //   - Calls on one operator object are not synchronized: make them from one
@@ -39,12 +39,11 @@
 
 namespace actionet {
 
-    /// @brief Abstract matrix operator with forward and transpose products.
+    /// @brief Abstract matrix operator with forward and transpose block products.
     ///
-    /// Represents a logical m × n matrix via its action on vectors.
-    /// Subclasses must implement matvec (y = A*x), rmatvec (y = A'*x),
-    /// matmat (Y = A*X), and rmatmat (Y = A'*X). The block methods have
-    /// no default fallback; see the per-method docs for the rationale.
+    /// Represents a logical m × n matrix via its action on dense blocks.
+    /// Subclasses must implement matmat (Y = A*X) and rmatmat (Y = A'*X).
+    /// matvec and rmatvec are non-virtual 1-column wrappers over matmat and rmatmat.
     class MatrixOperator {
     public:
         virtual ~MatrixOperator() = default;
@@ -55,15 +54,23 @@ namespace actionet {
         /// @return Number of columns (n) in the logical matrix.
         virtual arma::uword cols() const = 0;
 
-        /// @brief Compute y = A * x.
+        /// @brief Compute y = A * x (1-column wrapper over matmat).
         /// @param x Input vector of length n (cols).
         /// @param y Output vector of length m (rows); will be resized if necessary.
-        virtual void matvec(const arma::vec& x, arma::vec& y) const = 0;
+        void matvec(const arma::vec& x, arma::vec& y) const {
+            arma::mat Y;
+            matmat(x, Y);
+            y = std::move(Y);
+        }
 
-        /// @brief Compute y = A' * x  (transpose product).
+        /// @brief Compute y = A' * x  (1-column wrapper over rmatmat).
         /// @param x Input vector of length m (rows).
         /// @param y Output vector of length n (cols); will be resized if necessary.
-        virtual void rmatvec(const arma::vec& x, arma::vec& y) const = 0;
+        void rmatvec(const arma::vec& x, arma::vec& y) const {
+            arma::mat Y;
+            rmatmat(x, Y);
+            y = std::move(Y);
+        }
 
         /// @brief Compute Y = A * X for a dense block of vectors.
         ///
@@ -89,9 +96,9 @@ namespace actionet {
             rmatmat(Y, Z);
         }
 
-        /// @brief Whether matvec and rmatvec run in BLAS, on its threads, rather than on the OpenMP team.
+        /// @brief Whether products run in BLAS, on its threads, rather than on the OpenMP team.
         ///
-        /// A solver runs its own vector operations in the same place, because two thread pools
+        /// A solver runs its own block operations in the same place, because two thread pools
         /// that take turns slow each other down (kernels/dense_kernels.hpp).
         virtual bool products_use_blas() const { return false; }
 
@@ -156,20 +163,6 @@ namespace actionet {
         arma::uword cols() const override { return transposed_ ? matrix_->n_rows : matrix_->n_cols; }
         bool products_use_blas() const override { return true; }
 
-        void matvec(const arma::vec& x, arma::vec& y) const override {
-            if (transposed_) {
-                y = matrix_->t() * x;
-            } else {
-                y = (*matrix_) * x;
-            }
-        }
-        void rmatvec(const arma::vec& x, arma::vec& y) const override {
-            if (transposed_) {
-                y = (*matrix_) * x;
-            } else {
-                y = matrix_->t() * x;
-            }
-        }
         void matmat(const arma::mat& X, arma::mat& Y) const override {
             if (transposed_) {
                 Y = matrix_->t() * X;
@@ -208,29 +201,15 @@ namespace actionet {
             kernels::check_sparse_input(view_, "SparseMatrixOperator");
         }
 
-        /// Build an owned copy in the other format (kernels::other_format: 8 bytes per nonzero
-        /// for float32 values, 12 for float64), so that A X and A' X both gather over the
-        /// outer slices, the faster kernel. Worth it for IRLB's many single-vector products,
-        /// not for Halko's few block products. Results are bitwise the same either way.
-        void cache_transpose() {
-            if (!has_mirror_()) mirror_ = kernels::other_format(view_, policy_);
-        }
-
         arma::uword rows() const override { return static_cast<arma::uword>(view_.rows); }
         arma::uword cols() const override { return static_cast<arma::uword>(view_.cols); }
         ExecutionPolicy execution_policy() const override { return policy_; }
 
-        void matvec(const arma::vec& x, arma::vec& y) const override {
-            kernels::spmv(prefer_(SparseFormat::CSR), x, y, policy_);
-        }
-        void rmatvec(const arma::vec& x, arma::vec& y) const override {
-            kernels::spmv_t(prefer_(SparseFormat::CSC), x, y, policy_);
-        }
         void matmat(const arma::mat& X, arma::mat& Y) const override {
-            kernels::spmm(prefer_(SparseFormat::CSR), X, Y, policy_);
+            kernels::spmm(view_, X, Y, policy_);
         }
         void rmatmat(const arma::mat& X, arma::mat& Y) const override {
-            kernels::spmm_t(prefer_(SparseFormat::CSC), X, Y, policy_);
+            kernels::spmm_t(view_, X, Y, policy_);
         }
         void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const override {
             Y.set_size(cols(), check_indicator_(labels, n_levels));
@@ -238,7 +217,7 @@ namespace actionet {
             for (arma::uword f = 0; f < labels.n_cols; ++f) {
                 if (n_levels(f) == 0) continue;
                 Y.cols(first, first + n_levels(f) - 1) =
-                    kernels::group_sum(prefer_(SparseFormat::CSC), labels.col(f), n_levels(f), 0, policy_);
+                    kernels::group_sum(view_, labels.col(f), n_levels(f), 0, policy_);
                 first += n_levels(f);
             }
         }
@@ -247,14 +226,8 @@ namespace actionet {
         const ExecutionPolicy& policy() const noexcept { return policy_; }
 
     private:
-        const SparseView& prefer_(SparseFormat fmt) const noexcept {
-            return (has_mirror_() && view_.fmt != fmt) ? mirror_.view : view_;
-        }
-        bool has_mirror_() const noexcept { return mirror_.view.indptr != nullptr; }
-
         SparseView view_;
         ExecutionPolicy policy_;
-        kernels::OwnedSparse mirror_;
     };
 
     /// @brief Operator over an in-memory matrix. Non-owning: @p A must outlive the operator.

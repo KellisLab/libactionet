@@ -1,14 +1,14 @@
 // Kernels for tall, narrow matrices (kernels/dense_kernels.hpp), against Armadillo.
 //
 // Engine::Team must also be bitwise identical for every thread count, with full teams
-// (min_parallel_work = 1) and with the default rule. IRLB is built on these kernels, so its
+// (min_parallel_work = 1) and with the default rule. Lanczos is built on these kernels, so its
 // result on sparse input must be bitwise identical for every thread count too.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_dense_kernels
 
 #include "decomposition/matrix_operator.hpp"
 #include "decomposition/right_filtered_operator.hpp"
-#include "decomposition/svd_irbla.hpp"
+#include "decomposition/svd_halko.hpp"
 #include "kernels/dense_kernels.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
@@ -229,14 +229,138 @@ void test_norm_range() {
     }
 }
 
-void test_irlb_thread_counts() {
-    // 9000 x 600: the vector operations need several blocks, and exceed the serial limit.
+void test_gram_cross() {
+    for (const arma::uword m : {arma::uword(0), arma::uword(1), arma::uword(5), arma::uword(1023),
+                                arma::uword(1024), arma::uword(1025), arma::uword(4500)}) {
+        for (const arma::uword p : {arma::uword(0), arma::uword(1), arma::uword(3), arma::uword(4), arma::uword(13)}) {
+            for (const arma::uword q : {arma::uword(0), arma::uword(1), arma::uword(2), arma::uword(5), arma::uword(9)}) {
+                const arma::mat X = actionet::randNorm(m, p, 100 + m + 7 * p);
+                const arma::mat Y = actionet::randNorm(m, q, 200 + m + 11 * q);
+                const arma::mat want = (m == 0 || p == 0 || q == 0) ? arma::mat(p, q, arma::fill::zeros) : arma::mat(X.t() * Y);
+                const double tol = 1e-12 * static_cast<double>(m + p + q + 1);
+                const std::string shape = std::to_string(m) + " x " + std::to_string(p) + " x " + std::to_string(q);
+                check("gram_cross " + shape, want, tol, [&](arma::mat& out, Engine engine, const auto& pol) {
+                    out.set_size(p, q);
+                    out.fill(arma::datum::nan);
+                    kn::gram_cross(X, Y, out.memptr(), engine, pol);
+                });
+            }
+            // Symmetric path (X.data == Y.data && p == q): exact symmetry + bitwise thread invariance.
+            const arma::mat X = actionet::randNorm(m, p, 300 + m + 13 * p);
+            const arma::mat want = (m == 0 || p == 0) ? arma::mat(p, p, arma::fill::zeros) : arma::mat(X.t() * X);
+            const double tol = 1e-12 * static_cast<double>(m + p + 1);
+            const std::string sym_name = "gram_cross symmetric " + std::to_string(m) + " x " + std::to_string(p);
+            check(sym_name, want, tol, [&](arma::mat& out, Engine engine, const auto& pol) {
+                out.set_size(p, p);
+                out.fill(arma::datum::nan);
+                kn::gram_cross(X, X, out.memptr(), engine, pol);
+            });
+            if (p > 0) {
+                arma::mat G(p, p, arma::fill::none);
+                kn::gram_cross(X, X, G.memptr(), Engine::Team, threads(4));
+                report(bitwise(G, arma::mat(G.t())), sym_name + " is bitwise symmetric");
+            }
+        }
+    }
+
+    // Row mismatch throws std::invalid_argument.
+    {
+        const arma::mat X = actionet::randNorm(10, 3, 1);
+        const arma::mat Y = actionet::randNorm(11, 3, 2);
+        arma::mat G(3, 3);
+        bool threw = false;
+        try {
+            kn::gram_cross(X, Y, G.memptr(), Engine::Team);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        report(threw, "gram_cross rejects mismatched row counts");
+    }
+}
+
+void test_gemm_small_alpha_beta() {
+    struct AlphaBeta {
+        double alpha;
+        double beta;
+        const char* label;
+    };
+    const std::vector<AlphaBeta> cases = {
+        {1.0, 0.0, "(1, 0)"},
+        {-1.0, 1.0, "(-1, 1)"},
+        {1.0, 1.0, "(1, 1)"},
+        {2.5, -0.75, "(2.5, -0.75)"},
+        {0.0, 0.0, "(0, 0)"},
+        {0.0, 1.0, "(0, 1)"},
+        {0.0, -2.0, "(0, -2)"},
+    };
+    for (const arma::uword m : {arma::uword(1), arma::uword(64), arma::uword(2050)}) {
+        for (const arma::uword k : {arma::uword(0), arma::uword(1), arma::uword(13)}) {
+            for (const arma::uword n : {arma::uword(1), arma::uword(2), arma::uword(3), arma::uword(7)}) {
+                const arma::mat A = actionet::randNorm(m, k, 400 + m + k);
+                const arma::mat W = actionet::randNorm(k, n, 500 + k + n);
+                const arma::mat Y0 = actionet::randNorm(m, n, 600 + m + n);
+                const double tol = 1e-12 * static_cast<double>(k + 1) * 4.0;
+                for (const AlphaBeta& ab : cases) {
+                    arma::mat want = (ab.beta == 0.0) ? arma::mat(m, n, arma::fill::zeros) : arma::mat(ab.beta * Y0);
+                    if (k > 0 && ab.alpha != 0.0) want += ab.alpha * (A * W);
+                    const std::string tag = "gemm_small " + std::string(ab.label) + " " + std::to_string(m) +
+                                            "x" + std::to_string(k) + "x" + std::to_string(n);
+                    check(tag, want, tol, [&](arma::mat& out, Engine engine, const auto& pol) {
+                        out = Y0;
+                        if (ab.beta == 0.0) out.fill(arma::datum::nan);  // verify NaN-safe overwrite
+                        kn::gemm_small(A, W, out.memptr(), ab.alpha, ab.beta, engine, pol);
+                    });
+                }
+            }
+        }
+    }
+}
+
+void test_compact_columns() {
+    for (const arma::uword m : {arma::uword(0), arma::uword(1), arma::uword(63), arma::uword(64),
+                                arma::uword(65), arma::uword(257), arma::uword(2500)}) {
+        const arma::uword total_cols = 18;
+        const arma::uword active_cols = 13;
+        const arma::mat Q0 = actionet::randNorm(m, total_cols, 700 + m);
+        for (const arma::uword r : {arma::uword(0), arma::uword(1), arma::uword(2), arma::uword(3),
+                                    arma::uword(4), arma::uword(7), arma::uword(13)}) {
+            const arma::mat T = actionet::randNorm(active_cols, r, 800 + r);
+            arma::mat want = Q0;
+            if (m > 0 && r > 0) {
+                want.head_cols(r) = Q0.head_cols(active_cols) * T;
+            }
+            const double tol = 1e-12 * static_cast<double>(active_cols + 1);
+            const std::string name = "compact_columns " + std::to_string(m) + " x (" +
+                                     std::to_string(active_cols) + " -> " + std::to_string(r) + ")";
+            check(name, want, tol, [&](arma::mat& out, Engine engine, const auto& pol) {
+                out = Q0;
+                kn::compact_columns(out, active_cols, T, engine, pol);
+            });
+            // Untouched tail columns past active_cols must be bitwise preserved.
+            arma::mat out = Q0;
+            kn::compact_columns(out, active_cols, T, Engine::Team, threads(4));
+            report(bitwise(out.tail_cols(total_cols - active_cols), Q0.tail_cols(total_cols - active_cols)),
+                   name + " preserves tail columns");
+        }
+    }
+
+    // Invalid dimensions throw std::invalid_argument.
+    arma::mat Q = actionet::randNorm(20, 6, 901);
+    int rejected = 0;
+    try { kn::compact_columns(Q, 7, arma::eye<arma::mat>(7, 3)); } catch (const std::invalid_argument&) { ++rejected; }
+    try { kn::compact_columns(Q, 5, arma::eye<arma::mat>(4, 3)); } catch (const std::invalid_argument&) { ++rejected; }
+    try { kn::compact_columns(Q, 4, arma::eye<arma::mat>(4, 5)); } catch (const std::invalid_argument&) { ++rejected; }
+    report(rejected == 3, "compact_columns rejects invalid dimensions");
+}
+
+void test_halko_thread_counts() {
+    // 9000 x 600: the block operations need several blocks, and exceed the serial limit.
     arma::sp_mat S = arma::sprandu<arma::sp_mat>(9000, 600, 0.05);
     const arma::mat program = arma::abs(actionet::randNorm(9000, 3, 1)) * arma::abs(actionet::randNorm(3, 600, 2));
     S = arma::sp_mat(S % program);
-    actionet::SparseMatrixOperator plain(S);
-    actionet::SparseMatrixOperator op(S);
-    op.cache_transpose();
+    const actionet::SparseMatrixOperator op(S);
+    const actionet::kernels::OwnedSparse csr_owned = actionet::kernels::other_format(actionet::view_of(S));
+    const actionet::SparseMatrixOperator op_csr(csr_owned.view);
     const arma::mat A = actionet::orthonormal_basis(actionet::randNorm(600, 4, 9));
     const actionet::RightFilteredOperator filtered(op, A, -A);
     report(!op.products_use_blas() && !filtered.products_use_blas(), "sparse products run on the OpenMP team");
@@ -247,27 +371,27 @@ void test_irlb_thread_counts() {
         bool same = true;
         for (const int t : {1, 2, 5, 16}) {
             omp_set_num_threads(t);
-            const actionet::SVDResult r = actionet::svdIRLB(M, 10, 1000, 0, false);
+            const actionet::SVDResult r = actionet::svdHalko(M, 10, 5, 0, false);
             if (t == 1) first = r;
             same = same && bitwise(r.U, first.U) && bitwise(r.V, first.V) && bitwise(r.sigma, first.sigma) &&
                    r.diagnostics.n_matvec == first.diagnostics.n_matvec;
         }
         omp_set_num_threads(max_threads);
-        report(same, "IRLB, " + name + ": same bits for 1, 2, 5 and 16 threads");
+        report(same, "Halko, " + name + ": same bits for 1, 2, 5 and 16 threads");
         return first;
     };
-    const actionet::SVDResult r = solve(op, "sparse");
+    const actionet::SVDResult r = solve(op, "sparse CSC");
+    const actionet::SVDResult r_csr = solve(op_csr, "sparse CSR");
+    report(bitwise(r.U, r_csr.U) && bitwise(r.V, r_csr.V) && bitwise(r.sigma, r_csr.sigma),
+           "Halko, sparse: CSC and CSR give identical bits");
     solve(filtered, "filtered sparse");
 
-    arma::vec exact = arma::svd(arma::mat(S));
-    report(max_abs(r.sigma / exact.head(10) - 1.0) < 1e-8 && r.diagnostics.converged, "IRLB, sparse: singular values",
-           num(max_abs(r.sigma / exact.head(10) - 1.0)));
     const arma::mat D(S);
     const actionet::DenseMatrixOperator dense(D);
     report(dense.products_use_blas(), "dense products run in BLAS");
-    const actionet::SVDResult d = actionet::svdIRLB(dense, 10, 1000, 0, false);
-    report(max_abs(d.sigma / r.sigma - 1.0) < 1e-8 && max_abs(d.V - r.V) < 1e-5, "IRLB: dense and sparse agree",
-           num(max_abs(d.V - r.V)));
+    const actionet::SVDResult d = actionet::svdHalko(dense, 10, 5, 0, false);
+    report(max_abs(d.sigma / r.sigma - 1.0) < 1e-10 && max_abs(d.V - r.V) < 1e-9,
+           "Halko: dense and sparse agree", num(max_abs(d.V - r.V)));
 }
 
 } // anonymous namespace
@@ -276,9 +400,12 @@ int main() {
     std::fprintf(stderr, "Running dense kernel tests\n");
     arma::arma_rng::set_seed(1);
     test_kernels();
+    test_gram_cross();
+    test_gemm_small_alpha_beta();
+    test_compact_columns();
     test_rotate_columns();
     test_norm_range();
-    test_irlb_thread_counts();
+    test_halko_thread_counts();
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
 }

@@ -3,28 +3,48 @@
 
 #include "libactionet_config.hpp"
 #include "core/execution_policy.hpp"
+#include "kernels/dense_kernels.hpp"
 
 #include <cstdint>
 #include <random>
 
 namespace actionet {
 
-/// @brief Orthonormalize the columns of @p Y in place: `Y <- Q` with `Y = Q R`, `diag(R) > 0`.
+/// @brief Orthonormalize the columns of @p Y in place: `Y <- Q` with `Y = Q R`, `diag(R) >= 0`.
 ///
-/// CholeskyQR2: two passes of `R = chol(Y' Y)`, `Y = Y R^-1`. Falls back to Householder
-/// `qr_econ` (signs fixed so that `diag(R) >= 0`) when the Cholesky factorization fails or
-/// the first factor's reciprocal condition number is below `1e-7`. Rank-deficient input
-/// then still gives an orthonormal Q, completed with arbitrary directions. There is no
-/// absolute threshold, so the result does not depend on the scale of @p Y.
+/// CholeskyQR2: two passes of `R = chol(Y' Y)`, `Y = Y R^-1`. Falls back when the Cholesky
+/// factorization fails or the first factor's reciprocal condition number is below `1e-7`.
+/// Rank-deficient input then still gives an orthonormal Q, completed with deterministic
+/// orthogonal directions. There is no absolute threshold, so the result does not depend on
+/// the scale of @p Y.
 ///
-/// @param Y Matrix with at least as many rows as columns.
-/// @return True when the Householder fallback was used.
+/// On `kernels::Engine::Blas` the fallback is sign-fixed Householder `qr_econ`.
+/// On `kernels::Engine::Team` every operation runs on the OpenMP team with zero BLAS/LAPACK
+/// calls, falling back to reorthogonalized `gram_schmidt` plus orthogonal basis completion,
+/// so results are bitwise identical across thread counts.
+///
+/// @param Y      Matrix with at least as many rows as columns.
+/// @param engine Execution engine (`Team` or `Blas`).
+/// @param pol    Execution policy used on `Engine::Team`.
+/// @param R_out  Optional output pointer populated with upper-triangular `R` (`diag(R) >= 0`)
+///               such that `Y_in = Q * R`.
+/// @return True when the fallback was used.
+bool orthonormalize(arma::mat& Y, kernels::Engine engine, const ExecutionPolicy& pol = {},
+                    arma::mat* R_out = nullptr);
+
+/// @brief Convenience overload forwarding to `orthonormalize(Y, kernels::Engine::Blas, {}, nullptr)`.
 bool orthonormalize(arma::mat& Y);
 
 /// @brief `Z <- Z R^-1` in place for an upper triangular @p R.
 ///
+/// On `kernels::Engine::Team` runs in pure C++ row tiles on the OpenMP team without BLAS/LAPACK.
+///
 /// @return False, with @p Z untouched, when the reciprocal condition number of @p R is below
 ///         `1e-7` (or not finite).
+bool right_solve_triangular(arma::mat& Z, const arma::mat& R,
+                            kernels::Engine engine, const ExecutionPolicy& pol = {});
+
+/// @brief Convenience overload forwarding to `right_solve_triangular(Z, R, kernels::Engine::Blas, {})`.
 bool right_solve_triangular(arma::mat& Z, const arma::mat& R);
 
 /// Default relative tolerance below which a direction is treated as numerically dependent.
@@ -39,17 +59,6 @@ constexpr double kRankRelTol = 1e-10;
 /// @return False if @p A has a NaN or infinite entry, or if the QR iteration does not converge.
 bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V,
                const ExecutionPolicy& pol = {});
-
-/// @brief SVD of the projected matrix of a restarted Lanczos bidiagonalization, as `svd_small`.
-///
-/// @p B is zero except for its diagonal, the first @p kept entries of column @p kept, and the
-/// entries `(j, j + 1)` with `j >= kept`; other entries are not read. Plane rotations make it
-/// bidiagonal, and implicit QR steps make it diagonal. They are applied to U and V at the end,
-/// by rows on the OpenMP team, so the result does not depend on the thread count.
-///
-/// @return False if an entry is NaN or infinite, or if the QR iteration does not converge.
-bool svd_lanczos(const arma::mat& B, arma::uword kept, arma::mat& U, arma::vec& s, arma::mat& V,
-                 const ExecutionPolicy& pol = {});
 
 /// @brief Replace the columns of @p Y by an orthonormal basis: `Y <- Q` with `Y = Q R` and
 /// `diag(R) >= 0`, by repeated Gram-Schmidt on the kernels of kernels/dense_kernels.hpp.
@@ -94,12 +103,12 @@ double max_column_norm(const arma::mat& X, const ExecutionPolicy& pol = {});
 /// @brief Fill `v[0, n)` with standard normal draws: aarand Box-Muller pairs from @p engine.
 ///
 /// For even @p n the loop fills every slot and one more pair then replaces `v[n - 1]`.
-/// IRLB's outputs depend on this exact stream, so it must not change.
+/// Lanczos's outputs depend on this exact stream, so it must not change.
 void fill_standard_normal(double* v, arma::uword n, std::mt19937_64& engine);
 
 /// @brief @p l x @p m matrix of standard normal draws, filled in column-major order.
 ///
-/// `std::mt19937_64(seed)` with `fill_standard_normal`, the generator IRLB uses. Neither
+/// `std::mt19937_64(seed)` with `fill_standard_normal`, the generator Lanczos uses. Neither
 /// depends on the C++ standard library implementation, so the matrix is the same on every
 /// platform up to libm rounding in Box-Muller. Accelerator backends upload this host
 /// matrix rather than generating their own, so that their sketches match the CPU's.
@@ -113,7 +122,7 @@ void orient_svd(arma::mat& U, arma::mat& V);
 
 /// @brief Guard that both per-axis dimensions fit in `INT_MAX`.
 ///
-/// All SVD algorithms in libactionet (IRLB, Halko) narrow the row/col
+/// All SVD algorithms in libactionet (Lanczos, Halko) narrow the row/col
 /// dimensions to `int` for the CBLAS calls on their sketch buffers. Sparse
 /// `nnz > INT_MAX` is supported (arma is 64-bit clean under
 /// `ARMA_64BIT_WORD`), but per-axis dimensions above `INT_MAX` (~2.1B)
@@ -125,7 +134,7 @@ void orient_svd(arma::mat& U, arma::mat& V);
 ///
 /// @param rows  Number of rows.
 /// @param cols  Number of columns.
-/// @param label Caller identifier (e.g. "svdIRLB").
+/// @param label Caller identifier (e.g. "svdLanczos").
 void check_svd_axis_dimensions(arma::uword rows, arma::uword cols, const char* label);
 
 } // namespace actionet

@@ -36,42 +36,6 @@ namespace actionet {
         bool products_use_blas() const override { return S_->products_use_blas(); }
         ExecutionPolicy execution_policy() const override { return S_->execution_policy(); }
 
-        void matvec(const arma::vec& x, arma::vec& y) const override {
-            if (A_.n_cols == 0) {
-                S_->matvec(x, y);
-                return;
-            }
-            if (products_use_blas()) {
-                const arma::vec coef = A_.t() * x;
-                const arma::vec filtered = x + C_ * coef;
-                S_->matvec(filtered, y);
-                return;
-            }
-            throw_if(x.n_elem != cols(), "RightFilteredOperator::matvec: x length mismatch");
-            const ExecutionPolicy pol = execution_policy();
-            arma::vec coef(A_.n_cols, arma::fill::none);
-            kernels::gemv_t(A_, x.memptr(), coef.memptr(), pol);
-            arma::vec filtered = x;
-            kernels::gemv_add(C_, coef.memptr(), filtered.memptr(), pol);
-            S_->matvec(filtered, y);
-        }
-
-        void rmatvec(const arma::vec& x, arma::vec& y) const override {
-            S_->rmatvec(x, y);
-            if (A_.n_cols == 0) {
-                return;
-            }
-            if (products_use_blas()) {
-                const arma::vec coef = C_.t() * y;
-                y += A_ * coef;
-                return;
-            }
-            const ExecutionPolicy pol = execution_policy();
-            arma::vec coef(C_.n_cols, arma::fill::none);
-            kernels::gemv_t(C_, y.memptr(), coef.memptr(), pol);
-            kernels::gemv_add(A_, coef.memptr(), y.memptr(), pol);
-        }
-
         void matmat(const arma::mat& X, arma::mat& Y) const override {
             if (A_.n_cols == 0) {
                 S_->matmat(X, Y);
@@ -97,16 +61,33 @@ namespace actionet {
     private:
         // (I + C A') X
         arma::mat filter(const arma::mat& X) const {
-            const arma::mat coef = A_.t() * X;
-            return X + C_ * coef;
+            if (products_use_blas()) {
+                const arma::mat coef = A_.t() * X;
+                return X + C_ * coef;
+            }
+            throw_if(X.n_rows != cols(), "RightFilteredOperator::matmat: X row mismatch");
+            const ExecutionPolicy pol = execution_policy();
+            arma::mat coef(A_.n_cols, X.n_cols, arma::fill::none);
+            kernels::gram_cross(A_, X, coef.memptr(), kernels::Engine::Team, pol);
+            arma::mat out = X;
+            kernels::gemm_small(C_, coef, out.memptr(), 1.0, 1.0, kernels::Engine::Team, pol);
+            return out;
         }
 
         // W <- (I + A C') W
         void filter_transposed(arma::mat& W) const {
-            if (A_.n_cols != 0) {
+            if (A_.n_cols == 0) {
+                return;
+            }
+            if (products_use_blas()) {
                 const arma::mat coef = C_.t() * W;
                 W += A_ * coef;
+                return;
             }
+            const ExecutionPolicy pol = execution_policy();
+            arma::mat coef(C_.n_cols, W.n_cols, arma::fill::none);
+            kernels::gram_cross(C_, W, coef.memptr(), kernels::Engine::Team, pol);
+            kernels::gemm_small(A_, coef, W.memptr(), 1.0, 1.0, kernels::Engine::Team, pol);
         }
 
         const MatrixOperator* S_;

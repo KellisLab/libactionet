@@ -39,7 +39,7 @@ namespace actionet {
     /// @param reduction Reduction from reduceKernel_Operator() or a previous correction, in
     ///                  public Plan 02 layout {S_r, sigma, U, A, B}.
     /// @param Z_raw     Directions to remove (genes x q). May be rank deficient.
-    /// @param svd_alg   ALG_IRLB or ALG_HALKO.
+    /// @param svd_alg   ALG_LANCZOS or ALG_HALKO.
     /// @param max_it    Maximum SVD iterations (0 = solver default).
     /// @param seed      Random seed.
     ///

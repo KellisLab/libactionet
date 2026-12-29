@@ -18,11 +18,12 @@
 //   bool unscale(const Block& Q, const Block& Y, Block& Z);
 //       Given Y = Q R, Z <- Z R^-1.  False (Z untouched) when R is too ill-conditioned.
 //   arma::mat expand(Block&& Q, const arma::mat& small);   Q * small
+//   bool svd_projected(const arma::mat& M, arma::mat& U, arma::vec& s, arma::mat& V);
 #ifndef ACTIONET_HALKO_DRIVER_HPP
 #define ACTIONET_HALKO_DRIVER_HPP
 
 #include "core/parallel.hpp"
-#include "decomposition/matrix_operator.hpp"
+#include "decomposition/svd_backend.hpp"
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
@@ -44,33 +45,6 @@ namespace actionet {
         /// passes: power_iters + 1 passes instead of 2 * (power_iters + 1).
         bool fused_power = false;
         bool verbose = false;
-    };
-
-    /// @brief Host backend over a MatrixOperator (dense, sparse, backed or composed).
-    class CpuOperatorBackend {
-    public:
-        using Block = arma::mat;
-
-        explicit CpuOperatorBackend(const MatrixOperator& op) : op_(&op) {}
-
-        arma::uword rows() const { return op_->rows(); }
-        arma::uword cols() const { return op_->cols(); }
-
-        Block upload(arma::mat&& host) { return std::move(host); }
-        arma::mat download(Block&& block) { return std::move(block); }
-
-        void A(const Block& X, Block& Y) { op_->matmat(X, Y); }
-        void At(const Block& X, Block& Y) { op_->rmatmat(X, Y); }
-        void AtA(const Block& P, Block& Y, Block& Z) { op_->normal_matmat(P, Y, Z); }
-
-        bool orthonormalize(Block& Y) { return actionet::orthonormalize(Y); }
-        bool unscale(const Block& Q, const Block& Y, Block& Z) {
-            return right_solve_triangular(Z, arma::trimatu(Q.t() * Y));
-        }
-        arma::mat expand(Block&& Q, const arma::mat& small) { return Q * small; }
-
-    private:
-        const MatrixOperator* op_;
     };
 
     /// @brief Rank-k randomized SVD of the backend's matrix, oriented with orient_svd.
@@ -101,7 +75,9 @@ namespace actionet {
         const int min_dim = static_cast<int>(std::min(m, n));
         const int oversample = std::max(opt.oversample, 0);
         const int k = std::max(1, std::min(opt.k, min_dim - std::min(oversample, 2)));
-        const int l = std::min(k + oversample, min_dim);
+        const int l = static_cast<int>(std::min<std::int64_t>(
+            static_cast<std::int64_t>(k) + static_cast<std::int64_t>(oversample),
+            static_cast<std::int64_t>(min_dim)));
         const int iters = std::max(opt.power_iters, 0);
 
         if (opt.verbose) {
@@ -172,8 +148,11 @@ namespace actionet {
         arma::mat small_u, small_v;
         arma::vec sigma;
         const arma::mat W_host = be.download(std::move(W));
-        const bool ok = transposed ? arma::svd_econ(small_u, sigma, small_v, W_host)
-                                   : arma::svd_econ(small_u, sigma, small_v, arma::mat(W_host.t()));
+        const bool ok = transposed
+                            ? be.svd_projected(W_host, small_u, sigma, small_v)
+                            : (be.engine() == kernels::Engine::Team
+                                   ? be.svd_projected(W_host, small_v, sigma, small_u)
+                                   : be.svd_projected(arma::mat(W_host.t()), small_u, sigma, small_v));
         if (!ok) {
             throw std::runtime_error("Halko SVD: SVD of the projected matrix failed");
         }
