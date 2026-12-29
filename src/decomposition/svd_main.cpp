@@ -47,7 +47,8 @@ namespace actionet {
     }
 
     template <typename T>
-    SVDResult runSVD_InMemory(const T& A, int k, int max_it, int seed, const int algorithm, bool verbose) {
+    SVDResult runSVD_InMemory(const T& A, int k, int max_it, int seed, const int algorithm, bool verbose,
+                              double tol) {
         check_svd_request(A.n_rows, A.n_cols, k, "runSVD");
         if (max_it < 1) {
             max_it = default_max_it(algorithm);
@@ -61,16 +62,16 @@ namespace actionet {
             case ALG_HALKO:
                 return svdHalko(A, k, max_it, seed, verbose);
             case ALG_LANCZOS:
-                return svdLanczos(A, k, max_it, seed, verbose);
+                return svdLanczos(A, k, max_it, seed, verbose, tol);
             default:
                 throw_unknown_svd_algorithm(algorithm, "runSVD");
         }
     }
 
     template SVDResult runSVD_InMemory<arma::mat>(const arma::mat& A, int k, int max_it, int seed, int algorithm,
-                                                  bool verbose);
+                                                  bool verbose, double tol);
     template SVDResult runSVD_InMemory<arma::sp_mat>(const arma::sp_mat& A, int k, int max_it, int seed,
-                                                     int algorithm, bool verbose);
+                                                     int algorithm, bool verbose, double tol);
 
     template <typename T>
     arma::field<arma::mat> runSVD(const T& A, int k, int max_it, int seed, const int algorithm, bool verbose) {
@@ -82,7 +83,8 @@ namespace actionet {
     template arma::field<arma::mat> runSVD<arma::sp_mat>(const arma::sp_mat& A, int k, int max_it, int seed, int algorithm,
                                                          bool verbose);
 
-    SVDResult runSVD_Operator(const MatrixOperator& op, int k, int max_it, int seed, int algorithm, bool verbose) {
+    SVDResult runSVD_Operator(const MatrixOperator& op, int k, int max_it, int seed, int algorithm, bool verbose,
+                              double tol) {
         check_svd_request(op.rows(), op.cols(), k, "runSVD_Operator");
         if (max_it < 1) {
             max_it = default_max_it(algorithm);
@@ -92,7 +94,7 @@ namespace actionet {
             case ALG_HALKO:
                 return svdHalko(op, k, max_it, seed, verbose);
             case ALG_LANCZOS:
-                return svdLanczos(op, k, max_it, seed, verbose);
+                return svdLanczos(op, k, max_it, seed, verbose, tol);
             default:
                 throw_unknown_svd_algorithm(algorithm, "runSVD_Operator");
         }

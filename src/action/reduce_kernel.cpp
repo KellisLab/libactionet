@@ -196,7 +196,7 @@ namespace actionet {
     }
 
     KernelReductionResult reduceKernel_Operator(const MatrixOperator& S, int k, int svd_alg, int max_it,
-                                                int seed, bool verbose) {
+                                                int seed, bool verbose, double tol) {
         if (verbose) {
             stdout_printf("Computing reduced ACTION kernel (operator):\n");
             FLUSH;
@@ -206,7 +206,7 @@ namespace actionet {
         arma::mat A, B;
         computeKernelPerturbationTerms(S, A, B);
         const RightFilteredOperator centered(S, A, historyFilter(A));
-        SVDResult svd = runSVD_Operator(centered, k, max_it, seed, svd_alg, verbose);
+        SVDResult svd = runSVD_Operator(centered, k, max_it, seed, svd_alg, verbose, tol);
         KernelReductionResult out = assemble_reduction(std::move(svd), std::move(A), std::move(B));
 
         if (verbose) {

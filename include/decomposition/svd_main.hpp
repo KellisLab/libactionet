@@ -16,6 +16,17 @@
 namespace actionet {
     constexpr int ALG_LANCZOS = 0;
     constexpr int ALG_HALKO   = 1;
+
+    /// Default convergence tolerance of Lanczos.  A component i has converged when the norm of its
+    /// residual A' u_i - sigma_i v_i is at most tol * sigma_1.
+    ///
+    /// The bound is relative to the largest singular value.  Singular values are accurate to about
+    /// the square of the relative residual, but singular vectors only to the residual divided by the
+    /// gap to the next singular value.  When sigma_1 is far above sigma_k, the trailing vectors are
+    /// therefore less accurate: with sigma_1 / sigma_k near 1000 and a flat tail (6000 x 2000,
+    /// k = 30), the subspace error is 0.18 at 1e-5, 1e-4 at 1e-8 and 1e-6 at 1e-10, for 1, 2 and 2.6
+    /// times the products.
+    constexpr double kLanczosTol = 1e-5;
 }
 
 // Exported
@@ -68,12 +79,14 @@ namespace actionet {
     /// @param seed Random seed.
     /// @param algorithm SVD algorithm code. Must be ALG_LANCZOS or ALG_HALKO.
     /// @param verbose Print progress messages.
+    /// @param tol Convergence tolerance of Lanczos (see kLanczosTol). Halko ignores it.
     ///
     /// @return Structured SVD result {U (m×k), sigma (k), V (n×k)} with solver diagnostics.
-    /// @throws std::invalid_argument for an invalid request (check_svd_request).
+    /// @throws std::invalid_argument for an invalid request (check_svd_request), or if Lanczos gets a
+    ///         negative or non-finite @p tol.
     template <typename T>
     SVDResult runSVD_InMemory(const T& A, int k, int max_it = 0, int seed = 0, int algorithm = ALG_LANCZOS,
-                              bool verbose = true);
+                              bool verbose = true, double tol = kLanczosTol);
 
     /// @brief Field-returning form of runSVD_InMemory, kept for the R wrappers.
     ///
@@ -100,11 +113,13 @@ namespace actionet {
     /// @param seed      Random seed.
     /// @param algorithm SVD algorithm code. Must be ALG_LANCZOS or ALG_HALKO.
     /// @param verbose   Print progress messages if true.
+    /// @param tol       Convergence tolerance of Lanczos (see kLanczosTol). Halko ignores it.
     ///
     /// @return Structured SVD result {U (m×k), sigma (k), V (n×k)}.
-    /// @throws std::invalid_argument for an invalid request (check_svd_request).
+    /// @throws std::invalid_argument for an invalid request (check_svd_request), or if Lanczos gets a
+    ///         negative or non-finite @p tol.
     SVDResult runSVD_Operator(const MatrixOperator& op, int k, int max_it = 0, int seed = 0,
-                              int algorithm = ALG_HALKO, bool verbose = true);
+                              int algorithm = ALG_HALKO, bool verbose = true, double tol = kLanczosTol);
 
     /// @brief Apply perturbation correction to an SVD decomposition (struct API).
     ///

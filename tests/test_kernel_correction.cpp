@@ -361,6 +361,29 @@ void test_operator_policy_determinism(const Data& d) {
     check_pair(S_tall, tall_labels, "2500x60");
 }
 
+// A tighter Lanczos tolerance must reach the solves inside the kernel and the correction.
+void test_tolerance(const Data& d) {
+    const auto lanczos = actionet::ALG_LANCZOS;
+    const auto halko = actionet::ALG_HALKO;
+    const actionet::SparseMatrixOperator S(d.sparse);
+    const arma::mat Z = directions(S, d.design);
+    const KernelReductionResult r = actionet::reduceKernel_Operator(S, kK, lanczos, 0, 0, false);
+    const KernelReductionResult r_tight = actionet::reduceKernel_Operator(S, kK, lanczos, 0, 0, false, 1e-12);
+    report(r_tight.svd_diagnostics.n_matvec > r.svd_diagnostics.n_matvec, "reduceKernel_Operator passes tol to Lanczos");
+    check_direct(d.dense, r_tight, true, "kernel, tol = 1e-12");
+
+    const KernelReductionResult c = actionet::orthogonalize(S, r, Z, lanczos);
+    const KernelReductionResult c_tight = actionet::orthogonalize(S, r, Z, lanczos, 0, 0, 1e-12);
+    report(c_tight.svd_diagnostics.n_matvec > c.svd_diagnostics.n_matvec, "orthogonalize passes tol to Lanczos");
+    check_direct(d.dense, c_tight, false, "batch, tol = 1e-12");
+
+    check_throws([&] { actionet::reduceKernel_Operator(S, kK, lanczos, 0, 0, false, -1.0); },
+                 "reduceKernel_Operator rejects a negative tol");
+    check_throws([&] { actionet::orthogonalize(S, r, Z, lanczos, 0, 0, -1.0); }, "orthogonalize rejects a negative tol");
+    check_same(actionet::reduceKernel_Operator(S, kK, halko, 0, 0, false),
+               actionet::reduceKernel_Operator(S, kK, halko, 0, 0, false, 1e-12), 0.0, "Halko kernel ignores tol");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -374,6 +397,7 @@ int main() {
     test_field_entry_points(d, d.dense, "dense");
     test_field_entry_points(d, d.sparse, "sparse");
     test_operator_policy_determinism(d);
+    test_tolerance(d);
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

@@ -106,8 +106,11 @@ namespace actionet {
 
     /// @brief Compute reduced ACTION kernel of S (cells × genes): the selected truncated SVD of
     ///        the centered matrix.
+    ///
+    /// @p tol is the convergence tolerance of Lanczos (see kLanczosTol). Halko ignores it.
     KernelReductionResult reduceKernel_Operator(const MatrixOperator& S, int k, int svd_alg = ALG_HALKO,
-                                                int max_it = 0, int seed = 0, bool verbose = true);
+                                                int max_it = 0, int seed = 0, bool verbose = true,
+                                                double tol = kLanczosTol);
 
     // ---- Field-returning entry points (R) -------------------------------------------------
 

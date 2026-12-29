@@ -755,6 +755,64 @@ void test_seeds_and_reproducibility() {
                 "seed 0 and seed 1 converge to identical singular values");
 }
 
+// Largest sine of the angles between span(U) and the first k columns of U_ref.
+double subspace_error(const arma::mat& U, const arma::mat& U_ref) {
+    const arma::mat Uk = U_ref.head_cols(U.n_cols);
+    return arma::norm(U - Uk * (Uk.t() * U), 2);
+}
+
+bool same_svd(const actionet::SVDResult& a, const actionet::SVDResult& b) {
+    return bitwise_equal(a.U, b.U) && bitwise_equal(a.V, b.V) && bitwise_equal_vec(a.sigma, b.sigma) &&
+           a.diagnostics.n_restarts == b.diagnostics.n_restarts && a.diagnostics.n_matvec == b.diagnostics.n_matvec;
+}
+
+void test_tolerance() {
+    // The convergence bound is relative to sigma_1, so a dominant sigma_1 leaves the trailing
+    // vectors inaccurate at the default; a tighter tolerance fixes them.
+    const arma::uword m = 600, n = 300;
+    const int k = 10;
+    arma::mat U = actionet::randNorm(m, n, 9101), V = actionet::randNorm(n, n, 9102);
+    actionet::orthonormalize(U);
+    actionet::orthonormalize(V);
+    arma::vec spec = arma::linspace<arma::vec>(1.0, 0.4, n);
+    spec(0) = 1000.0;
+    const arma::mat A = U * arma::diagmat(spec) * V.t();
+    const arma::sp_mat S(A);
+    const actionet::DenseMatrixOperator dense(A);
+    const actionet::SparseMatrixOperator sparse(S);
+
+    const actionet::SVDResult loose = actionet::svdLanczos(dense, k, 1000, 0, false);
+    const actionet::SVDResult tight = actionet::svdLanczos(dense, k, 1000, 0, false, 1e-10);
+    report(loose.diagnostics.converged && tight.diagnostics.converged, "tol: both solves converge");
+    report(subspace_error(loose.U, U) > 1e-3, "tol: a dominant sigma_1 limits the vectors at the default",
+           std::to_string(subspace_error(loose.U, U)));
+    check_small(subspace_error(tight.U, U), 1e-5, "tol = 1e-10: subspace error");
+    check_small(max_abs(tight.sigma / spec.head(k) - 1.0), 1e-10, "tol = 1e-10: relative sigma error");
+
+    // The dispatchers pass tol on, and their default is the solver's.
+    const auto lanczos = actionet::ALG_LANCZOS;
+    report(same_svd(actionet::runSVD_Operator(sparse, k, 0, 0, lanczos, false), actionet::svdLanczos(S, k, 1000, 0, false)) &&
+               same_svd(actionet::runSVD_InMemory(S, k, 0, 0, lanczos, false), actionet::svdLanczos(S, k, 1000, 0, false)) &&
+               same_svd(actionet::runSVD_InMemory(A, k, 0, 0, lanczos, false), loose),
+           "tol: the default of runSVD_* is that of svdLanczos");
+    report(same_svd(actionet::runSVD_Operator(dense, k, 0, 0, lanczos, false, 1e-10), tight) &&
+               same_svd(actionet::runSVD_InMemory(A, k, 0, 0, lanczos, false, 1e-10), tight) &&
+               same_svd(actionet::svdLanczos(A, k, 1000, 0, false, 1e-10), tight) &&
+               same_svd(actionet::runSVD_InMemory(S, k, 0, 0, lanczos, false, 1e-10),
+                        actionet::svdLanczos(S, k, 1000, 0, false, 1e-10)),
+           "tol: runSVD_* pass it to Lanczos");
+    for (const double bad : {-1e-5, std::numeric_limits<double>::quiet_NaN()}) {
+        check_throws<std::invalid_argument>([&] { actionet::runSVD_Operator(dense, k, 0, 0, lanczos, false, bad); },
+                                            "tol: runSVD_Operator rejects " + std::to_string(bad));
+        check_throws<std::invalid_argument>([&] { actionet::runSVD_InMemory(S, k, 0, 0, lanczos, false, bad); },
+                                            "tol: runSVD_InMemory rejects " + std::to_string(bad));
+    }
+    const auto halko = actionet::ALG_HALKO;
+    report(same_svd(actionet::runSVD_Operator(sparse, k, 0, 0, halko, false),
+                    actionet::runSVD_Operator(sparse, k, 0, 0, halko, false, 1e-12)),
+           "tol: Halko ignores it");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -773,6 +831,7 @@ int main() {
     test_cancellation();
     test_bitwise_thread_determinism();
     test_seeds_and_reproducibility();
+    test_tolerance();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

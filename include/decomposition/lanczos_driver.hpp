@@ -42,7 +42,7 @@ struct LanczosOptions {
     int block_size = 8;
     int work = 0;
     int max_restarts = 1000;
-    double tol = 1e-5;
+    double tol = kLanczosTol;
     std::uint64_t seed = 0;
     bool verbose = false;
 };

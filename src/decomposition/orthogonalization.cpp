@@ -280,7 +280,7 @@ namespace actionet {
     // appended to the history, solved from scratch: an update of the current truncated
     // reduction would put the removed directions back through the part it discarded.
     KernelReductionResult orthogonalize(const MatrixOperator& S, const KernelReductionResult& reduction,
-                                        const arma::mat& Z_raw, int svd_alg, int max_it, int seed) {
+                                        const arma::mat& Z_raw, int svd_alg, int max_it, int seed, double tol) {
         const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, "reduction");
         const arma::mat C_prior = historyFilter(reduction.A);
         const arma::uword p = C_prior.n_cols;
@@ -322,9 +322,8 @@ namespace actionet {
         stdout_printf("\tSolving for the corrected reduction ... ");
         FLUSH;
         const arma::uword k = reduction.sigma.n_elem;
-        const int k_solve = static_cast<int>(k);
         const RightFilteredOperator corrected(S, out.A, C);
-        SVDResult svd = runSVD_Operator(corrected, k_solve, max_it, seed, svd_alg, false);
+        SVDResult svd = runSVD_Operator(corrected, static_cast<int>(k), max_it, seed, svd_alg, false, tol);
         stdout_printf("done\n");
         FLUSH;
 
