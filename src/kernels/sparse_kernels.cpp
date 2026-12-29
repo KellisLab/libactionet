@@ -678,14 +678,6 @@ void spmm_t(const SparseView& A, const DenseView& X, arma::mat& Y, const Executi
     product(A, X, Y, true, pol, "spmm_t");
 }
 
-void spmv(const SparseView& A, const arma::vec& x, arma::vec& y, const ExecutionPolicy& pol) {
-    product(A, view_of(x), y, false, pol, "spmv");
-}
-
-void spmv_t(const SparseView& A, const arma::vec& x, arma::vec& y, const ExecutionPolicy& pol) {
-    product(A, view_of(x), y, true, pol, "spmv_t");
-}
-
 arma::mat group_sum(const SparseView& A, const arma::Col<arma::sword>& labels, arma::uword n_levels, int axis,
                     const ExecutionPolicy& pol) {
     check_sparse_input(A, "group_sum");

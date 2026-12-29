@@ -88,17 +88,13 @@ void test_kernels() {
         for (const arma::uword k : {arma::uword(0), arma::uword(1), arma::uword(3), arma::uword(4), arma::uword(37)}) {
             const std::string shape = std::to_string(m) + " x " + std::to_string(k);
             const arma::mat A = actionet::randNorm(m, k, 1 + m + k);
-            const arma::vec y = actionet::randNorm(m, 1, 2), x = actionet::randNorm(k, 1, 3), v = actionet::randNorm(m, 1, 4);
+            const arma::vec y = actionet::randNorm(m, 1, 2), x = actionet::randNorm(k, 1, 3);
             const arma::mat W = actionet::randNorm(k, 5, 5);
             const double tol = 1e-13 * static_cast<double>(m + k + 1);
 
             check("gemv_add " + shape, y + A * x, tol, [&](arma::mat& out, Engine, const auto& pol) {
                 out = y;
                 kn::gemv_add(A, x.memptr(), out.memptr(), pol);
-            }, false);
-            check("gemv_t " + shape, A.t() * y, tol, [&](arma::mat& out, Engine, const auto& pol) {
-                out.set_size(k, 1);
-                kn::gemv_t(A, y.memptr(), out.memptr(), pol);
             }, false);
             check("gemm_small " + shape, k == 0 ? arma::mat(m, 5, arma::fill::zeros) : arma::mat(A * W), tol,
                   [&](arma::mat& out, Engine engine, const auto& pol) {
@@ -111,14 +107,13 @@ void test_kernels() {
                       out(0) = kn::norm2(y.memptr(), static_cast<std::int64_t>(m), engine, pol);
                       kn::scaled_copy(y.memptr(), static_cast<std::int64_t>(m), -2.5, out.memptr() + 1, engine, pol);
                   });
-            const arma::vec shifted = y + 0.75 * v;
-            const arma::vec t = A.t() * shifted;
-            const arma::vec rest = shifted - A * t;
+            const arma::vec t = A.t() * y;
+            const arma::vec rest = y - A * t;
             check("project_out " + shape, arma::join_cols(arma::join_cols(arma::vec{arma::norm(rest)}, t), rest), 40 * tol * (1 + max_abs(t)),
                   [&](arma::mat& out, Engine engine, const auto& pol) {
                       out.set_size(1 + k + m, 1);
                       std::copy_n(y.memptr(), m, out.memptr() + 1 + k);
-                      out(0) = kn::project_out(A, out.memptr() + 1 + k, out.memptr() + 1, 0.75, v.memptr(), engine, pol);
+                      out(0) = kn::project_out(A, out.memptr() + 1 + k, out.memptr() + 1, engine, pol);
                   });
         }
     }
@@ -158,10 +153,41 @@ void test_kernels() {
     // project_out with X.rows == 0 and X.cols == 5 zeroes t and returns 0.0 for both engines.
     for (const Engine engine : {Engine::Team, Engine::Blas}) {
         arma::vec t(5, arma::fill::value(3.25));
-        const double norm = kn::project_out(kn::ColumnMajor(nullptr, 0, 5), nullptr, t.memptr(), 0.0, nullptr, engine);
+        const double norm = kn::project_out(kn::ColumnMajor(nullptr, 0, 5), nullptr, t.memptr(), engine);
         const std::string ename = engine == Engine::Team ? "Team" : "Blas";
         report(norm == 0.0 && max_abs(t) == 0.0, "project_out with 0 rows zeroes t (" + ename + ")");
     }
+}
+
+void test_divided_copy_and_right_solve() {
+    const arma::vec x = actionet::randNorm(3000, 1, 31);
+    // 1 / 1e-310 overflows, so the second case must divide.
+    for (const double s : {-2.5, 1e-310}) {
+        const arma::vec scaled = x * s;
+        check("divided_copy by " + num(s), x, s == 1e-310 ? 1e-12 : 1e-15, [&](arma::mat& out, Engine engine, const auto& pol) {
+            out.set_size(3000, 1);
+            kn::divided_copy(scaled.memptr(), 3000, s, out.memptr(), engine, pol);
+        });
+    }
+
+    for (const arma::uword l : {arma::uword(1), arma::uword(6), arma::uword(13)}) {
+        const arma::mat Y = actionet::randNorm(3000, l, 32 + l);
+        arma::mat R = arma::trimatu(actionet::randNorm(l, l, 33)) + 4.0 * arma::eye<arma::mat>(l, l);
+        const arma::mat product = Y * R;
+        if (l > 1) R(l - 1, 0) = std::numeric_limits<double>::quiet_NaN();  // below the diagonal: not read
+        check("right_solve_upper, " + std::to_string(l) + " columns", Y, 1e-12, [&](arma::mat& out, Engine engine, const auto& pol) {
+            out = product;
+            kn::right_solve_upper(out, R, engine, pol);
+        });
+    }
+    arma::mat Y(5, 3, arma::fill::ones);
+    bool threw = false;
+    try {
+        kn::right_solve_upper(Y, arma::mat(4, 4, arma::fill::eye));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    report(threw, "right_solve_upper rejects mismatched dimensions");
 }
 
 void test_rotate_columns() {
@@ -403,6 +429,7 @@ int main() {
     test_gram_cross();
     test_gemm_small_alpha_beta();
     test_compact_columns();
+    test_divided_copy_and_right_solve();
     test_rotate_columns();
     test_norm_range();
     test_halko_thread_counts();

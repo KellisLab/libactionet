@@ -72,6 +72,25 @@ void for_blocks(const Blocks& blocks, std::int64_t work, const ExecutionPolicy& 
     for (std::int64_t b = 0; b < n; ++b) body(blocks.begin(b), blocks.length(b), b);
 }
 
+// body(first row, rows, tile) for each block, with a scratch tile of tile_size doubles per thread.
+// body must not throw.
+template <class Body>
+void for_tiles(const Blocks& blocks, std::int64_t tile_size, std::int64_t work, const ExecutionPolicy& pol, Body&& body) {
+    const std::int64_t n = blocks.count();
+    const int team = resolve_team(n, work, pol);
+    std::vector<double> tiles(static_cast<std::size_t>(team * tile_size));
+    if (team == 1) {
+        for (std::int64_t b = 0; b < n; ++b) body(blocks.begin(b), blocks.length(b), tiles.data());
+        return;
+    }
+    #pragma omp parallel num_threads(team)
+    {
+        double* tile = tiles.data() + omp_get_thread_num() * tile_size;
+        #pragma omp for schedule(static)
+        for (std::int64_t b = 0; b < n; ++b) body(blocks.begin(b), blocks.length(b), tile);
+    }
+}
+
 // out[c] = sum over n rows of A(i, c) x[i]
 void dot_columns(const double* A, std::int64_t ld, std::int64_t cols, const double* x, std::int64_t n, double* out) {
     std::int64_t c = 0;
@@ -334,21 +353,6 @@ void gemv_add(const ColumnMajor& A, const double* x, double* y, const ExecutionP
     });
 }
 
-void gemv_t(const ColumnMajor& A, const double* x, double* y, const ExecutionPolicy& pol) {
-    throw_if(A.rows < 0 || A.cols < 0, "dense kernels: negative matrix dimensions");
-    if (A.cols == 0) return;
-    if (A.rows == 0) {
-        std::fill_n(y, A.cols, 0.0);
-        return;
-    }
-    const Blocks blocks{A.rows};
-    std::vector<double> partial(static_cast<std::size_t>(blocks.count() * A.cols));
-    for_blocks(blocks, work_product(A.rows, A.cols), pol, [&](std::int64_t r, std::int64_t m, std::int64_t b) {
-        dot_columns(A.data + r, A.rows, A.cols, x + r, m, partial.data() + b * A.cols);
-    });
-    sum_blocks(partial, A.cols, y);
-}
-
 void gram_cross(const ColumnMajor& X, const ColumnMajor& Y, double* G, Engine engine, const ExecutionPolicy& pol) {
     throw_if(X.rows < 0 || X.cols < 0 || Y.rows < 0 || Y.cols < 0,
              "dense kernels: negative matrix dimensions");
@@ -495,48 +499,20 @@ void compact_columns(arma::mat& Q, arma::uword active_cols, const arma::mat& tra
         return;
     }
 
-    const Blocks blocks{rows, kTileRows};
-    const std::int64_t n_blocks = blocks.count();
-    const std::int64_t work = work_product(rows, k, r);
-    const int team = resolve_team(n_blocks, work, pol);
-
-    const auto run_tile = [&](std::int64_t row0, std::int64_t m, double* buf) {
-        std::int64_t j = 0;
-        for (; j + 4 <= r; j += 4) {
-            gemm_tile_4(q_data + row0, rows, m, k, w_data + j * k, k,
-                        buf + j * m, m, 1.0, 0.0);
-        }
-        for (; j + 2 <= r; j += 2) {
-            gemm_tile_2(q_data + row0, rows, m, k, w_data + j * k, k,
-                        buf + j * m, m, 1.0, 0.0);
-        }
-        if (j < r) {
-            gemm_tile_1(q_data + row0, rows, m, k, w_data + j * k,
-                        buf + j * m, 1.0, 0.0);
-        }
-        for (std::int64_t col = 0; col < r; ++col) {
-            std::copy_n(buf + col * m, m, q_data + row0 + col * rows);
-        }
-    };
-
-    if (team == 1) {
-        std::vector<double> buf(static_cast<std::size_t>(std::min(rows, kTileRows) * r));
-        for (std::int64_t b = 0; b < n_blocks; ++b) {
-            run_tile(blocks.begin(b), blocks.length(b), buf.data());
-        }
-        return;
-    }
-
-    const std::size_t stride = static_cast<std::size_t>(kTileRows * r);
-    std::vector<double> buffers(static_cast<std::size_t>(team) * stride);
-    #pragma omp parallel num_threads(team)
-    {
-        double* buf = buffers.data() + static_cast<std::size_t>(omp_get_thread_num()) * stride;
-        #pragma omp for schedule(static)
-        for (std::int64_t b = 0; b < n_blocks; ++b) {
-            run_tile(blocks.begin(b), blocks.length(b), buf);
-        }
-    }
+    for_tiles({rows, kTileRows}, kTileRows * r, work_product(rows, k, r), pol,
+              [&](std::int64_t row0, std::int64_t m, double* tile) {
+                  std::int64_t j = 0;
+                  for (; j + 4 <= r; j += 4) {
+                      gemm_tile_4(q_data + row0, rows, m, k, w_data + j * k, k, tile + j * m, m, 1.0, 0.0);
+                  }
+                  for (; j + 2 <= r; j += 2) {
+                      gemm_tile_2(q_data + row0, rows, m, k, w_data + j * k, k, tile + j * m, m, 1.0, 0.0);
+                  }
+                  if (j < r) gemm_tile_1(q_data + row0, rows, m, k, w_data + j * k, tile + j * m, 1.0, 0.0);
+                  for (std::int64_t col = 0; col < r; ++col) {
+                      std::copy_n(tile + col * m, m, q_data + row0 + col * rows);
+                  }
+              });
 }
 
 double norm2(const double* x, std::int64_t n, Engine engine, const ExecutionPolicy& pol) {
@@ -566,70 +542,108 @@ void scaled_copy(const double* x, std::int64_t n, double a, double* y, Engine en
     });
 }
 
-double project_out(const ColumnMajor& X, double* y, double* t, double a, const double* v, Engine engine,
-                   const ExecutionPolicy& pol) {
+void divided_copy(const double* x, std::int64_t n, double s, double* y, Engine engine, const ExecutionPolicy& pol) {
+    const double inverse = 1.0 / s;
+    if (std::isfinite(inverse)) {
+        scaled_copy(x, n, inverse, y, engine, pol);
+    } else {
+        for (std::int64_t i = 0; i < n; ++i) y[i] = x[i] / s;
+    }
+}
+
+void right_solve_upper(arma::mat& Y, const arma::mat& R, Engine engine, const ExecutionPolicy& pol) {
+    throw_if(R.n_rows != R.n_cols || Y.n_cols != R.n_rows, "dense kernels: right_solve_upper needs a square R with one row "
+             "per column of Y (", R.n_rows, " x ", R.n_cols, " for ", Y.n_cols, " columns)");
+    const auto rows = static_cast<std::int64_t>(Y.n_rows);
+    const auto l = static_cast<std::int64_t>(Y.n_cols);
+    if (rows == 0 || l == 0) return;
+    double* y_data = Y.memptr();
+    if (engine == Engine::Blas) {
+        const int m = blas_int(rows), n = blas_int(l);
+        cblas_dtrsm(CblasColMajor, CblasRight, CblasUpper, CblasNoTrans, CblasNonUnit, m, n, 1.0, R.memptr(), n, y_data, m);
+        return;
+    }
+    const auto r = [&](std::int64_t i, std::int64_t j) { return R(static_cast<arma::uword>(i), static_cast<arma::uword>(j)); };
+    const std::int64_t entries = (l % 2 == 0) ? work_product(l / 2, l + 1) : work_product(l, (l / 2) + 1);
+    for_tiles({rows, kTileRows}, kTileRows * l, work_product(rows, entries), pol,
+              [&](std::int64_t row0, std::int64_t m, double* tile) {
+        for (std::int64_t j = 0; j < l; ++j) std::copy_n(y_data + row0 + j * rows, m, tile + j * kTileRows);
+        for (std::int64_t j = 0; j < l; ++j) {
+            double* bj = tile + j * kTileRows;
+            std::int64_t k = 0;
+            for (; k + 4 <= j; k += 4) {
+                const double* b0 = tile + k * kTileRows;
+                const double* b1 = b0 + kTileRows;
+                const double* b2 = b1 + kTileRows;
+                const double* b3 = b2 + kTileRows;
+                const double r0 = r(k, j), r1 = r(k + 1, j), r2 = r(k + 2, j), r3 = r(k + 3, j);
+                #pragma omp simd
+                for (std::int64_t i = 0; i < m; ++i) {
+                    bj[i] -= b0[i] * r0 + b1[i] * r1 + b2[i] * r2 + b3[i] * r3;
+                }
+            }
+            for (; k < j; ++k) {
+                const double* bk = tile + k * kTileRows;
+                const double rk = r(k, j);
+                #pragma omp simd
+                for (std::int64_t i = 0; i < m; ++i) bj[i] -= bk[i] * rk;
+            }
+            const double diag = r(j, j), inverse = 1.0 / diag;
+            if (std::isfinite(inverse)) {
+                #pragma omp simd
+                for (std::int64_t i = 0; i < m; ++i) bj[i] *= inverse;
+            } else {
+                #pragma omp simd
+                for (std::int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            }
+        }
+        for (std::int64_t j = 0; j < l; ++j) std::copy_n(tile + j * kTileRows, m, y_data + row0 + j * rows);
+    });
+}
+
+double project_out(const ColumnMajor& X, double* y, double* t, Engine engine, const ExecutionPolicy& pol) {
     throw_if(X.rows < 0 || X.cols < 0, "dense kernels: negative matrix dimensions");
     if (X.rows == 0) {
         if (X.cols > 0) std::fill_n(t, X.cols, 0.0);
         return 0.0;
     }
+    if (X.cols == 0) return norm2(y, X.rows, engine, pol);
     if (engine == Engine::Blas) {
         const int m = blas_int(X.rows);
         const int k = blas_int(X.cols);
-        if (v != nullptr) cblas_daxpy(m, a, v, 1, y, 1);
-        if (k > 0) {
-            cblas_dgemv(CblasColMajor, CblasTrans, m, k, 1.0, X.data, m, y, 1, 0.0, t, 1);
-            cblas_dgemv(CblasColMajor, CblasNoTrans, m, k, -1.0, X.data, m, t, 1, 1.0, y, 1);
-        }
+        cblas_dgemv(CblasColMajor, CblasTrans, m, k, 1.0, X.data, m, y, 1, 0.0, t, 1);
+        cblas_dgemv(CblasColMajor, CblasNoTrans, m, k, -1.0, X.data, m, t, 1, 1.0, y, 1);
         return cblas_dnrm2(m, y, 1);
     }
     const Blocks blocks{X.rows};
     const std::int64_t n_blocks = blocks.count();
-    const std::int64_t cols_plus = X.cols == std::numeric_limits<std::int64_t>::max() ? X.cols : X.cols + 1;
-    const std::int64_t work = work_product(X.rows, cols_plus);
     std::vector<double> squares(static_cast<std::size_t>(n_blocks));
-
-    if (X.cols == 0) {
-        for_blocks(blocks, work, pol, [&](std::int64_t r, std::int64_t m, std::int64_t b) {
-            if (v != nullptr) add_columns(v + r, X.rows, 1, &a, 1.0, m, y + r);
-            squares[static_cast<std::size_t>(b)] = sum_squares(y + r, m);
-        });
-        return norm_from_squares(squares, y, X.rows);
-    }
-
     std::vector<double> partial(static_cast<std::size_t>(n_blocks * X.cols));
-    const int team = resolve_team(n_blocks, work, pol);
+    const auto project = [&](std::int64_t b) {
+        const std::int64_t r = blocks.begin(b);
+        dot_columns(X.data + r, X.rows, X.cols, y + r, blocks.length(b), partial.data() + b * X.cols);
+    };
+    const auto subtract = [&](std::int64_t b) {
+        const std::int64_t r = blocks.begin(b), m = blocks.length(b);
+        add_columns(X.data + r, X.rows, X.cols, t, -1.0, m, y + r);
+        squares[static_cast<std::size_t>(b)] = sum_squares(y + r, m);
+    };
+    const int team = resolve_team(n_blocks, work_product(X.rows, X.cols + 1), pol);
     if (team == 1) {
-        for (std::int64_t b = 0; b < n_blocks; ++b) {
-            const std::int64_t r = blocks.begin(b), m = blocks.length(b);
-            if (v != nullptr) add_columns(v + r, X.rows, 1, &a, 1.0, m, y + r);
-            dot_columns(X.data + r, X.rows, X.cols, y + r, m, partial.data() + b * X.cols);
-        }
+        for (std::int64_t b = 0; b < n_blocks; ++b) project(b);
         sum_blocks(partial, X.cols, t);
-        for (std::int64_t b = 0; b < n_blocks; ++b) {
-            const std::int64_t r = blocks.begin(b), m = blocks.length(b);
-            add_columns(X.data + r, X.rows, X.cols, t, -1.0, m, y + r);
-            squares[static_cast<std::size_t>(b)] = sum_squares(y + r, m);
-        }
+        for (std::int64_t b = 0; b < n_blocks; ++b) subtract(b);
         return norm_from_squares(squares, y, X.rows);
     }
 
     #pragma omp parallel num_threads(team)
     {
         #pragma omp for schedule(static)
-        for (std::int64_t b = 0; b < n_blocks; ++b) {
-            const std::int64_t r = blocks.begin(b), m = blocks.length(b);
-            if (v != nullptr) add_columns(v + r, X.rows, 1, &a, 1.0, m, y + r);
-            dot_columns(X.data + r, X.rows, X.cols, y + r, m, partial.data() + b * X.cols);
-        }
+        for (std::int64_t b = 0; b < n_blocks; ++b) project(b);
         #pragma omp single
         sum_blocks(partial, X.cols, t);
         #pragma omp for schedule(static)
-        for (std::int64_t b = 0; b < n_blocks; ++b) {
-            const std::int64_t r = blocks.begin(b), m = blocks.length(b);
-            add_columns(X.data + r, X.rows, X.cols, t, -1.0, m, y + r);
-            squares[static_cast<std::size_t>(b)] = sum_squares(y + r, m);
-        }
+        for (std::int64_t b = 0; b < n_blocks; ++b) subtract(b);
     }
     return norm_from_squares(squares, y, X.rows);
 }

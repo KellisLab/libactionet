@@ -223,7 +223,6 @@ namespace actionet {
         }
 
         const SparseView& view() const noexcept { return view_; }
-        const ExecutionPolicy& policy() const noexcept { return policy_; }
 
     private:
         SparseView view_;

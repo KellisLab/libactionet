@@ -4,6 +4,7 @@
 #include "libactionet_config.hpp"
 #include "core/execution_policy.hpp"
 #include "kernels/dense_kernels.hpp"
+#include "utils_internal/svd_small.hpp"
 
 #include <cstdint>
 #include <random>
@@ -49,16 +50,6 @@ bool right_solve_triangular(arma::mat& Z, const arma::mat& R);
 
 /// Default relative tolerance below which a direction is treated as numerically dependent.
 constexpr double kRankRelTol = 1e-10;
-
-/// @brief SVD of a small square matrix: `A = U diag(s) V'`, `s` decreasing, U and V orthogonal.
-///
-/// Householder bidiagonalization and implicit QR diagonalization, with rotations applied by rows
-/// on the OpenMP team (kernels/dense_kernels.hpp) so LAPACK's BLAS thread pool is never woken
-/// and results do not depend on the thread count.
-///
-/// @return False if @p A has a NaN or infinite entry, or if the QR iteration does not converge.
-bool svd_small(const arma::mat& A, arma::mat& U, arma::vec& s, arma::mat& V,
-               const ExecutionPolicy& pol = {});
 
 /// @brief Replace the columns of @p Y by an orthonormal basis: `Y <- Q` with `Y = Q R` and
 /// `diag(R) >= 0`, by repeated Gram-Schmidt on the kernels of kernels/dense_kernels.hpp.

@@ -253,24 +253,24 @@ std::string check_product(const SparseView& A, const Refs& refs, Vals vals, bool
         }
     }
 
-    // Vector forms against sp_mat * vec and sp_mat.t() * vec.
+    // One column against sp_mat * vec and sp_mat.t() * vec.
     const arma::vec x = random_dense(n_src, 1, seed + 999);
     const arma::vec want = transpose ? arma::vec(refs.exact(vals).t() * x) : arma::vec(refs.exact(vals) * x);
-    arma::vec first;
+    arma::mat first;
     for (const int t : kThreadCounts) {
-        arma::vec y;
+        arma::mat y;
         if (transpose) {
-            kn::spmv_t(A, x, y, threads(t));
+            kn::spmm_t(A, arma::mat(x), y, threads(t));
         } else {
-            kn::spmv(A, x, y, threads(t));
+            kn::spmm(A, arma::mat(x), y, threads(t));
         }
         if (t == kThreadCounts[0]) {
             first = y;
         } else if (!bitwise(y, first)) {
-            return std::string(transpose ? "spmv_t" : "spmv") + ": n_threads=" + std::to_string(t) + " differs";
+            return std::string("one column: n_threads=") + std::to_string(t) + " differs";
         }
     }
-    if (!bitwise(first, want)) return std::string(transpose ? "spmv_t" : "spmv") + ": not bitwise equal to Armadillo";
+    if (!bitwise(first, want)) return "one column: not bitwise equal to Armadillo";
     return "";
 }
 
@@ -322,7 +322,7 @@ std::string check_sums(const SparseView& A, const Refs& refs, Vals vals) {
     }
     const arma::vec row_want = arma::vec(arma::sum(R, 1));
     const arma::vec row_sq_want = arma::vec(arma::sum(arma::square(R), 1));
-    const arma::vec col_via_spmv = arma::vec(R.t() * arma::vec(R.n_rows, arma::fill::ones));
+    const arma::vec col_via_product = arma::vec(R.t() * arma::vec(R.n_rows, arma::fill::ones));
 
     arma::vec rs1, cs1, rq1, cq1;
     for (const int t : kThreadCounts) {
@@ -341,7 +341,7 @@ std::string check_sums(const SparseView& A, const Refs& refs, Vals vals) {
     }
     if (!bitwise(rs1, row_want)) return "row_sums differs from sum(S, 1)";
     if (!bitwise(rq1, row_sq_want)) return "row_sum_sq differs from sum(square(S), 1)";
-    if (!bitwise(cs1, col_ref) || !bitwise(cs1, col_via_spmv)) return "col_sums differs from the serial loop or S.t() * 1";
+    if (!bitwise(cs1, col_ref) || !bitwise(cs1, col_via_product)) return "col_sums differs from the serial loop or S.t() * 1";
     if (!bitwise(cq1, col_sq_ref)) return "col_sum_sq differs from the serial loop";
     if (rel_err(cs1, arma::vec(arma::sum(R, 0).t())) > 1e-12) return "col_sums vs sum(S, 0) beyond 1e-12";
     if (rel_err(cq1, arma::vec(arma::sum(arma::square(R), 0).t())) > 1e-12) {
@@ -427,9 +427,9 @@ void test_dense_inputs() {
     arma::mat Z = random_dense(150, 4, 3);
     const arma::mat Z_want = Sq * Z;
     kn::spmm(actionet::view_of(Sq), Z, Z);
-    arma::vec z = random_dense(150, 1, 4);
-    const arma::vec z_want = Sq.t() * z;
-    kn::spmv_t(actionet::view_of(Sq), z, z);
+    arma::mat z = random_dense(150, 1, 4);
+    const arma::mat z_want = Sq.t() * z;
+    kn::spmm_t(actionet::view_of(Sq), z, z);
     report(bitwise(Z, Z_want) && bitwise(z, z_want), "output may alias the input (Y is X)");
 
     arma::mat inner;

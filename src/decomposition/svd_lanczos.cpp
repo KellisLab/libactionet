@@ -12,7 +12,7 @@ SVDResult svdLanczos(const MatrixOperator& A, const LanczosOptions& opt) {
 SVDResult svdLanczos(const MatrixOperator& A, int dim, int max_it, int seed, bool verbose, double tol) {
     LanczosOptions opt;
     opt.k = dim;
-    opt.max_restarts = (max_it <= 0) ? 1000 : max_it;
+    opt.max_restarts = max_it;
     opt.seed = static_cast<std::uint64_t>(seed);
     opt.verbose = verbose;
     opt.tol = tol;

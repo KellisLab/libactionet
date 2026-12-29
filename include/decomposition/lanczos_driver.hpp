@@ -41,7 +41,7 @@ struct LanczosOptions {
     int k = 30;
     int block_size = 8;
     int work = 0;
-    int max_restarts = 1000;
+    int max_restarts = kLanczosMaxRestarts;  ///< Values below 1 give the default.
     double tol = kLanczosTol;
     std::uint64_t seed = 0;
     bool verbose = false;
@@ -73,26 +73,13 @@ inline double lanczos_max_col_norm2(const arma::mat& M, kernels::Engine eng, con
     return out;
 }
 
-// dst = src / scale for a length-n vector (dst == src allowed), safe for subnormal scale.
-inline void lanczos_divide_vec(const double* src, std::int64_t n, double scale, double* dst,
-                               kernels::Engine eng, const ExecutionPolicy& pol) {
-    const double inv = 1.0 / scale;
-    if (std::isfinite(inv)) {
-        kernels::scaled_copy(src, n, inv, dst, eng, pol);
-    } else {
-        for (std::int64_t i = 0; i < n; ++i) {
-            dst[i] = src[i] / scale;
-        }
-    }
-}
-
-// dst = src / scale column-by-column so every scaled_copy length is <= d <= INT_MAX.
+// dst = src / scale, column by column so that every BLAS length fits an int.
 inline void lanczos_divide_mat(const arma::mat& src, double scale, arma::mat& dst,
                                kernels::Engine eng, const ExecutionPolicy& pol) {
     dst.set_size(src.n_rows, src.n_cols);
     const auto n_rows = static_cast<std::int64_t>(src.n_rows);
     for (arma::uword c = 0; c < src.n_cols; ++c) {
-        lanczos_divide_vec(src.colptr(c), n_rows, scale, dst.colptr(c), eng, pol);
+        kernels::divided_copy(src.colptr(c), n_rows, scale, dst.colptr(c), eng, pol);
     }
 }
 
@@ -105,74 +92,40 @@ inline double lanczos_project_vec_coupled(const arma::mat& Q1, arma::uword q1_co
                                           double* w, arma::uword d,
                                           double* h1, double* h2,
                                           kernels::Engine eng, const ExecutionPolicy& pol) {
-    const auto d_i64 = static_cast<std::int64_t>(d);
+    const auto rows = static_cast<std::int64_t>(d);
     if (q1_cols == 0 && q2_cols == 0) {
-        return kernels::norm2(w, d_i64, eng, pol);
+        return kernels::norm2(w, rows, eng, pol);
     }
+    const kernels::ColumnMajor basis[2] = {{Q1.memptr(), rows, static_cast<std::int64_t>(q1_cols)},
+                                           {Q2.memptr(), rows, static_cast<std::int64_t>(q2_cols)}};
+    std::vector<double> t(q1_cols + q2_cols);
+    double* const coef[2] = {t.data(), t.data() + q1_cols};
+    double* const total[2] = {h1, h2};
 
-    if (q2_cols == 0) {
-        const kernels::ColumnMajor Q1_view(Q1.memptr(), d_i64, static_cast<std::int64_t>(q1_cols));
-        std::vector<double> t1(q1_cols);
-        const auto pass = [&]() -> double {
-            const double norm = kernels::project_out(Q1_view, w, t1.data(), 0.0, nullptr, eng, pol);
-            if (h1 != nullptr) {
-                for (arma::uword i = 0; i < q1_cols; ++i) h1[i] += t1[i];
-            }
-            return norm;
-        };
-        const double n1 = pass();
-        double n2 = pass();
-        if (!std::isfinite(n1) || !std::isfinite(n2) || (n1 > 0.0 && n2 < 0.71 * n1)) {
-            n2 = pass();
+    const auto pass = [&]() -> double {
+        double norm = 0.0;
+        if (q1_cols == 0 || q2_cols == 0) {
+            const int only = q1_cols == 0 ? 1 : 0;
+            norm = kernels::project_out(basis[only], w, coef[only], eng, pol);
+        } else {
+            // Both coefficients come from the same w, so the pass is one projection off [Q1, Q2].
+            for (int i = 0; i < 2; ++i) kernels::gram_cross(basis[i], {w, rows, 1}, coef[i], eng, pol);
+            for (int i = 0; i < 2; ++i) kernels::gemm_small(basis[i], {coef[i], basis[i].cols, 1}, w, -1.0, 1.0, eng, pol);
+            norm = kernels::norm2(w, rows, eng, pol);
         }
-        return n2;
-    }
-
-    if (q1_cols == 0) {
-        const kernels::ColumnMajor Q2_view(Q2.memptr(), d_i64, static_cast<std::int64_t>(q2_cols));
-        std::vector<double> t2(q2_cols);
-        const auto pass = [&]() -> double {
-            const double norm = kernels::project_out(Q2_view, w, t2.data(), 0.0, nullptr, eng, pol);
-            if (h2 != nullptr) {
-                for (arma::uword i = 0; i < q2_cols; ++i) h2[i] += t2[i];
-            }
-            return norm;
-        };
-        const double n1 = pass();
-        double n2 = pass();
-        if (!std::isfinite(n1) || !std::isfinite(n2) || (n1 > 0.0 && n2 < 0.71 * n1)) {
-            n2 = pass();
+        for (int i = 0; i < 2; ++i) {
+            if (total[i] == nullptr) continue;
+            for (std::int64_t c = 0; c < basis[i].cols; ++c) total[i][c] += coef[i][c];
         }
-        return n2;
-    }
-
-    const kernels::ColumnMajor Q1_view(Q1.memptr(), d_i64, static_cast<std::int64_t>(q1_cols));
-    const kernels::ColumnMajor Q2_view(Q2.memptr(), d_i64, static_cast<std::int64_t>(q2_cols));
-    std::vector<double> t1(q1_cols);
-    std::vector<double> t2(q2_cols);
-    const auto coupled_pass = [&]() -> double {
-        const kernels::ColumnMajor w_view(w, d_i64, 1);
-        kernels::gram_cross(Q1_view, w_view, t1.data(), eng, pol);
-        kernels::gram_cross(Q2_view, w_view, t2.data(), eng, pol);
-        const kernels::ColumnMajor t1_view(t1.data(), static_cast<std::int64_t>(q1_cols), 1);
-        const kernels::ColumnMajor t2_view(t2.data(), static_cast<std::int64_t>(q2_cols), 1);
-        kernels::gemm_small(Q1_view, t1_view, w, -1.0, 1.0, eng, pol);
-        kernels::gemm_small(Q2_view, t2_view, w, -1.0, 1.0, eng, pol);
-        if (h1 != nullptr) {
-            for (arma::uword i = 0; i < q1_cols; ++i) h1[i] += t1[i];
-        }
-        if (h2 != nullptr) {
-            for (arma::uword i = 0; i < q2_cols; ++i) h2[i] += t2[i];
-        }
-        return kernels::norm2(w, d_i64, eng, pol);
+        return norm;
     };
 
-    const double n1 = coupled_pass();
-    double n2 = coupled_pass();
-    if (!std::isfinite(n1) || !std::isfinite(n2) || (n1 > 0.0 && n2 < 0.71 * n1)) {
-        n2 = coupled_pass();
+    const double first = pass();
+    double norm = pass();
+    if (!std::isfinite(first) || !std::isfinite(norm) || (first > 0.0 && norm < 0.71 * first)) {
+        norm = pass();
     }
-    return n2;
+    return norm;
 }
 
 // Generate a unit vector strictly orthogonal to S = [Q1(:, 0:q1_cols-1), Q2(:, 0:q2_cols-1)]
@@ -192,7 +145,7 @@ inline void lanczos_generate_breakdown_vec(const arma::mat& Q1, arma::uword q1_c
         const double z_norm = lanczos_project_vec_coupled(Q1, q1_cols, Q2, q2_cols,
                                                           z.memptr(), d, nullptr, nullptr, eng, pol);
         if (z_raw > 0.0 && z_norm > sqrt_eps * z_raw) {
-            lanczos_divide_vec(z.memptr(), d_i64, z_norm, dst, eng, pol);
+            kernels::divided_copy(z.memptr(), d_i64, z_norm, dst, eng, pol);
             return;
         }
     }
@@ -204,7 +157,7 @@ inline void lanczos_generate_breakdown_vec(const arma::mat& Q1, arma::uword q1_c
         const double z_norm = lanczos_project_vec_coupled(Q1, q1_cols, Q2, q2_cols,
                                                           z.memptr(), d, nullptr, nullptr, eng, pol);
         if (z_norm > canon_thresh) {
-            lanczos_divide_vec(z.memptr(), d_i64, z_norm, dst, eng, pol);
+            kernels::divided_copy(z.memptr(), d_i64, z_norm, dst, eng, pol);
             return;
         }
     }
@@ -369,7 +322,7 @@ void lanczos_orthonormalize_block(Backend& be, arma::mat& Q, arma::uword j, arma
         double* dst_col = in_place ? Q.colptr(j + c) : Q_out->colptr(c);
         if (rho > tau_bd) {
             R_new(c, c) = rho;
-            lanczos_divide_vec(w_col.memptr(), d_i64, rho, dst_col, eng, pol);
+            kernels::divided_copy(w_col.memptr(), d_i64, rho, dst_col, eng, pol);
         } else {
             R_new(c, c) = 0.0;
             if (in_place) {
@@ -439,7 +392,7 @@ void lanczos_factor_rectangular_residual(Backend& be, const arma::mat& V, arma::
         const double u_norm = lanczos_project_vec_coupled(V, w_cur, V_next, c,
                                                           u_col.memptr(), d, nullptr, nullptr, eng, pol);
         if (u_norm > tau_unit) {
-            lanczos_divide_vec(u_col.memptr(), d_i64, u_norm, V_next.colptr(c), eng, pol);
+            kernels::divided_copy(u_col.memptr(), d_i64, u_norm, V_next.colptr(c), eng, pol);
             is_signal[c] = true;
         } else {
             lanczos_generate_breakdown_vec(V, w_cur, V_next, c, d, rng, V_next.colptr(c), eng, pol);
@@ -462,15 +415,19 @@ void lanczos_factor_rectangular_residual(Backend& be, const arma::mat& V, arma::
     }
 }
 
+// k plus a guard of at least max(8, b) Ritz vectors, rounded up to whole blocks.
+inline arma::uword lanczos_guarded_dim(arma::uword k, arma::uword b) {
+    const arma::uword guard = std::max<arma::uword>(8, b);
+    return ((k + guard + b - 1) / b) * b;
+}
+
 // Guarded retained Ritz dimension r in [k, min(w_cur - 1, w - b_next)] with cluster protection.
 inline arma::uword lanczos_choose_retained_dim(arma::uword k, arma::uword b, arma::uword w,
                                                arma::uword w_cur, arma::uword b_next,
                                                const arma::vec& s_B) {
     const arma::uword r_max = std::min(w_cur - 1, w - b_next);
-    const arma::uword g_min = std::max<arma::uword>(8, b);
-    const arma::uword r_want = ((k + g_min + b - 1) / b) * b;
     const arma::uword r_two_blk = (w >= k + 2 * b_next) ? (w - 2 * b_next) : k;
-    const arma::uword r_base = std::min(r_max, std::max(k, std::min(r_want, r_two_blk)));
+    const arma::uword r_base = std::min(r_max, std::max(k, std::min(lanczos_guarded_dim(k, b), r_two_blk)));
 
     const arma::uword r_cluster_cap = std::min(r_max, r_two_blk);
     arma::uword r = r_base;
@@ -509,7 +466,7 @@ SVDResult lanczos(Backend& be, const LanczosOptions& opt) {
     if (!std::isfinite(opt.tol) || opt.tol < 0.0) {
         throw std::invalid_argument("Lanczos SVD: tol must be finite and non-negative");
     }
-    const int max_restarts = (opt.max_restarts <= 0) ? 1000 : opt.max_restarts;
+    const int max_restarts = (opt.max_restarts < 1) ? kLanczosMaxRestarts : opt.max_restarts;
     const CancellationScope cancel_scope(effective_token(be.execution_policy()));
     cancellation_point();
 
@@ -521,11 +478,9 @@ SVDResult lanczos(Backend& be, const LanczosOptions& opt) {
         1, std::min<arma::uword>(static_cast<arma::uword>(opt.k), d_small - 1));
     const arma::uword b0 = static_cast<arma::uword>(opt.block_size);
 
-    const arma::uword g_min = std::max<arma::uword>(8, b0);
-    const arma::uword r_align = ((k + g_min + b0 - 1) / b0) * b0;
     const arma::uword n_exp = std::max<arma::uword>(3, (16 + b0 - 1) / b0);
     const arma::uword w_raw = (opt.work == 0)
-                                  ? (r_align + n_exp * b0)
+                                  ? (detail::lanczos_guarded_dim(k, b0) + n_exp * b0)
                                   : std::max<arma::uword>(static_cast<arma::uword>(opt.work), k + 1);
     const arma::uword w = std::min(w_raw, d_small);
     const arma::uword b = (w == d_small) ? std::min(b0, w) : std::min(b0, w - k);

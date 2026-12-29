@@ -43,9 +43,6 @@ struct ColumnMajor {
 // y += A x
 void gemv_add(const ColumnMajor& A, const double* x, double* y, const ExecutionPolicy& pol = {});
 
-// y = A' x
-void gemv_t(const ColumnMajor& A, const double* x, double* y, const ExecutionPolicy& pol = {});
-
 // G = X' * Y (X.cols x Y.cols, column-major with leading dimension X.cols). Requires X.rows == Y.rows.
 void gram_cross(const ColumnMajor& X, const ColumnMajor& Y, double* G, Engine engine = Engine::Team,
                 const ExecutionPolicy& pol = {});
@@ -72,10 +69,18 @@ double norm2(const double* x, std::int64_t n, Engine engine = Engine::Team, cons
 void scaled_copy(const double* x, std::int64_t n, double a, double* y, Engine engine = Engine::Team,
                  const ExecutionPolicy& pol = {});
 
-// One step of Gram-Schmidt: y += a v (if v is given), then t = X' y and y -= X t.  Returns the
-// norm of the new y.  t needs X.cols entries.
-double project_out(const ColumnMajor& X, double* y, double* t, double a = 0.0, const double* v = nullptr,
-                   Engine engine = Engine::Team, const ExecutionPolicy& pol = {});
+// y = x / s, also where 1 / s overflows (s subnormal).  y may be x.
+void divided_copy(const double* x, std::int64_t n, double s, double* y, Engine engine = Engine::Team,
+                  const ExecutionPolicy& pol = {});
+
+// Y = Y R^-1 in place, for an upper triangular R with a nonzero diagonal (its lower part is not read).
+void right_solve_upper(arma::mat& Y, const arma::mat& R, Engine engine = Engine::Team,
+                       const ExecutionPolicy& pol = {});
+
+// One step of Gram-Schmidt: t = X' y and y -= X t.  Returns the norm of the new y.  t needs X.cols
+// entries.
+double project_out(const ColumnMajor& X, double* y, double* t, Engine engine = Engine::Team,
+                   const ExecutionPolicy& pol = {});
 
 // A plane rotation of columns p = col and q = col + 1: (p, q) <- (c p + s q, c q - s p).
 struct Rotation {

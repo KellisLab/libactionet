@@ -65,9 +65,6 @@ void spmm_rows(const SparseView& A, const arma::mat& Xt, arma::mat& Yt, const Ex
 void spmm_t(const SparseView& A, const arma::mat& X, arma::mat& Y, const ExecutionPolicy& pol = {});
 void spmm_t(const SparseView& A, const DenseView& X, arma::mat& Y, const ExecutionPolicy& pol = {});
 
-void spmv(const SparseView& A, const arma::vec& x, arma::vec& y, const ExecutionPolicy& pol = {});
-void spmv_t(const SparseView& A, const arma::vec& x, arma::vec& y, const ExecutionPolicy& pol = {});
-
 // Per-group sums; negative labels are skipped, labels >= n_levels throw.
 //   axis 0: labels index rows;    G(j, g) = sum of A(i, j) over i with labels(i) == g; G is cols x n_levels.
 //   axis 1: labels index columns; G(i, g) = sum of A(i, j) over j with labels(j) == g; G is rows x n_levels.
@@ -77,7 +74,7 @@ arma::mat group_sum(const SparseView& A, const arma::Col<arma::sword>& labels, a
 
 // Sums of the stored values (of their squares) per row or column, in increasing
 // inner index.  row_sums and row_sum_sq match Armadillo's sum(S, 1) and
-// sum(square(S), 1) bitwise.  col_sums equals spmv_t with a vector of ones;
+// sum(square(S), 1) bitwise.  col_sums equals spmm_t with a column of ones;
 // Armadillo's sum(S, 0) uses two interleaved accumulators instead.
 arma::vec row_sums(const SparseView& A, const ExecutionPolicy& pol = {});
 arma::vec col_sums(const SparseView& A, const ExecutionPolicy& pol = {});

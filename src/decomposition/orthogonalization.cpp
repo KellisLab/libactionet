@@ -117,7 +117,7 @@ namespace {
         arma::vec t(prior.n_cols);
         const auto remove_prior = [&](arma::mat& Z) {
             for (arma::uword j = 0; j < Z.n_cols; ++j) {
-                actionet::kernels::project_out(prior, Z.colptr(j), t.memptr(), 0.0, nullptr, engine, pol);
+                actionet::kernels::project_out(prior, Z.colptr(j), t.memptr(), engine, pol);
             }
         };
         arma::mat Z = Z_raw;

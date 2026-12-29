@@ -15,10 +15,8 @@ namespace actionet {
             switch (algorithm) {
                 case ALG_HALKO:
                     return 5;
-                case ALG_LANCZOS:
-                    return 1000;
                 default:
-                    return 1000;
+                    return kLanczosMaxRestarts;
             }
         }
 

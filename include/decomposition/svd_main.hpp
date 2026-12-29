@@ -17,6 +17,9 @@ namespace actionet {
     constexpr int ALG_LANCZOS = 0;
     constexpr int ALG_HALKO   = 1;
 
+    /// Default limit on Lanczos restarts.
+    constexpr int kLanczosMaxRestarts = 1000;
+
     /// Default convergence tolerance of Lanczos.  A component i has converged when the norm of its
     /// residual A' u_i - sigma_i v_i is at most tol * sigma_1.
     ///
