@@ -7,6 +7,21 @@
 #include <string>
 #include <vector>
 
+// Path-based transfers of H5AD matrices (dense, CSR, CSC).
+//
+// Thread-safety. Every function here may be called from any thread, and next
+// to the backed compute operators:
+//
+// - HDF5 calls are serialized for the whole process. Each open, read, write,
+//   flush and close runs in a guarded section (io/h5_guard.hpp); planning,
+//   packing and the transform of the values run between the sections. A
+//   transfer therefore blocks other HDF5 users for one read or one write at a
+//   time, not for its whole duration. fsync runs outside the sections.
+// - Files are not protected from each other's writers: two transfers must not
+//   write the same destination file at the same time. Python gives each
+//   rewrite a private temporary destination.
+// - The functions have no cancellation point.
+
 namespace actionet::h5ad {
 
 enum class MatrixEncoding {

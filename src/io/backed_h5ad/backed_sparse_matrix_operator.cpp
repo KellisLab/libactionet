@@ -2,6 +2,7 @@
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
 
 #include "_h5_utils.hpp"
+#include "chunk_reader.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,42 +18,56 @@
 
 #include <omp.h>
 
+// HDF5 access: every read goes through reader_ (chunk_reader.hpp), which takes
+// an H5Guard for the HDF5 calls of that read only.  No code in this file
+// holds a guard, so decoding, transforms and products, and the OpenMP
+// regions, always run outside the HDF5 lock.
+
 namespace {
     using actionet::detail::h5::check_h5;
-    using actionet::detail::h5::read_double_points;
-    using actionet::detail::h5::read_double_slice;
-    using actionet::detail::h5::read_indices_slice;
-    using actionet::detail::h5::read_1d_slice_raw;
+    using actionet::detail::h5::SparseChunkReader;
     using actionet::detail::h5::validate_and_cast_index;
 
-    constexpr size_t kSelectiveSieveBytes = 4ULL * 1024;
     // HDF5 point selection over a contiguous dataset turns into one data-sieve
-    // read per touched block. At atlas scale, millions of otherwise efficient
-    // 4 KiB reads lose badly to one sequential pass on cold or network-backed
-    // storage. Reserve point reads for genuinely sparse hits; broader feature
-    // sets use the compact index scan plus one sequential value read.
+    // read per touched block (kOperatorSieveBytes, 4 KiB). At atlas scale,
+    // millions of otherwise efficient 4 KiB reads lose badly to one sequential
+    // pass on cold or network-backed storage. Reserve point reads for
+    // genuinely sparse hits; broader feature sets use the compact index scan
+    // plus one sequential value read.
     constexpr double kPointReadMaxBlockFraction = 0.05;
     constexpr arma::uword kDirectSelectedRowLimit = 4096;
     constexpr unsigned int kMaxSelectiveScanThreads = 8;
     // Matches the dense operator's default slab budget.
     constexpr size_t kAutoTargetChunkByteCap = 256ULL * 1024 * 1024;
-
-    template <typename T>
-    std::vector<T> read_integer_slice(
-        hid_t dataset,
-        unsigned long long start,
-        unsigned long long count,
-        hid_t memory_type,
-        const char* error_context) {
-        std::vector<T> values(static_cast<size_t>(count));
-        read_1d_slice_raw(dataset, memory_type, start, count, values.data(),
-                          error_context);
-        return values;
-    }
 } // namespace
 
 namespace actionet {
     BackedSparseMatrixOperator::BackedSparseMatrixOperator(
+        const std::string& file_path,
+        const std::string& group_path,
+        arma::uword chunk_size,
+        const std::vector<double>& row_scale_factors,
+        bool apply_log1p,
+        double log_scale,
+        size_t io_target_chunk_bytes,
+        double io_target_chunk_fraction_of_cap,
+        int n_threads)
+        : BackedSparseMatrixOperator(
+              SparseChunkReader::open(file_path, group_path, "BackedSparseMatrixOperator"),
+              file_path,
+              group_path,
+              chunk_size,
+              row_scale_factors,
+              apply_log1p,
+              log_scale,
+              io_target_chunk_bytes,
+              io_target_chunk_fraction_of_cap,
+              n_threads) {}
+
+    // The reader is owned by a member before the body runs: whatever throws below, its
+    // destructor closes the file, the group and the datasets.
+    BackedSparseMatrixOperator::BackedSparseMatrixOperator(
+        std::unique_ptr<detail::h5::SparseChunkReader> reader,
         const std::string& file_path,
         const std::string& group_path,
         arma::uword chunk_size,
@@ -71,104 +86,26 @@ namespace actionet {
           no_transform_(row_scale_factors.empty() && !apply_log1p),
           chunk_size_(std::max<arma::uword>(1, chunk_size)),
           target_chunk_nnz_(0),
-          data_item_size_(0),
-          indices_item_size_(0),
-          indices_are_signed_(true),
-          data_layout_(H5D_LAYOUT_ERROR),
-          data_io_block_elements_(1),
           n_obs_(0),
           n_var_(0),
           n_threads_(static_cast<unsigned int>(std::max(0, n_threads))),
-          file_id_(-1),
-          group_id_(-1),
-          data_ds_(-1),
-          indices_ds_(-1),
-          indptr_ds_(-1) {
+          reader_(std::move(reader)) {
 
-        const auto matrix_info = h5ad::inspect_matrix(file_path_, group_path_);
-        check_h5(
-            matrix_info.encoding == h5ad::MatrixEncoding::CSR ||
-                matrix_info.encoding == h5ad::MatrixEncoding::CSC,
-            "BackedSparseMatrixOperator requires a sparse H5AD matrix");
+        check_h5(reader_ != nullptr, "BackedSparseMatrixOperator requires an open reader");
+        const auto& matrix_info = reader_->info();
         check_h5(
             matrix_info.rows <= std::numeric_limits<arma::uword>::max() &&
                 matrix_info.cols <= std::numeric_limits<arma::uword>::max(),
             "Sparse H5AD shape exceeds the compute operator index range");
-        is_csr_ = matrix_info.encoding == h5ad::MatrixEncoding::CSR;
+        is_csr_ = reader_->is_csr();
         n_obs_ = static_cast<arma::uword>(matrix_info.rows);
         n_var_ = static_cast<arma::uword>(matrix_info.cols);
 
-        // From here on we open HDF5 identifiers into the raw hid_t members.
-        // A throw during construction does NOT run the destructor, so guard the
-        // whole open/validate sequence and release any partially-acquired
-        // handles before rethrowing to avoid leaking file/group/dataset ids.
-        try {
-        file_id_ = actionet::detail::h5::open_h5_readonly(
-            file_path_, "BackedSparseMatrixOperator", kSelectiveSieveBytes);
-
-        group_id_ = H5Gopen2(file_id_, group_path_.c_str(), H5P_DEFAULT);
-        check_h5(group_id_ >= 0, "Failed to open sparse matrix group path");
-
-        data_ds_ = H5Dopen2(group_id_, "data", H5P_DEFAULT);
-        indices_ds_ = H5Dopen2(group_id_, "indices", H5P_DEFAULT);
-        indptr_ds_ = H5Dopen2(group_id_, "indptr", H5P_DEFAULT);
-        check_h5(data_ds_ >= 0 && indices_ds_ >= 0 && indptr_ds_ >= 0,
-                 "Missing sparse datasets data/indices/indptr");
-
+        // The reader read the pointers when it opened the matrix, and checked
+        // that they are non-negative and non-decreasing and run from 0 to nnz.
         {
-            actionet::detail::h5::Type data_type(H5Dget_type(data_ds_));
-            actionet::detail::h5::Type indices_type(H5Dget_type(indices_ds_));
-            check_h5(
-                static_cast<bool>(data_type) && static_cast<bool>(indices_type),
-                "Failed to inspect sparse dataset types");
-            data_item_size_ = H5Tget_size(data_type.get());
-            indices_item_size_ = H5Tget_size(indices_type.get());
-            check_h5(data_item_size_ > 0, "Sparse data dtype has zero width");
-            check_h5(
-                H5Tget_class(indices_type.get()) == H5T_INTEGER &&
-                    indices_item_size_ > 0 && indices_item_size_ <= 8,
-                "Sparse indices must use an integer dtype no wider than 64 bits");
-            indices_are_signed_ = H5Tget_sign(indices_type.get()) != H5T_SGN_NONE;
-
-            actionet::detail::h5::Property dcpl(H5Dget_create_plist(data_ds_));
-            check_h5(static_cast<bool>(dcpl), "Failed to inspect sparse data layout");
-            data_layout_ = H5Pget_layout(dcpl.get());
-            if (data_layout_ == H5D_CHUNKED) {
-                hsize_t chunk_extent[1] = {0};
-                check_h5(
-                    H5Pget_chunk(dcpl.get(), 1, chunk_extent) == 1 &&
-                        chunk_extent[0] > 0,
-                    "Sparse data must use one-dimensional HDF5 chunks");
-                data_io_block_elements_ = chunk_extent[0];
-            } else if (data_layout_ == H5D_CONTIGUOUS) {
-                data_io_block_elements_ = static_cast<hsize_t>(
-                    std::max<size_t>(1, kSelectiveSieveBytes / data_item_size_));
-            } else {
-                data_io_block_elements_ = std::numeric_limits<hsize_t>::max();
-            }
-        }
-
-        actionet::detail::h5::Space indptr_space(H5Dget_space(indptr_ds_));
-        check_h5(static_cast<bool>(indptr_space), "Failed to get indptr dataspace");
-        check_h5(H5Sget_simple_extent_ndims(indptr_space.get()) == 1, "indptr must be 1D");
-        hsize_t indptr_dim[1] = {0};
-        check_h5(H5Sget_simple_extent_dims(indptr_space.get(), indptr_dim, nullptr) == 1,
-                 "Failed to get indptr dimensions");
-        indptr_.assign(static_cast<size_t>(indptr_dim[0]), 0ULL);
-        if (!indptr_.empty()) {
-            // Read indptr using H5T_NATIVE_LLONG (signed 64-bit) to handle both
-            // int32-stored (common for NNZ < 2^31) and int64-stored (large matrices)
-            // indptr arrays. HDF5 converts int32 -> int64 automatically.
-            // We then copy into the uint64 indptr_ vector, which is safe because
-            // valid indptr values are always non-negative.
-            std::vector<long long> indptr_signed(static_cast<size_t>(indptr_dim[0]), 0LL);
-            check_h5(H5Dread(indptr_ds_, H5T_NATIVE_LLONG, H5S_ALL, H5S_ALL, H5P_DEFAULT,
-                             indptr_signed.data()) >= 0,
-                     "Failed to read indptr");
-            for (size_t i = 0; i < indptr_signed.size(); ++i) {
-                check_h5(indptr_signed[i] >= 0, "indptr contains negative value");
-                indptr_[i] = static_cast<unsigned long long>(indptr_signed[i]);
-            }
+            const std::vector<std::uint64_t> stored = reader_->take_indptr();
+            indptr_.assign(stored.begin(), stored.end());
         }
 
         const size_t expected = static_cast<size_t>((is_csr_ ? n_obs_ : n_var_) + 1);
@@ -207,101 +144,20 @@ namespace actionet {
         }
         check_h5(std::isfinite(log_scale_) && log_scale_ > 0.0,
                  "log_scale must be finite and > 0");
-        } catch (...) {
-            // Release any handles opened above before the exception propagates;
-            // the destructor will not run for a throwing constructor.
-            close_handles_();
-            throw;
-        }
-    }
-
-    void BackedSparseMatrixOperator::close_handles_() {
-        if (indptr_ds_ >= 0) { H5Dclose(indptr_ds_); indptr_ds_ = -1; }
-        if (indices_ds_ >= 0) { H5Dclose(indices_ds_); indices_ds_ = -1; }
-        if (data_ds_ >= 0) { H5Dclose(data_ds_); data_ds_ = -1; }
-        if (group_id_ >= 0) { H5Gclose(group_id_); group_id_ = -1; }
-        if (file_id_ >= 0) { H5Fclose(file_id_); file_id_ = -1; }
     }
 
     void BackedSparseMatrixOperator::close() {
-        close_handles_();
+        // Closes the file, the group and the datasets (one guarded section).
+        reader_.reset();
         // Assigning an empty cache releases the buffers; clear() would keep them.
         chunk_cache_ = ChunkCache{};
     }
 
-    BackedSparseMatrixOperator::~BackedSparseMatrixOperator() {
-        close_handles_();
-    }
-
-    BackedSparseMatrixOperator::BackedSparseMatrixOperator(BackedSparseMatrixOperator&& other) noexcept
-        : file_path_(std::move(other.file_path_)),
-          group_path_(std::move(other.group_path_)),
-          is_csr_(other.is_csr_),
-          apply_log1p_(other.apply_log1p_),
-          log_scale_(other.log_scale_),
-          has_row_scale_(other.has_row_scale_),
-          no_transform_(other.no_transform_),
-          chunk_size_(other.chunk_size_),
-          target_chunk_nnz_(other.target_chunk_nnz_),
-          data_item_size_(other.data_item_size_),
-          indices_item_size_(other.indices_item_size_),
-          indices_are_signed_(other.indices_are_signed_),
-          data_layout_(other.data_layout_),
-          data_io_block_elements_(other.data_io_block_elements_),
-          n_obs_(other.n_obs_),
-          n_var_(other.n_var_),
-          row_scale_(std::move(other.row_scale_)),
-          n_threads_(other.n_threads_),
-          file_id_(other.file_id_),
-          group_id_(other.group_id_),
-          data_ds_(other.data_ds_),
-          indices_ds_(other.indices_ds_),
-          indptr_ds_(other.indptr_ds_),
-          indptr_(std::move(other.indptr_)),
-          chunk_cache_(std::move(other.chunk_cache_)) {
-        other.file_id_ = -1;
-        other.group_id_ = -1;
-        other.data_ds_ = -1;
-        other.indices_ds_ = -1;
-        other.indptr_ds_ = -1;
-    }
-
-    BackedSparseMatrixOperator& BackedSparseMatrixOperator::operator=(BackedSparseMatrixOperator&& other) noexcept {
-        if (this != &other) {
-            close_handles_();
-            file_path_ = std::move(other.file_path_);
-            group_path_ = std::move(other.group_path_);
-            is_csr_ = other.is_csr_;
-            apply_log1p_ = other.apply_log1p_;
-            log_scale_ = other.log_scale_;
-            has_row_scale_ = other.has_row_scale_;
-            no_transform_ = other.no_transform_;
-            chunk_size_ = other.chunk_size_;
-            target_chunk_nnz_ = other.target_chunk_nnz_;
-            data_item_size_ = other.data_item_size_;
-            indices_item_size_ = other.indices_item_size_;
-            indices_are_signed_ = other.indices_are_signed_;
-            data_layout_ = other.data_layout_;
-            data_io_block_elements_ = other.data_io_block_elements_;
-            n_obs_ = other.n_obs_;
-            n_var_ = other.n_var_;
-            row_scale_ = std::move(other.row_scale_);
-            n_threads_ = other.n_threads_;
-            file_id_ = other.file_id_;
-            group_id_ = other.group_id_;
-            data_ds_ = other.data_ds_;
-            indices_ds_ = other.indices_ds_;
-            indptr_ds_ = other.indptr_ds_;
-            indptr_ = std::move(other.indptr_);
-            chunk_cache_ = std::move(other.chunk_cache_);
-            other.file_id_ = -1;
-            other.group_id_ = -1;
-            other.data_ds_ = -1;
-            other.indices_ds_ = -1;
-            other.indptr_ds_ = -1;
-        }
-        return *this;
-    }
+    // Out of line: the reader is an incomplete type in the header.
+    BackedSparseMatrixOperator::~BackedSparseMatrixOperator() = default;
+    BackedSparseMatrixOperator::BackedSparseMatrixOperator(BackedSparseMatrixOperator&& other) noexcept = default;
+    BackedSparseMatrixOperator& BackedSparseMatrixOperator::operator=(BackedSparseMatrixOperator&& other) noexcept =
+        default;
 
     void BackedSparseMatrixOperator::read_data_indices_slice_(
         unsigned long long start, unsigned long long count,
@@ -312,12 +168,11 @@ namespace actionet {
             return;
         }
 
-        // RAII helpers: dataspaces cannot leak if a read throws mid-way.
-        read_double_slice(data_ds_, start, count, data);
+        // Two guarded reads; the checks below run outside the HDF5 lock.
+        reader_->read_data_double(start, count, data);
         // Sign-dispatched read rejects negative stored indices instead of
         // silently wrapping them to a huge unsigned value.
-        std::vector<std::uint64_t> raw =
-            read_indices_slice(indices_ds_, start, count);
+        std::vector<std::uint64_t> raw = reader_->read_indices(start, count);
         // Every caller uses these as a minor-axis coordinate (column for CSR,
         // row for CSC). Validate against the minor extent so a corrupt source
         // cannot drive an out-of-bounds access in a downstream kernel.
@@ -898,39 +753,35 @@ namespace actionet {
                 }
             };
 
-            if (indices_item_size_ <= 4) {
-                if (indices_are_signed_) {
-                    collect(read_integer_slice<std::int32_t>(
-                        indices_ds_,
+            // The read is one guarded section; the parallel scan in
+            // collect() runs after it.
+            if (reader_->indices_item_size() <= 4) {
+                if (reader_->indices_are_signed()) {
+                    collect(reader_->read_indices_as<std::int32_t>(
                         nnz_start,
                         nnz_count,
-                        H5T_NATIVE_INT32,
                         "Failed to read compact signed sparse indices"));
                 } else {
-                    collect(read_integer_slice<std::uint32_t>(
-                        indices_ds_,
+                    collect(reader_->read_indices_as<std::uint32_t>(
                         nnz_start,
                         nnz_count,
-                        H5T_NATIVE_UINT32,
                         "Failed to read compact unsigned sparse indices"));
                 }
-            } else if (indices_are_signed_) {
-                collect(read_integer_slice<std::int64_t>(
-                    indices_ds_,
+            } else if (reader_->indices_are_signed()) {
+                collect(reader_->read_indices_as<std::int64_t>(
                     nnz_start,
                     nnz_count,
-                    H5T_NATIVE_INT64,
                     "Failed to read signed sparse indices"));
             } else {
-                collect(read_integer_slice<std::uint64_t>(
-                    indices_ds_,
+                collect(reader_->read_indices_as<std::uint64_t>(
                     nnz_start,
                     nnz_count,
-                    H5T_NATIVE_UINT64,
                     "Failed to read unsigned sparse indices"));
             }
         };
 
+        const hsize_t data_io_block_elements = reader_->data_io_block_elements();
+        const H5D_layout_t data_layout = reader_->data_layout();
         auto materialize_matches = [&](const std::vector<Match>& matches,
                                        unsigned long long nnz_start,
                                        unsigned long long nnz_end) {
@@ -939,12 +790,12 @@ namespace actionet {
             }
 
             const hsize_t first_block =
-                matches.front().position / data_io_block_elements_;
+                matches.front().position / data_io_block_elements;
             hsize_t previous_block = first_block;
             unsigned long long touched_blocks = 1;
             for (size_t i = 1; i < matches.size(); ++i) {
                 const hsize_t block =
-                    matches[i].position / data_io_block_elements_;
+                    matches[i].position / data_io_block_elements;
                 if (block != previous_block) {
                     ++touched_blocks;
                     previous_block = block;
@@ -952,14 +803,14 @@ namespace actionet {
             }
 
             const hsize_t source_first_block =
-                static_cast<hsize_t>(nnz_start) / data_io_block_elements_;
+                static_cast<hsize_t>(nnz_start) / data_io_block_elements;
             const hsize_t source_last_block =
-                static_cast<hsize_t>(nnz_end - 1) / data_io_block_elements_;
+                static_cast<hsize_t>(nnz_end - 1) / data_io_block_elements;
             const unsigned long long source_blocks =
                 static_cast<unsigned long long>(
                     source_last_block - source_first_block + 1);
             const bool use_points =
-                data_layout_ != H5D_COMPACT &&
+                data_layout != H5D_COMPACT &&
                 static_cast<double>(touched_blocks) <=
                     kPointReadMaxBlockFraction *
                         static_cast<double>(source_blocks);
@@ -971,14 +822,14 @@ namespace actionet {
                 for (const Match& match : matches) {
                     positions.push_back(match.position);
                 }
-                read_double_points(data_ds_, positions, values);
+                reader_->read_data_points_double(positions, values);
                 for (size_t i = 0; i < matches.size(); ++i) {
                     const Match& match = matches[i];
                     out(match.output_row, match.output_col) =
                         transform_value_(match.source_row, values[i]);
                 }
             } else {
-                read_double_slice(data_ds_, nnz_start, nnz_end - nnz_start, values);
+                reader_->read_data_double(nnz_start, nnz_end - nnz_start, values);
                 for (const Match& match : matches) {
                     out(match.output_row, match.output_col) =
                         transform_value_(

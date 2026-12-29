@@ -2,6 +2,7 @@
 #include "io/backed_h5ad/lazy_transform.hpp"
 
 #include "_h5_utils.hpp"
+#include "chunk_reader.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,10 +15,30 @@
 #include <unordered_map>
 #include <utility>
 
+// Guarded sections (io/h5_guard.hpp) in this file:
+//
+// - every helper that is a sequence of HDF5 calls takes a guard for its whole
+//   body (attributes, shapes, layouts, filters, creation of groups and
+//   datasets, one read, one write);
+// - the transfer functions take one guard for the setup of the destination,
+//   one per read and per write (inside the helpers), one for the flush, and
+//   one for the inventory of the result.  Planning, packing, the transform and
+//   every conversion of values run between guards, never inside one;
+// - fsync runs outside (flush_and_fsync_file).
+//
+// No function here has a cancellation point.
+
 namespace {
 
 using actionet::detail::h5::check_h5;
+using actionet::detail::h5::dataset_shape;
 using actionet::detail::h5::flush_and_fsync_file;
+using actionet::detail::h5::OpenMatrix;
+using actionet::detail::h5::read_1d_slice_raw;
+using actionet::detail::h5::read_2d_rows_raw;
+using actionet::detail::h5::read_indices_slice;
+using actionet::detail::h5::read_integer_1d;
+using actionet::h5::H5Guard;
 using Clock = std::chrono::steady_clock;
 
 double elapsed_seconds(Clock::time_point started) {
@@ -65,6 +86,7 @@ H5File open_readwrite(const std::string& path, const char* context) {
 }
 
 std::string read_string_attr(hid_t object, const char* name) {
+    const H5Guard guard;
     if (H5Aexists(object, name) <= 0) {
         return "";
     }
@@ -108,6 +130,7 @@ std::string read_string_attr(hid_t object, const char* name) {
 }
 
 void write_string_attr(hid_t object, const char* name, const std::string& value) {
+    const H5Guard guard;
     H5Type type(H5Tcopy(H5T_C_S1));
     check_h5(static_cast<bool>(type), "Failed to create HDF5 string attribute type");
     check_h5(H5Tset_size(type.get(), H5T_VARIABLE) >= 0,
@@ -124,6 +147,7 @@ void write_string_attr(hid_t object, const char* name, const std::string& value)
 }
 
 std::vector<std::uint64_t> read_shape_attr(hid_t object) {
+    const H5Guard guard;
     if (H5Aexists(object, "shape") <= 0) {
         throw std::runtime_error("Missing H5AD sparse shape attribute");
     }
@@ -153,6 +177,7 @@ void write_shape_attr(hid_t object, std::uint64_t rows, std::uint64_t cols) {
     }
     const long long shape[2] = {static_cast<long long>(rows), static_cast<long long>(cols)};
     const hsize_t dims[1] = {2};
+    const H5Guard guard;
     H5Space space(H5Screate_simple(1, dims, nullptr));
     H5Attr attr(H5Acreate2(object, "shape", H5T_STD_I64LE, space.get(),
                            H5P_DEFAULT, H5P_DEFAULT));
@@ -162,20 +187,8 @@ void write_shape_attr(hid_t object, std::uint64_t rows, std::uint64_t cols) {
              "Failed to write H5AD sparse shape attribute");
 }
 
-std::vector<hsize_t> dataset_shape(hid_t dataset) {
-    H5Space space(H5Dget_space(dataset));
-    check_h5(static_cast<bool>(space), "Failed to open HDF5 dataset dataspace");
-    const int rank = H5Sget_simple_extent_ndims(space.get());
-    check_h5(rank >= 0, "Failed to inspect HDF5 dataset rank");
-    std::vector<hsize_t> dims(static_cast<std::size_t>(rank), 0);
-    if (rank > 0) {
-        check_h5(H5Sget_simple_extent_dims(space.get(), dims.data(), nullptr) == rank,
-                 "Failed to inspect HDF5 dataset dimensions");
-    }
-    return dims;
-}
-
 void require_numeric_type(hid_t dataset, const char* name) {
+    const H5Guard guard;
     H5Type type(H5Dget_type(dataset));
     check_h5(static_cast<bool>(type), "Failed to inspect HDF5 dataset type");
     const H5T_class_t cls = H5Tget_class(type.get());
@@ -186,6 +199,7 @@ void require_numeric_type(hid_t dataset, const char* name) {
 }
 
 void require_integer_type(hid_t dataset, const char* name) {
+    const H5Guard guard;
     H5Type type(H5Dget_type(dataset));
     check_h5(static_cast<bool>(type), "Failed to inspect HDF5 dataset type");
     if (H5Tget_class(type.get()) != H5T_INTEGER) {
@@ -201,39 +215,6 @@ std::uint64_t checked_product(hsize_t a, hsize_t b, const char* context) {
     return static_cast<std::uint64_t>(a) * static_cast<std::uint64_t>(b);
 }
 
-std::vector<std::uint64_t> read_integer_1d(hid_t dataset) {
-    const auto dims = dataset_shape(dataset);
-    check_h5(dims.size() == 1, "H5AD sparse index datasets must be one-dimensional");
-    const std::size_t count = static_cast<std::size_t>(dims[0]);
-    H5Type type(H5Dget_type(dataset));
-    check_h5(static_cast<bool>(type) && H5Tget_class(type.get()) == H5T_INTEGER,
-             "H5AD sparse index dataset must have an integer dtype");
-
-    std::vector<std::uint64_t> out(count, 0);
-    if (count == 0) {
-        return out;
-    }
-    if (H5Tget_sign(type.get()) == H5T_SGN_NONE) {
-        std::vector<unsigned long long> values(count, 0);
-        check_h5(H5Dread(dataset, H5T_NATIVE_ULLONG, H5S_ALL, H5S_ALL,
-                         H5P_DEFAULT, values.data()) >= 0,
-                 "Failed to read unsigned HDF5 sparse index dataset");
-        std::copy(values.begin(), values.end(), out.begin());
-    } else {
-        std::vector<long long> values(count, 0);
-        check_h5(H5Dread(dataset, H5T_NATIVE_LLONG, H5S_ALL, H5S_ALL,
-                         H5P_DEFAULT, values.data()) >= 0,
-                 "Failed to read signed HDF5 sparse index dataset");
-        for (std::size_t i = 0; i < count; ++i) {
-            if (values[i] < 0) {
-                throw std::runtime_error("H5AD sparse index dataset contains a negative value");
-            }
-            out[i] = static_cast<std::uint64_t>(values[i]);
-        }
-    }
-    return out;
-}
-
 struct DatasetLayout {
     bool chunked = false;
     bool filtered = false;
@@ -242,6 +223,7 @@ struct DatasetLayout {
 
 DatasetLayout inspect_layout(hid_t dataset) {
     DatasetLayout out;
+    const H5Guard guard;
     H5Property dcpl(H5Dget_create_plist(dataset));
     check_h5(static_cast<bool>(dcpl), "Failed to inspect HDF5 dataset creation properties");
     const H5D_layout_t layout = H5Pget_layout(dcpl.get());
@@ -259,6 +241,7 @@ DatasetLayout inspect_layout(hid_t dataset) {
 }
 
 std::string dtype_name(hid_t dataset) {
+    const H5Guard guard;
     H5Type type(H5Dget_type(dataset));
     check_h5(static_cast<bool>(type), "Failed to inspect HDF5 dataset type");
     const H5T_class_t cls = H5Tget_class(type.get());
@@ -317,6 +300,7 @@ struct InspectedFilter {
 
 InspectedFilter inspect_filter(hid_t dcpl, unsigned int index) {
     InspectedFilter out;
+    const H5Guard guard;
     std::vector<unsigned int> parameters(32, 0);
     std::size_t parameter_count = parameters.size();
     char name[128] = {0};
@@ -343,6 +327,7 @@ InspectedFilter inspect_filter(hid_t dcpl, unsigned int index) {
 actionet::h5ad::DatasetInfo inspect_dataset_info(
     hid_t dataset,
     const std::string& name) {
+    const H5Guard guard;
     actionet::h5ad::DatasetInfo out;
     out.name = name;
     out.dtype = dtype_name(dataset);
@@ -426,6 +411,7 @@ void reset_dataset_inventory(actionet::h5ad::MatrixInfo& matrix) {
 }
 
 void copy_filters(hid_t source_dataset, hid_t destination_dcpl) {
+    const H5Guard guard;
     H5Property source_dcpl(H5Dget_create_plist(source_dataset));
     check_h5(static_cast<bool>(source_dcpl), "Failed to inspect source HDF5 filters");
     const int nfilters = H5Pget_nfilters(source_dcpl.get());
@@ -449,6 +435,7 @@ void copy_filters(hid_t source_dataset, hid_t destination_dcpl) {
 }
 
 void validate_filter_capability(hid_t source_dataset, bool require_encoder) {
+    const H5Guard guard;
     H5Property source_dcpl(H5Dget_create_plist(source_dataset));
     check_h5(static_cast<bool>(source_dcpl), "Failed to inspect source HDF5 filters");
     const int nfilters = H5Pget_nfilters(source_dcpl.get());
@@ -479,6 +466,7 @@ H5Property dataset_dcpl(hid_t source_dataset,
                         const std::vector<hsize_t>& output_dims,
                         bool extendable,
                         actionet::h5ad::LayoutPolicy policy) {
+    const H5Guard guard;
     H5Property dcpl(H5Pcreate(H5P_DATASET_CREATE));
     check_h5(static_cast<bool>(dcpl), "Failed to create destination HDF5 DCPL");
     const DatasetLayout source_layout = inspect_layout(source_dataset);
@@ -571,6 +559,7 @@ H5Property dataset_dcpl(hid_t source_dataset,
 H5Group ensure_group(hid_t file, const std::string& raw_path) {
     const std::string path = raw_path.empty() ? "/" :
         (raw_path.front() == '/' ? raw_path : "/" + raw_path);
+    const H5Guard guard;
     if (path == "/") {
         return H5Group(H5Gopen2(file, "/", H5P_DEFAULT));
     }
@@ -601,6 +590,7 @@ H5Group ensure_group(hid_t file, const std::string& raw_path) {
 
 void delete_if_exists(hid_t file, const std::string& raw_path) {
     const std::string path = normalize_h5_path(raw_path);
+    const H5Guard guard;
     if (H5Lexists(file, path.c_str(), H5P_DEFAULT) > 0) {
         check_h5(H5Ldelete(file, path.c_str(), H5P_DEFAULT) >= 0,
                  "Failed to replace destination HDF5 object");
@@ -608,6 +598,7 @@ void delete_if_exists(hid_t file, const std::string& raw_path) {
 }
 
 H5Dataset open_dataset(hid_t parent, const char* name) {
+    const H5Guard guard;
     H5Dataset dataset(H5Dopen2(parent, name, H5P_DEFAULT));
     if (!dataset) {
         throw std::runtime_error(std::string("Missing H5AD matrix dataset '") + name + "'");
@@ -615,19 +606,15 @@ H5Dataset open_dataset(hid_t parent, const char* name) {
     return dataset;
 }
 
-struct OpenMatrix {
-    actionet::h5ad::MatrixInfo info;
-    H5Group group;
-    H5Dataset object;
-    H5Dataset data;
-    H5Dataset indices;
-    H5Dataset indptr;
-};
-
-OpenMatrix open_matrix(hid_t file, const std::string& raw_path, bool structural_check) {
+// Open the matrix at ``raw_path`` and describe it: one guarded section.
+OpenMatrix open_matrix_handles(hid_t file, const std::string& raw_path) {
     using actionet::h5ad::MatrixEncoding;
 
     const std::string path = normalize_h5_path(raw_path);
+    // Declared before the guard: if a check throws, the identifiers opened so
+    // far are closed after the guard is gone, each under its own.
+    OpenMatrix out;
+    const H5Guard guard;
     H5O_info_t object_info;
 #if H5_VERSION_GE(1, 12, 0)
     check_h5(H5Oget_info_by_name(file, path.c_str(), &object_info,
@@ -639,7 +626,6 @@ OpenMatrix open_matrix(hid_t file, const std::string& raw_path, bool structural_
              "H5AD matrix path does not exist");
 #endif
 
-    OpenMatrix out;
     if (object_info.type == H5O_TYPE_DATASET) {
         out.object.reset(H5Dopen2(file, path.c_str(), H5P_DEFAULT));
         check_h5(static_cast<bool>(out.object), "Failed to open dense H5AD matrix");
@@ -731,9 +717,20 @@ OpenMatrix open_matrix(hid_t file, const std::string& raw_path, bool structural_
         out.info, inspect_dataset_info(out.indices.get(), "indices"));
     append_dataset_info(
         out.info, inspect_dataset_info(out.indptr.get(), "indptr"));
+    return out;
+}
 
-    if (structural_check) {
-        const auto indptr = read_integer_1d(out.indptr.get());
+} // namespace
+
+namespace actionet::detail::h5 {
+
+// Declared in chunk_reader.hpp. The identifiers are opened and described in
+// one guarded section; the pointers are read in a second one and checked
+// outside.
+OpenMatrix open_matrix(hid_t file, const std::string& raw_path, bool structural_check) {
+    OpenMatrix out = open_matrix_handles(file, raw_path);
+    if (structural_check && out.info.encoding != actionet::h5ad::MatrixEncoding::Dense) {
+        auto indptr = read_integer_1d(out.indptr.get());
         if (indptr.empty() || indptr.front() != 0 || indptr.back() != out.info.nnz) {
             throw std::runtime_error("H5AD sparse indptr endpoints are invalid");
         }
@@ -742,13 +739,21 @@ OpenMatrix open_matrix(hid_t file, const std::string& raw_path, bool structural_
                 throw std::runtime_error("H5AD sparse indptr is not monotonic");
             }
         }
+        out.indptr_values = std::move(indptr);
     }
     return out;
 }
 
+} // namespace actionet::detail::h5
+
+namespace {
+
+using actionet::detail::h5::open_matrix;
+
 void validate_transfer_filters(
     const OpenMatrix& source,
     actionet::h5ad::LayoutPolicy policy) {
+    const H5Guard guard;
     const bool require_encoder =
         policy == actionet::h5ad::LayoutPolicy::Preserve;
     if (source.info.encoding == actionet::h5ad::MatrixEncoding::Dense) {
@@ -926,6 +931,7 @@ std::uint64_t spans_cost(const std::vector<ReadSpan>& spans,
 
 std::vector<std::size_t> chunk_element_sizes(hid_t first, hid_t second) {
     std::vector<std::size_t> out;
+    const H5Guard guard;
     for (const hid_t dataset : {first, second}) {
         const auto layout = inspect_layout(dataset);
         if (layout.chunked && layout.chunks.size() == 1) {
@@ -933,51 +939,6 @@ std::vector<std::size_t> chunk_element_sizes(hid_t first, hid_t second) {
             if (std::find(out.begin(), out.end(), size) == out.end()) {
                 out.push_back(size);
             }
-        }
-    }
-    return out;
-}
-
-void read_1d_raw(hid_t dataset, hid_t mem_type,
-                 std::uint64_t start, std::uint64_t count,
-                 void* destination) {
-    if (count == 0) {
-        return;
-    }
-    const hsize_t starts[1] = {static_cast<hsize_t>(start)};
-    const hsize_t counts[1] = {static_cast<hsize_t>(count)};
-    H5Space file_space(H5Dget_space(dataset));
-    check_h5(static_cast<bool>(file_space), "Failed to open HDF5 source dataspace");
-    check_h5(H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET,
-                                 starts, nullptr, counts, nullptr) >= 0,
-             "Failed to select HDF5 source hyperslab");
-    H5Space mem_space(H5Screate_simple(1, counts, nullptr));
-    check_h5(static_cast<bool>(mem_space), "Failed to create HDF5 memory dataspace");
-    check_h5(H5Dread(dataset, mem_type, mem_space.get(), file_space.get(),
-                     H5P_DEFAULT, destination) >= 0,
-             "Failed to read HDF5 dataset span");
-}
-
-std::vector<std::uint64_t> read_1d_indices(
-    hid_t dataset, std::uint64_t start, std::uint64_t count) {
-    H5Type type(H5Dget_type(dataset));
-    check_h5(static_cast<bool>(type), "Failed to inspect sparse indices dtype");
-    std::vector<std::uint64_t> out(static_cast<std::size_t>(count), 0);
-    if (count == 0) {
-        return out;
-    }
-    if (H5Tget_sign(type.get()) == H5T_SGN_NONE) {
-        std::vector<unsigned long long> values(static_cast<std::size_t>(count), 0);
-        read_1d_raw(dataset, H5T_NATIVE_ULLONG, start, count, values.data());
-        std::copy(values.begin(), values.end(), out.begin());
-    } else {
-        std::vector<long long> values(static_cast<std::size_t>(count), 0);
-        read_1d_raw(dataset, H5T_NATIVE_LLONG, start, count, values.data());
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            if (values[i] < 0) {
-                throw std::runtime_error("Sparse indices contain a negative value");
-            }
-            out[i] = static_cast<std::uint64_t>(values[i]);
         }
     }
     return out;
@@ -994,6 +955,7 @@ H5Dataset create_1d_dataset(
     const hsize_t dims[1] = {static_cast<hsize_t>(initial_size)};
     const hsize_t maxdims[1] = {extendable ? H5S_UNLIMITED :
                                 static_cast<hsize_t>(initial_size)};
+    const H5Guard guard;
     H5Space space(H5Screate_simple(1, dims, extendable ? maxdims : nullptr));
     check_h5(static_cast<bool>(space), "Failed to create destination HDF5 dataspace");
     H5Property dcpl = dataset_dcpl(source_dataset, {dims[0]}, extendable, policy);
@@ -1009,6 +971,7 @@ void write_1d(hid_t dataset, hid_t mem_type,
     if (count == 0) {
         return;
     }
+    const H5Guard guard;
     if (extendable) {
         const hsize_t next_dims[1] = {static_cast<hsize_t>(offset + count)};
         check_h5(H5Dset_extent(dataset, next_dims) >= 0,
@@ -1121,51 +1084,64 @@ actionet::h5ad::TransferStats transfer_compressed(
         }
     }
 
-    delete_if_exists(destination_file, destination_path);
-    const auto [parent_path, object_name] = split_parent_name(destination_path);
-    H5Group parent = ensure_group(destination_file, parent_path);
-    H5Group destination_group(H5Gcreate2(
-        parent.get(), object_name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-    check_h5(static_cast<bool>(destination_group),
-             "Failed to create destination H5AD sparse group");
-    write_string_attr(destination_group.get(), "encoding-type",
-                      is_csr ? "csr_matrix" : "csc_matrix");
-    write_string_attr(destination_group.get(), "encoding-version", "0.1.0");
-    write_shape_attr(destination_group.get(), output_rows, output_cols);
-
-    H5Type source_data_type(H5Dget_type(source.data.get()));
-    check_h5(static_cast<bool>(source_data_type),
-             "Failed to inspect source sparse data dtype");
     const bool output_indices_int32 =
         (is_csr ? output_cols : output_rows) <=
         static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
-    const hid_t output_indices_type =
-        output_indices_int32 ? H5T_STD_I32LE : H5T_STD_I64LE;
-
     const bool fixed_payload = minor_identity;
     const std::uint64_t fixed_nnz = fixed_payload ? selected_elements : 0;
-    H5Dataset destination_data = create_1d_dataset(
-        destination_group.get(), "data", source_data_type.get(), source.data.get(),
-        fixed_nnz, !fixed_payload, options.layout_policy);
-    H5Dataset destination_indices = create_1d_dataset(
-        destination_group.get(), "indices", output_indices_type, source.indices.get(),
-        fixed_nnz, !fixed_payload, options.layout_policy);
 
-    H5Type source_indices_type(H5Dget_type(source.indices.get()));
-    // Real AnnData files store indices/indptr as unsigned integers, so the
-    // fast raw-append path must accept H5T_SGN_NONE sources as well as signed
-    // ones. Correctness is preserved because minor_identity guarantees the
-    // stored index values are unchanged, and the size guard below only enables
-    // the fast path when the source item size matches the destination width
-    // (item_size 4 pairs with an int32 destination, 8 with int64). When the
-    // axis extent fits int32 (output_indices_int32) every valid unsigned index
-    // is < 2^31, so the width-matched HDF5 conversion at write time is exact.
-    const bool fast_indices =
-        ordered_unique &&
-        minor_identity &&
-        H5Tget_class(source_indices_type.get()) == H5T_INTEGER &&
-        ((output_indices_int32 && H5Tget_size(source_indices_type.get()) == 4) ||
-         (!output_indices_int32 && H5Tget_size(source_indices_type.get()) == 8));
+    // The destination group and its payload datasets: one guarded section.
+    // The identifiers are declared before it, in the order they are opened.
+    H5Group parent;
+    H5Group destination_group;
+    H5Type source_data_type;
+    H5Dataset destination_data;
+    H5Dataset destination_indices;
+    H5Type source_indices_type;
+    bool fast_indices = false;
+    {
+        const H5Guard guard;
+        delete_if_exists(destination_file, destination_path);
+        const auto [parent_path, object_name] = split_parent_name(destination_path);
+        parent = ensure_group(destination_file, parent_path);
+        destination_group.reset(H5Gcreate2(
+            parent.get(), object_name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+        check_h5(static_cast<bool>(destination_group),
+                 "Failed to create destination H5AD sparse group");
+        write_string_attr(destination_group.get(), "encoding-type",
+                          is_csr ? "csr_matrix" : "csc_matrix");
+        write_string_attr(destination_group.get(), "encoding-version", "0.1.0");
+        write_shape_attr(destination_group.get(), output_rows, output_cols);
+
+        source_data_type.reset(H5Dget_type(source.data.get()));
+        check_h5(static_cast<bool>(source_data_type),
+                 "Failed to inspect source sparse data dtype");
+        const hid_t output_indices_type =
+            output_indices_int32 ? H5T_STD_I32LE : H5T_STD_I64LE;
+
+        destination_data = create_1d_dataset(
+            destination_group.get(), "data", source_data_type.get(), source.data.get(),
+            fixed_nnz, !fixed_payload, options.layout_policy);
+        destination_indices = create_1d_dataset(
+            destination_group.get(), "indices", output_indices_type, source.indices.get(),
+            fixed_nnz, !fixed_payload, options.layout_policy);
+
+        source_indices_type.reset(H5Dget_type(source.indices.get()));
+        // Real AnnData files store indices/indptr as unsigned integers, so the
+        // fast raw-append path must accept H5T_SGN_NONE sources as well as signed
+        // ones. Correctness is preserved because minor_identity guarantees the
+        // stored index values are unchanged, and the size guard below only enables
+        // the fast path when the source item size matches the destination width
+        // (item_size 4 pairs with an int32 destination, 8 with int64). When the
+        // axis extent fits int32 (output_indices_int32) every valid unsigned index
+        // is < 2^31, so the width-matched HDF5 conversion at write time is exact.
+        fast_indices =
+            ordered_unique &&
+            minor_identity &&
+            H5Tget_class(source_indices_type.get()) == H5T_INTEGER &&
+            ((output_indices_int32 && H5Tget_size(source_indices_type.get()) == 4) ||
+             (!output_indices_int32 && H5Tget_size(source_indices_type.get()) == 8));
+    }
 
     std::vector<unsigned char> output_data;
     std::vector<unsigned char> output_indices_raw;
@@ -1320,16 +1296,18 @@ actionet::h5ad::TransferStats transfer_compressed(
 
         const auto read_started = Clock::now();
         if (count > 0) {
-            read_1d_raw(source.data.get(), source_data_type.get(),
-                        span.element_start, count, source_data.data());
+            read_1d_slice_raw(source.data.get(), source_data_type.get(),
+                              span.element_start, count, source_data.data(),
+                              "Failed to read HDF5 dataset span");
             if (fast_indices) {
                 source_indices_raw.resize(
                     static_cast<std::size_t>(checked_bytes(
                         count, source_index_item_size)));
-                read_1d_raw(source.indices.get(), source_indices_type.get(),
-                            span.element_start, count, source_indices_raw.data());
+                read_1d_slice_raw(source.indices.get(), source_indices_type.get(),
+                                  span.element_start, count, source_indices_raw.data(),
+                                  "Failed to read HDF5 dataset span");
             } else {
-                source_indices = read_1d_indices(
+                source_indices = read_indices_slice(
                     source.indices.get(), span.element_start, count);
             }
             stats.hdf5_read_calls += 2;
@@ -1497,29 +1475,34 @@ actionet::h5ad::TransferStats transfer_compressed(
     }
     const hsize_t indptr_dims[1] = {
         static_cast<hsize_t>(signed_indptr.size())};
-    H5Space indptr_space(H5Screate_simple(1, indptr_dims, nullptr));
-    H5Property indptr_dcpl = dataset_dcpl(
-        source.indptr.get(), {indptr_dims[0]}, false, options.layout_policy);
-    H5Dataset destination_indptr(H5Dcreate2(
-        destination_group.get(), "indptr",
-        output_indptr_int32 ? H5T_STD_I32LE : H5T_STD_I64LE,
-        indptr_space.get(), H5P_DEFAULT, indptr_dcpl.get(), H5P_DEFAULT));
-    check_h5(static_cast<bool>(destination_indptr),
-             "Failed to create destination H5AD indptr");
-    const auto indptr_write_started = Clock::now();
-    if (!signed_indptr.empty()) {
-        check_h5(H5Dwrite(destination_indptr.get(), H5T_NATIVE_LLONG,
-                          H5S_ALL, H5S_ALL, H5P_DEFAULT,
-                          signed_indptr.data()) >= 0,
-                 "Failed to write destination H5AD indptr");
-        ++stats.hdf5_write_calls;
-    }
-    stats.destination_write_seconds += elapsed_seconds(indptr_write_started);
+    H5Dataset destination_indptr;
+    {
+        // Create and write the pointers, and flush: one guarded section.
+        const H5Guard guard;
+        H5Space indptr_space(H5Screate_simple(1, indptr_dims, nullptr));
+        H5Property indptr_dcpl = dataset_dcpl(
+            source.indptr.get(), {indptr_dims[0]}, false, options.layout_policy);
+        destination_indptr.reset(H5Dcreate2(
+            destination_group.get(), "indptr",
+            output_indptr_int32 ? H5T_STD_I32LE : H5T_STD_I64LE,
+            indptr_space.get(), H5P_DEFAULT, indptr_dcpl.get(), H5P_DEFAULT));
+        check_h5(static_cast<bool>(destination_indptr),
+                 "Failed to create destination H5AD indptr");
+        const auto indptr_write_started = Clock::now();
+        if (!signed_indptr.empty()) {
+            check_h5(H5Dwrite(destination_indptr.get(), H5T_NATIVE_LLONG,
+                              H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                              signed_indptr.data()) >= 0,
+                     "Failed to write destination H5AD indptr");
+            ++stats.hdf5_write_calls;
+        }
+        stats.destination_write_seconds += elapsed_seconds(indptr_write_started);
 
-    const auto flush_started = Clock::now();
-    check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-             "Failed to flush destination HDF5 file");
-    stats.flush_seconds = elapsed_seconds(flush_started);
+        const auto flush_started = Clock::now();
+        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
+                 "Failed to flush destination HDF5 file");
+        stats.flush_seconds = elapsed_seconds(flush_started);
+    }
     // Drain any remaining dirty output pages to disk now, while the transfer
     // still owns the file, instead of deferring the whole tail to the Python
     // commit fsync. Best-effort; final durability is still enforced by the
@@ -1548,6 +1531,8 @@ actionet::h5ad::TransferStats transfer_compressed(
         output_indptr_int32 ? sizeof(std::int32_t) : sizeof(std::int64_t);
     stats.destination.encoding_type = is_csr ? "csr_matrix" : "csc_matrix";
     stats.destination.encoding_version = "0.1.0";
+    // The inventory of the destination: one guarded section.
+    const H5Guard inventory_guard;
     stats.destination.chunked = inspect_layout(destination_data.get()).chunked ||
                                 inspect_layout(destination_indices.get()).chunked ||
                                 inspect_layout(destination_indptr.get()).chunked;
@@ -1625,26 +1610,6 @@ std::vector<DenseRowSpan> build_dense_spans(
     return out;
 }
 
-void read_dense_rows(hid_t dataset, hid_t mem_type,
-                     std::uint64_t row_start, std::uint64_t row_count,
-                     std::uint64_t cols, void* destination) {
-    if (row_count == 0 || cols == 0) {
-        return;
-    }
-    const hsize_t starts[2] = {
-        static_cast<hsize_t>(row_start), 0};
-    const hsize_t counts[2] = {
-        static_cast<hsize_t>(row_count), static_cast<hsize_t>(cols)};
-    H5Space file_space(H5Dget_space(dataset));
-    check_h5(H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET,
-                                 starts, nullptr, counts, nullptr) >= 0,
-             "Failed to select dense source rows");
-    H5Space mem_space(H5Screate_simple(2, counts, nullptr));
-    check_h5(H5Dread(dataset, mem_type, mem_space.get(), file_space.get(),
-                     H5P_DEFAULT, destination) >= 0,
-             "Failed to read dense source rows");
-}
-
 void write_dense_rows(hid_t dataset, hid_t mem_type,
                       std::uint64_t output_row_start,
                       std::uint64_t row_count,
@@ -1657,6 +1622,7 @@ void write_dense_rows(hid_t dataset, hid_t mem_type,
         static_cast<hsize_t>(output_row_start), 0};
     const hsize_t counts[2] = {
         static_cast<hsize_t>(row_count), static_cast<hsize_t>(cols)};
+    const H5Guard guard;
     H5Space file_space(H5Dget_space(dataset));
     check_h5(H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET,
                                  starts, nullptr, counts, nullptr) >= 0,
@@ -1719,23 +1685,30 @@ actionet::h5ad::TransferStats transfer_dense(
             ? std::move(scan) : std::move(gather);
     }
 
-    delete_if_exists(destination_file, destination_path);
-    const auto [parent_path, object_name] = split_parent_name(destination_path);
-    H5Group parent = ensure_group(destination_file, parent_path);
-    H5Type source_type(H5Dget_type(source.object.get()));
     const hsize_t dims[2] = {
         static_cast<hsize_t>(rows.size()),
         static_cast<hsize_t>(cols.size())};
-    H5Space output_space(H5Screate_simple(2, dims, nullptr));
-    H5Property dcpl = dataset_dcpl(
-        source.object.get(), {dims[0], dims[1]}, false, options.layout_policy);
-    H5Dataset destination(H5Dcreate2(
-        parent.get(), object_name.c_str(), source_type.get(), output_space.get(),
-        H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
-    check_h5(static_cast<bool>(destination),
-             "Failed to create dense destination H5AD matrix");
-    write_string_attr(destination.get(), "encoding-type", "array");
-    write_string_attr(destination.get(), "encoding-version", "0.2.0");
+    // The destination dataset: one guarded section.
+    H5Group parent;
+    H5Type source_type;
+    H5Dataset destination;
+    {
+        const H5Guard guard;
+        delete_if_exists(destination_file, destination_path);
+        const auto [parent_path, object_name] = split_parent_name(destination_path);
+        parent = ensure_group(destination_file, parent_path);
+        source_type.reset(H5Dget_type(source.object.get()));
+        H5Space output_space(H5Screate_simple(2, dims, nullptr));
+        H5Property dcpl = dataset_dcpl(
+            source.object.get(), {dims[0], dims[1]}, false, options.layout_policy);
+        destination.reset(H5Dcreate2(
+            parent.get(), object_name.c_str(), source_type.get(), output_space.get(),
+            H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
+        check_h5(static_cast<bool>(destination),
+                 "Failed to create dense destination H5AD matrix");
+        write_string_attr(destination.get(), "encoding-type", "array");
+        write_string_attr(destination.get(), "encoding-version", "0.2.0");
+    }
 
     TransferStats stats;
     stats.source = source.info;
@@ -1781,10 +1754,11 @@ actionet::h5ad::TransferStats transfer_dense(
                 static_cast<std::size_t>(
                     checked_bytes(source_elements, item_size)));
             const auto read_started = Clock::now();
-            read_dense_rows(
+            read_2d_rows_raw(
                 source.object.get(), source_type.get(),
                 span.row_start, source_row_count,
-                source.info.cols, source_buffer.data());
+                source.info.cols, source_buffer.data(),
+                "Failed to read dense source rows");
             const double source_read_seconds =
                 elapsed_seconds(read_started);
             stats.source_read_seconds += source_read_seconds;
@@ -1898,10 +1872,11 @@ actionet::h5ad::TransferStats transfer_dense(
                     static_cast<std::size_t>(
                         checked_bytes(source_elements, item_size)));
                 const auto read_started = Clock::now();
-                read_dense_rows(
+                read_2d_rows_raw(
                     source.object.get(), source_type.get(),
                     span.row_start, source_row_count,
-                    source.info.cols, source_buffer.data());
+                    source.info.cols, source_buffer.data(),
+                    "Failed to read dense source rows");
                 const double source_read_seconds =
                     elapsed_seconds(read_started);
                 stats.source_read_seconds += source_read_seconds;
@@ -1959,8 +1934,11 @@ actionet::h5ad::TransferStats transfer_dense(
     }
 
     const auto flush_started = Clock::now();
-    check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-             "Failed to flush dense destination HDF5 matrix");
+    {
+        const H5Guard guard;
+        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
+                 "Failed to flush dense destination HDF5 matrix");
+    }
     stats.flush_seconds = elapsed_seconds(flush_started);
     const auto dense_final_fsync_started = Clock::now();
     flush_and_fsync_file(destination_file, false);
@@ -1978,6 +1956,8 @@ actionet::h5ad::TransferStats transfer_dense(
     stats.destination.rows = rows.size();
     stats.destination.cols = cols.size();
     stats.destination.nnz = output_elements;
+    // The inventory of the destination: one guarded section.
+    const H5Guard inventory_guard;
     stats.destination.chunked = inspect_layout(destination.get()).chunked;
     stats.destination.filtered = inspect_layout(destination.get()).filtered;
     reset_dataset_inventory(stats.destination);
@@ -2012,26 +1992,32 @@ actionet::h5ad::TransferStats transform_dense(
     const actionet::h5ad::TransformOptions& options) {
     using actionet::h5ad::TransferStats;
 
-    delete_if_exists(destination_file, destination_path);
-    const auto [parent_path, object_name] = split_parent_name(destination_path);
-    H5Group parent = ensure_group(destination_file, parent_path);
     const hsize_t dims[2] = {
         static_cast<hsize_t>(source.info.rows),
         static_cast<hsize_t>(source.info.cols)};
-    H5Space space(H5Screate_simple(2, dims, nullptr));
-    H5Property dcpl = dataset_dcpl(
-        source.object.get(), {dims[0], dims[1]}, false,
-        options.transfer.layout_policy);
-    const hid_t output_type =
-        options.output_dtype == actionet::h5ad::TransformDType::Float32
-        ? H5T_IEEE_F32LE : H5T_IEEE_F64LE;
-    H5Dataset destination(H5Dcreate2(
-        parent.get(), object_name.c_str(), output_type, space.get(),
-        H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
-    check_h5(static_cast<bool>(destination),
-             "Failed to create transformed dense H5AD matrix");
-    write_string_attr(destination.get(), "encoding-type", "array");
-    write_string_attr(destination.get(), "encoding-version", "0.2.0");
+    // The destination dataset: one guarded section.
+    H5Group parent;
+    H5Dataset destination;
+    {
+        const H5Guard guard;
+        delete_if_exists(destination_file, destination_path);
+        const auto [parent_path, object_name] = split_parent_name(destination_path);
+        parent = ensure_group(destination_file, parent_path);
+        H5Space space(H5Screate_simple(2, dims, nullptr));
+        H5Property dcpl = dataset_dcpl(
+            source.object.get(), {dims[0], dims[1]}, false,
+            options.transfer.layout_policy);
+        const hid_t output_type =
+            options.output_dtype == actionet::h5ad::TransformDType::Float32
+            ? H5T_IEEE_F32LE : H5T_IEEE_F64LE;
+        destination.reset(H5Dcreate2(
+            parent.get(), object_name.c_str(), output_type, space.get(),
+            H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
+        check_h5(static_cast<bool>(destination),
+                 "Failed to create transformed dense H5AD matrix");
+        write_string_attr(destination.get(), "encoding-type", "array");
+        write_string_attr(destination.get(), "encoding-version", "0.2.0");
+    }
 
     TransferStats stats;
     stats.source = source.info;
@@ -2060,9 +2046,10 @@ actionet::h5ad::TransferStats transform_dense(
         const std::uint64_t element_count = row_count * source.info.cols;
         std::vector<double> values(static_cast<std::size_t>(element_count), 0.0);
         const auto read_started = Clock::now();
-        read_dense_rows(
+        read_2d_rows_raw(
             source.object.get(), H5T_NATIVE_DOUBLE, row_start, row_count,
-            source.info.cols, values.data());
+            source.info.cols, values.data(),
+            "Failed to read dense source rows");
         stats.source_read_seconds += elapsed_seconds(read_started);
         ++stats.hdf5_read_calls;
         stats.source_bytes_read += checked_bytes(
@@ -2106,8 +2093,11 @@ actionet::h5ad::TransferStats transform_dense(
     }
 
     const auto flush_started = Clock::now();
-    check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-             "Failed to flush transformed dense H5AD matrix");
+    {
+        const H5Guard guard;
+        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
+                 "Failed to flush transformed dense H5AD matrix");
+    }
     stats.flush_seconds = elapsed_seconds(flush_started);
     const auto transform_dense_final_fsync = Clock::now();
     flush_and_fsync_file(destination_file, false);
@@ -2120,7 +2110,9 @@ actionet::h5ad::TransferStats transform_dense(
     stats.destination.data_item_size = output_item_size;
     // Verify the dtype we actually created on disk (H5T_IEEE_F32LE / F64LE)
     // matches the recorded width, independent of the double working buffer
-    // that HDF5 narrows at write time.
+    // that HDF5 narrows at write time. This check and the inventory of the
+    // destination are one guarded section.
+    const H5Guard inventory_guard;
     {
         H5Type destination_type(H5Dget_type(destination.get()));
         check_h5(static_cast<bool>(destination_type),
@@ -2177,8 +2169,8 @@ actionet::h5ad::TransferStats transform_compressed(
                  start += compare_batch) {
                 const std::uint64_t count = std::min<std::uint64_t>(
                     compare_batch, source.info.nnz - start);
-                if (read_1d_indices(source.indices.get(), start, count) !=
-                    read_1d_indices(structure.indices.get(), start, count)) {
+                if (read_indices_slice(source.indices.get(), start, count) !=
+                    read_indices_slice(structure.indices.get(), start, count)) {
                     throw std::invalid_argument(
                         "Sparse transform hard-link source has different indices");
                 }
@@ -2186,27 +2178,34 @@ actionet::h5ad::TransferStats transform_compressed(
         }
     }
 
-    delete_if_exists(destination_file, destination_path);
-    const auto [parent_path, object_name] = split_parent_name(destination_path);
-    H5Group parent = ensure_group(destination_file, parent_path);
-    H5Group destination_group(H5Gcreate2(
-        parent.get(), object_name.c_str(),
-        H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-    check_h5(static_cast<bool>(destination_group),
-             "Failed to create transformed sparse H5AD group");
-    write_string_attr(
-        destination_group.get(), "encoding-type",
-        is_csr ? "csr_matrix" : "csc_matrix");
-    write_string_attr(destination_group.get(), "encoding-version", "0.1.0");
-    write_shape_attr(
-        destination_group.get(), source.info.rows, source.info.cols);
+    // The destination group and its data dataset: one guarded section.
+    H5Group parent;
+    H5Group destination_group;
+    H5Dataset destination_data;
+    {
+        const H5Guard guard;
+        delete_if_exists(destination_file, destination_path);
+        const auto [parent_path, object_name] = split_parent_name(destination_path);
+        parent = ensure_group(destination_file, parent_path);
+        destination_group.reset(H5Gcreate2(
+            parent.get(), object_name.c_str(),
+            H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+        check_h5(static_cast<bool>(destination_group),
+                 "Failed to create transformed sparse H5AD group");
+        write_string_attr(
+            destination_group.get(), "encoding-type",
+            is_csr ? "csr_matrix" : "csc_matrix");
+        write_string_attr(destination_group.get(), "encoding-version", "0.1.0");
+        write_shape_attr(
+            destination_group.get(), source.info.rows, source.info.cols);
 
-    const hid_t output_data_type =
-        options.output_dtype == actionet::h5ad::TransformDType::Float32
-        ? H5T_IEEE_F32LE : H5T_IEEE_F64LE;
-    H5Dataset destination_data = create_1d_dataset(
-        destination_group.get(), "data", output_data_type, source.data.get(),
-        source.info.nnz, false, options.transfer.layout_policy);
+        const hid_t output_data_type =
+            options.output_dtype == actionet::h5ad::TransformDType::Float32
+            ? H5T_IEEE_F32LE : H5T_IEEE_F64LE;
+        destination_data = create_1d_dataset(
+            destination_group.get(), "data", output_data_type, source.data.get(),
+            source.info.nnz, false, options.transfer.layout_policy);
+    }
 
     TransferStats stats;
     stats.source = source.info;
@@ -2215,6 +2214,7 @@ actionet::h5ad::TransferStats transform_compressed(
 
     if (hard_link_structure) {
         const std::string existing = structure_path + "/indices";
+        const H5Guard guard;
         check_h5(H5Lcreate_hard(
                      destination_file, existing.c_str(),
                      destination_group.get(), "indices",
@@ -2237,7 +2237,7 @@ actionet::h5ad::TransferStats transform_compressed(
                 index_batch, source.info.nnz - start);
             const auto read_started = Clock::now();
             const auto indices =
-                read_1d_indices(source.indices.get(), start, count);
+                read_indices_slice(source.indices.get(), start, count);
             stats.source_read_seconds += elapsed_seconds(read_started);
             ++stats.hdf5_read_calls;
             stats.source_bytes_read += checked_bytes(
@@ -2260,25 +2260,30 @@ actionet::h5ad::TransferStats transform_compressed(
         source.info.nnz <= static_cast<std::uint64_t>(
                                std::numeric_limits<std::int32_t>::max());
     const hsize_t indptr_dims[1] = {static_cast<hsize_t>(indptr.size())};
-    H5Space indptr_space(H5Screate_simple(1, indptr_dims, nullptr));
-    H5Property indptr_dcpl = dataset_dcpl(
-        source.indptr.get(), {indptr_dims[0]}, false,
-        options.transfer.layout_policy);
-    H5Dataset destination_indptr(H5Dcreate2(
-        destination_group.get(), "indptr",
-        indptr_int32 ? H5T_STD_I32LE : H5T_STD_I64LE,
-        indptr_space.get(), H5P_DEFAULT, indptr_dcpl.get(), H5P_DEFAULT));
     std::vector<long long> signed_indptr(indptr.begin(), indptr.end());
-    const auto indptr_write_started = Clock::now();
-    if (!signed_indptr.empty()) {
-        check_h5(H5Dwrite(
-                     destination_indptr.get(), H5T_NATIVE_LLONG,
-                     H5S_ALL, H5S_ALL, H5P_DEFAULT,
-                     signed_indptr.data()) >= 0,
-                 "Failed to write transformed sparse indptr");
-        ++stats.hdf5_write_calls;
+    H5Dataset destination_indptr;
+    {
+        // Create and write the pointers: one guarded section.
+        const H5Guard guard;
+        H5Space indptr_space(H5Screate_simple(1, indptr_dims, nullptr));
+        H5Property indptr_dcpl = dataset_dcpl(
+            source.indptr.get(), {indptr_dims[0]}, false,
+            options.transfer.layout_policy);
+        destination_indptr.reset(H5Dcreate2(
+            destination_group.get(), "indptr",
+            indptr_int32 ? H5T_STD_I32LE : H5T_STD_I64LE,
+            indptr_space.get(), H5P_DEFAULT, indptr_dcpl.get(), H5P_DEFAULT));
+        const auto indptr_write_started = Clock::now();
+        if (!signed_indptr.empty()) {
+            check_h5(H5Dwrite(
+                         destination_indptr.get(), H5T_NATIVE_LLONG,
+                         H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                         signed_indptr.data()) >= 0,
+                     "Failed to write transformed sparse indptr");
+            ++stats.hdf5_write_calls;
+        }
+        stats.destination_write_seconds += elapsed_seconds(indptr_write_started);
     }
-    stats.destination_write_seconds += elapsed_seconds(indptr_write_started);
     stats.source_bytes_read += checked_bytes(
         indptr.size(), source.info.indptr_item_size);
 
@@ -2298,13 +2303,14 @@ actionet::h5ad::TransferStats transform_compressed(
         std::vector<double> values(static_cast<std::size_t>(count), 0.0);
         std::vector<std::uint64_t> row_indices;
         const auto read_started = Clock::now();
-        read_1d_raw(
-            source.data.get(), H5T_NATIVE_DOUBLE, start, count, values.data());
+        read_1d_slice_raw(
+            source.data.get(), H5T_NATIVE_DOUBLE, start, count, values.data(),
+            "Failed to read HDF5 dataset span");
         ++stats.hdf5_read_calls;
         stats.source_bytes_read += checked_bytes(
             count, source.info.data_item_size);
         if (!is_csr) {
-            row_indices = read_1d_indices(source.indices.get(), start, count);
+            row_indices = read_indices_slice(source.indices.get(), start, count);
             ++stats.hdf5_read_calls;
             stats.source_bytes_read += checked_bytes(
                 count, source.info.indices_item_size);
@@ -2361,8 +2367,11 @@ actionet::h5ad::TransferStats transform_compressed(
     }
 
     const auto flush_started = Clock::now();
-    check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-             "Failed to flush transformed sparse H5AD matrix");
+    {
+        const H5Guard guard;
+        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
+                 "Failed to flush transformed sparse H5AD matrix");
+    }
     stats.flush_seconds = elapsed_seconds(flush_started);
     const auto transform_sparse_final_fsync = Clock::now();
     flush_and_fsync_file(destination_file, false);
@@ -2375,7 +2384,9 @@ actionet::h5ad::TransferStats transform_compressed(
     stats.destination.data_item_size = output_item_size;
     // Verify the dtype we actually created on disk (H5T_IEEE_F32LE / F64LE)
     // matches the recorded width, independent of the double working buffer
-    // that HDF5 narrows at write time.
+    // that HDF5 narrows at write time. This check and the inventory of the
+    // destination are one guarded section.
+    const H5Guard inventory_guard;
     {
         H5Type destination_type(H5Dget_type(destination_data.get()));
         check_h5(static_cast<bool>(destination_type),

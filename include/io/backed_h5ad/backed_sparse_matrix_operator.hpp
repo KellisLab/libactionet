@@ -5,7 +5,6 @@
 #include "io/backed_h5ad/lazy_transform.hpp"
 #include "utils_internal/utils_parallel.hpp"
 #include <cmath>
-#include <hdf5.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -14,6 +13,11 @@
 namespace actionet {
 
     class BackedSparseMatrixOperator;
+
+    namespace detail::h5 {
+        // The HDF5 side of the operator (src/io/backed_h5ad/chunk_reader.hpp).
+        class SparseChunkReader;
+    } // namespace detail::h5
 
     /// @brief MatrixOperator implementation backed by sparse AnnData h5ad storage.
     ///
@@ -38,24 +42,31 @@ namespace actionet {
     /// thread count.
     ///
     /// @par Lifetime
-    /// @c close() releases the HDF5 identifiers and the chunk cache.  After
-    /// it, every method that reads the matrix throws @c std::invalid_argument
-    /// ("operator is closed"); @c rows(), @c cols(), @c filePath(),
-    /// @c groupPath(), @c isCSR() and @c targetChunkNnz() keep working.  A
-    /// moved-from operator is closed.
+    /// The operator opens the file once and keeps it, the matrix group and
+    /// its three datasets open until @c close() or destruction.  The
+    /// identifiers belong to a private reader, so a constructor that throws
+    /// leaves none open.  @c close() releases the reader and the chunk
+    /// cache.  After it, every method that reads the matrix throws
+    /// @c std::invalid_argument ("operator is closed"); @c rows(), @c cols(),
+    /// @c filePath(), @c groupPath(), @c isCSR() and @c targetChunkNnz() keep
+    /// working.  A moved-from operator is closed.
     ///
     /// @par Thread-safety
-    /// All @c const methods (@c matvec, @c rmatvec, @c matmat, @c rmatmat,
-    /// @c takeColumnsDense, @c takeColumnsSparse, @c rowStats) are safe to
-    /// call from multiple threads @b concurrently on different operator
-    /// instances.  A @b single instance is @b not re-entrant across threads
-    /// because the internal LRU chunk cache is mutable.  OpenMP is used
-    /// internally to parallelise column/row loops after a chunk has been
-    /// loaded; this is safe because worker threads only read the cached
-    /// buffers.  Callers must not invoke a public method on the operator
-    /// from multiple host threads simultaneously.
+    /// - HDF5 calls are serialized for the whole process: opening, every
+    ///   read, @c close() and destruction each run in guarded sections
+    ///   (@c io/h5_guard.hpp).  Different operator objects, on the same file
+    ///   or on different files, can therefore be used from different threads
+    ///   at the same time, and next to other HDF5 users that take the same
+    ///   lock.  Decoding, transforms and products run outside the lock.
+    /// - One operator object is not synchronized: its chunk cache is mutable,
+    ///   also in @c const methods.  Call its methods, @c close() included,
+    ///   from one thread at a time.
+    /// - OpenMP is used inside a call, on a chunk that is already in memory.
+    ///   No HDF5 call is made from an OpenMP region.
     class BackedSparseMatrixOperator final : public MatrixOperator {
     public:
+        /// @brief Open @p file_path (one @c H5Fopen) and the sparse matrix at
+        /// @p group_path.
         BackedSparseMatrixOperator(const std::string& file_path,
                                    const std::string& group_path = "/X",
                                    arma::uword chunk_size = 4096,
@@ -91,6 +102,7 @@ namespace actionet {
 
         BackedSparseMatrixOperator(const BackedSparseMatrixOperator&) = delete;
         BackedSparseMatrixOperator& operator=(const BackedSparseMatrixOperator&) = delete;
+        /// Moving transfers the open file; the source is closed afterwards.
         BackedSparseMatrixOperator(BackedSparseMatrixOperator&& other) noexcept;
         BackedSparseMatrixOperator& operator=(BackedSparseMatrixOperator&& other) noexcept;
 
@@ -104,7 +116,7 @@ namespace actionet {
         void close();
 
         /// @brief True after @c close(), and for a moved-from operator.
-        bool isClosed() const { return file_id_ < 0; }
+        bool isClosed() const { return reader_ == nullptr; }
 
         arma::uword rows() const override { return n_obs_; } // rows = cells (obs)
         arma::uword cols() const override { return n_var_; } // cols = genes (var)
@@ -156,6 +168,23 @@ namespace actionet {
                       arma::vec& nnz) const;
     
     private:
+        // createBackedOperator (create_backed_operator.hpp) opens the file to
+        // find out what the path holds and hands it on, inside the reader, so
+        // the file is opened once.
+        friend std::shared_ptr<MatrixOperator> createBackedOperator(
+            const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
+            double, int);
+        BackedSparseMatrixOperator(std::unique_ptr<detail::h5::SparseChunkReader> reader,
+                                   const std::string& file_path,
+                                   const std::string& group_path,
+                                   arma::uword chunk_size,
+                                   const std::vector<double>& row_scale_factors,
+                                   bool apply_log1p,
+                                   double log_scale,
+                                   size_t io_target_chunk_bytes,
+                                   double io_target_chunk_fraction_of_cap,
+                                   int n_threads);
+
         // Chunk-visitor entry point shared by all backed-sparse specificity
         // scans. Loads each chunk once and invokes @p visit with the chunk
         // metadata; the caller performs its own inner iteration over the
@@ -182,7 +211,6 @@ namespace actionet {
         inline double transform_scaled_(double scaled_value) const {
             return apply_log1p_ ? lazy_log1p(scaled_value, log_scale_) : scaled_value;
         }
-        void close_handles_();
         // Throws std::invalid_argument("<method>: operator is closed") after close().
         void ensure_open_(const char* method) const {
             if (isClosed()) {
@@ -224,21 +252,14 @@ namespace actionet {
         bool no_transform_;
         arma::uword chunk_size_;
         unsigned long long target_chunk_nnz_;
-        size_t data_item_size_;
-        size_t indices_item_size_;
-        bool indices_are_signed_;
-        H5D_layout_t data_layout_;
-        hsize_t data_io_block_elements_;
         arma::uword n_obs_;
         arma::uword n_var_;
         arma::vec row_scale_;
         unsigned int n_threads_;
 
-        hid_t file_id_;
-        hid_t group_id_;
-        hid_t data_ds_;
-        hid_t indices_ds_;
-        hid_t indptr_ds_;
+        // Owns the file, group and dataset identifiers and does every read.
+        // Null after close() and in a moved-from operator.
+        std::unique_ptr<detail::h5::SparseChunkReader> reader_;
 
         std::vector<unsigned long long> indptr_;
 

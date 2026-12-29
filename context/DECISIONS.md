@@ -728,6 +728,51 @@ inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of 
 
 **Related:** `tests/test_h5ad_matrix_io.cpp` (exact transform, closed operators, open errors).
 
+### HDF5 calls run in guarded sections
+
+**Decision:**
+
+- `actionet::h5::H5Guard` (`io/h5_guard.hpp`) is an RAII *guarded section*. It holds a process-wide recursive mutex,
+  so one thread of the process makes HDF5 calls at a time. Every sequence of HDF5 calls of the library runs in one:
+  the read-only and read-write openers, the closing of every `Handle`, the read helpers, the readers of the
+  operators, `createBackedOperator`, and the transfer engine (`h5ad_matrix_io.cpp`), readers and writers.
+- An optional *outer lock* (`OuterLock`: `acquire`, `release`, `context`; `set_outer_lock`, `clear_outer_lock`) is
+  taken before the mutex and released after it, once per outermost guard of a thread. The library knows nothing
+  about the host. Python installs h5py's lock when h5py shares the libhdf5. A section that is open keeps the lock
+  it started with.
+- Lock order: the outer lock, then the mutex. Guards nest on a thread; only the outermost takes the outer lock.
+- A guarded section holds HDF5 calls only:
+  - no `cancellation_point()`, no call into the host and no wait for a lock of the host;
+  - no OpenMP region that calls HDF5, and no HDF5 call from an OpenMP worker;
+  - no decode, transform or product. Buffers are allocated before the guard and values are converted and checked
+    after it. A loop takes one guard per read and per write.
+  - A failed `H5Fopen` and `H5Ewalk2` on its error stack are one section.
+  - `fsync` of a destination file runs after the section that flushed it.
+- The operators hold their HDF5 identifiers in a private reader (`SparseChunkReader`, `DenseSlabReader`;
+  `src/io/backed_h5ad/chunk_reader.hpp`), through a pointer. The public operator headers have no HDF5 type, the
+  move operations are defaulted, and a constructor that throws leaves no identifier open. `close()` releases the
+  reader.
+- One `H5Fopen` per operator: `createBackedOperator` opens the file, probes the path and hands the open file to the
+  reader; `open_matrix` is `inspect_matrix` on an open file. The public constructors open once themselves. Both
+  operators open with a 4 KiB data sieve buffer.
+- The read helpers exist once, in `src/io/backed_h5ad/_h5_utils.hpp`: `read_1d_slice_raw`, `read_indices_slice`,
+  `read_integer_1d`, `read_double_slice`, `read_double_points`, `read_2d_rows_raw`, `dataset_shape`. The transfer
+  engine and the readers call them. The readers also offer reads at the stored width into a caller's buffer
+  (`read_data_native`, `read_indices_native`, `read_rows_native`) and column-selective dense reads, which the
+  operators do not use yet.
+- Thread safety, as documented in the headers: HDF5 calls are serialized for the process; one operator object is
+  used from one thread at a time.
+
+**Rationale:** the bindings release the interpreter lock, and HDF5 is not thread-safe in its usual builds. A guard
+that spans a cancellation poll can deadlock: the poll of the Python bindings waits for the GIL, and a thread that
+holds the GIL may wait for the mutex (an operator destroyed by the garbage collector). The policy for Python,
+the alternatives and the measured cost are in `../../../context/DECISIONS.md`, "HDF5 calls are serialized".
+
+**Effect:** T0. R is not affected: it builds without HDF5, and `h5_guard` is compiled only with HDF5.
+
+**Related:** `tests/test_backed_h5_layer.cpp` (lock order, nesting, release on a throw, no identifier left by a
+throwing constructor, one open per operator, moved-from and closed operators, the readers).
+
 ---
 
 ## Third-party code

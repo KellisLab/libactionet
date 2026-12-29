@@ -3,13 +3,17 @@
 
 #include "decomposition/matrix_operator.hpp"
 #include "utils_internal/utils_parallel.hpp"
-#include <hdf5.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace actionet {
+
+    namespace detail::h5 {
+        // The HDF5 side of the operator (src/io/backed_h5ad/chunk_reader.hpp).
+        class DenseSlabReader;
+    } // namespace detail::h5
 
     /// @brief MatrixOperator implementation backed by dense AnnData h5ad storage.
     ///
@@ -35,22 +39,33 @@ namespace actionet {
     /// result does not depend on the thread count.
     ///
     /// @par Lifetime
-    /// @c close() releases the HDF5 identifiers; the operator keeps no slab
-    /// between calls.  After it, every method that reads the matrix throws
-    /// @c std::invalid_argument ("operator is closed"); @c rows(), @c cols(),
-    /// @c filePath(), @c groupPath() and @c effectiveChunkSize() keep working.
-    /// A moved-from operator is closed.
+    /// The operator opens the file once and keeps it and the dataset open
+    /// until @c close() or destruction.  The identifiers belong to a private
+    /// reader, so a constructor that throws leaves none open.  @c close()
+    /// releases the reader; the operator keeps no slab between calls.  After
+    /// it, every method that reads the matrix throws @c std::invalid_argument
+    /// ("operator is closed"); @c rows(), @c cols(), @c filePath(),
+    /// @c groupPath() and @c effectiveChunkSize() keep working.  A moved-from
+    /// operator is closed.
     ///
     /// @par Thread-safety
-    /// All @c const methods (@c matvec, @c rmatvec, @c matmat, @c rmatmat,
-    /// @c takeColumnsDense, @c takeColumnsSparse, @c readSlab, @c rowStats)
-    /// are safe to call on different operator instances concurrently.  A
-    /// @b single instance must not be used from several host threads at once:
-    /// its HDF5 identifiers are not protected by a lock.  OpenMP is used
-    /// internally for the log1p pass of a slab that only the calling method
-    /// owns.
+    /// - HDF5 calls are serialized for the whole process: opening, every slab
+    ///   read, @c close() and destruction each run in guarded sections
+    ///   (@c io/h5_guard.hpp).  Different operator objects, on the same file
+    ///   or on different files, can therefore be used from different threads
+    ///   at the same time, and next to other HDF5 users that take the same
+    ///   lock.  Transforms and products run outside the lock.
+    /// - One operator object is not synchronized.  The @c const methods keep
+    ///   no state between calls, but the contract is that of every
+    ///   @c MatrixOperator: call its methods, @c close() included, from one
+    ///   thread at a time.
+    /// - OpenMP is used inside a call, for the log1p pass of a slab that is
+    ///   already in memory.  No HDF5 call is made from an OpenMP region.
     class BackedDenseMatrixOperator final : public MatrixOperator {
     public:
+        /// @brief Open @p file_path (one @c H5Fopen) and the dense matrix at
+        /// @p group_path.
+        ///
         /// @param file_path        Path to the .h5ad file.
         /// @param group_path       HDF5 path to the dense dataset (e.g. "/X" or "/layers/counts").
         /// @param chunk_size       Upper bound on observation rows per slab.
@@ -72,6 +87,7 @@ namespace actionet {
 
         BackedDenseMatrixOperator(const BackedDenseMatrixOperator&) = delete;
         BackedDenseMatrixOperator& operator=(const BackedDenseMatrixOperator&) = delete;
+        /// Moving transfers the open file; the source is closed afterwards.
         BackedDenseMatrixOperator(BackedDenseMatrixOperator&& other) noexcept;
         BackedDenseMatrixOperator& operator=(BackedDenseMatrixOperator&& other) noexcept;
 
@@ -79,10 +95,10 @@ namespace actionet {
         ///
         /// Idempotent so a language binding can enforce scoped ownership even
         /// when its wrapper object remains referenced after the scope exits.
-        void close() { close_handles_(); }
+        void close();
 
         /// @brief True after @c close(), and for a moved-from operator.
-        bool isClosed() const { return file_id_ < 0; }
+        bool isClosed() const { return reader_ == nullptr; }
 
         arma::uword rows() const override { return n_obs_; }  // rows = cells (obs)
         arma::uword cols() const override { return n_var_; }  // cols = genes (var)
@@ -143,10 +159,25 @@ namespace actionet {
                       arma::vec& nnz) const;
 
     private:
+        // createBackedOperator (create_backed_operator.hpp) opens the file to
+        // find out what the path holds and hands it on, inside the reader, so
+        // the file is opened once.
+        friend std::shared_ptr<MatrixOperator> createBackedOperator(
+            const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
+            double, int);
+        BackedDenseMatrixOperator(std::unique_ptr<detail::h5::DenseSlabReader> reader,
+                                  const std::string& file_path,
+                                  const std::string& group_path,
+                                  arma::uword chunk_size,
+                                  const std::vector<double>& row_scale_factors,
+                                  bool apply_log1p,
+                                  double log_scale,
+                                  size_t slab_byte_budget,
+                                  int n_threads);
+
         void read_slab_(arma::uword obs_start, arma::uword obs_count,
                         arma::mat& slab) const;
         void apply_transforms_(arma::uword obs_start, arma::mat& slab) const;
-        void close_handles_();
         // Throws std::invalid_argument("<method>: operator is closed") after close().
         void ensure_open_(const char* method) const {
             if (isClosed()) {
@@ -166,8 +197,9 @@ namespace actionet {
         arma::vec row_scale_;
         unsigned int n_threads_;
 
-        hid_t file_id_;
-        hid_t dataset_id_;
+        // Owns the file and dataset identifiers and does every read. Null
+        // after close() and in a moved-from operator.
+        std::unique_ptr<detail::h5::DenseSlabReader> reader_;
     };
 
 } // namespace actionet

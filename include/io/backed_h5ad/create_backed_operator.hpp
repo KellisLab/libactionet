@@ -14,6 +14,11 @@ namespace actionet {
     ///   - a group containing sparse CSR/CSC datasets → BackedSparseMatrixOperator
     ///   - a 2D dataset → BackedDenseMatrixOperator
     ///
+    /// The file is opened once (one @c H5Fopen): the operator takes over the
+    /// file that the probe opened.  If anything throws, no HDF5 identifier
+    /// stays open.  The HDF5 calls run in guarded sections
+    /// (@c io/h5_guard.hpp), so the function may be called from any thread.
+    ///
     /// @param file_path         Path to the .h5ad file.
     /// @param group_path        HDF5 path (e.g. "/X", "/layers/counts").
     /// @param chunk_size        Upper bound on rows per slab / chunk.

@@ -3,9 +3,11 @@
 #include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
 
 #include "_h5_utils.hpp"
+#include "chunk_reader.hpp"
 
-#include <hdf5.h>
+#include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace actionet {
 
@@ -20,24 +22,21 @@ namespace actionet {
         double io_target_chunk_fraction_of_cap,
         int n_threads) {
 
-        // Probe the object type once, then close and let the concrete
-        // operator reopen the file in its constructor.  Reopening keeps the
-        // operator RAII-owned and lets it hold the exact HDF5 handles it
-        // needs (sparse: group + 3 datasets; dense: dataset only).
-        hid_t file_id = detail::h5::open_h5_readonly(
-            file_path, "createBackedOperator");
-        H5O_type_t obj_type;
-        try {
-            obj_type = detail::h5::probe_object_type(
-                file_id, group_path, "createBackedOperator");
-        } catch (...) {
-            H5Fclose(file_id);
-            throw;
-        }
-        H5Fclose(file_id);
+        // One H5Fopen per operator: open the file, look at the object at
+        // group_path, and hand the open file to the reader of the concrete
+        // operator. Every step takes its own guarded section (the opener,
+        // the probe, the reader); none is held across the construction.
+        // If a step throws, the RAII owners close what is open.
+        detail::h5::File file(detail::h5::open_h5_readonly(
+            file_path, "createBackedOperator", detail::h5::kOperatorSieveBytes));
+        const H5O_type_t obj_type = detail::h5::probe_object_type(
+            file.get(), group_path, "createBackedOperator");
 
         if (obj_type == H5O_TYPE_GROUP) {
-            return std::make_shared<BackedSparseMatrixOperator>(
+            auto reader = std::make_unique<detail::h5::SparseChunkReader>(std::move(file), group_path);
+            // Not make_shared: the constructor that takes a reader is private.
+            return std::shared_ptr<BackedSparseMatrixOperator>(new BackedSparseMatrixOperator(
+                std::move(reader),
                 file_path,
                 group_path,
                 chunk_size,
@@ -46,12 +45,14 @@ namespace actionet {
                 log_scale,
                 io_target_chunk_bytes,
                 io_target_chunk_fraction_of_cap,
-                n_threads);
+                n_threads));
         } else if (obj_type == H5O_TYPE_DATASET) {
             const size_t slab_budget = io_target_chunk_bytes > 0
                 ? io_target_chunk_bytes
                 : 256ULL * 1024 * 1024;
-            return std::make_shared<BackedDenseMatrixOperator>(
+            auto reader = std::make_unique<detail::h5::DenseSlabReader>(std::move(file), group_path);
+            return std::shared_ptr<BackedDenseMatrixOperator>(new BackedDenseMatrixOperator(
+                std::move(reader),
                 file_path,
                 group_path,
                 chunk_size,
@@ -59,7 +60,7 @@ namespace actionet {
                 apply_log1p,
                 log_scale,
                 slab_budget,
-                n_threads);
+                n_threads));
         }
         throw std::runtime_error(
             "createBackedOperator: HDF5 object at '" + group_path +

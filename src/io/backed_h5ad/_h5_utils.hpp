@@ -3,10 +3,16 @@
 // Internal HDF5 helpers shared across the backed_h5ad translation units.
 // This header is intentionally private (kept under src/, not include/) so it
 // does not participate in libactionet's public API.
+//
+// Every helper here that calls HDF5 takes an ``actionet::h5::H5Guard``
+// (io/h5_guard.hpp) for its HDF5 calls, and so does the closing of a
+// ``Handle``.  Guards nest, so a guarded caller may use them.  Allocation and
+// conversion of the values read happen outside the guard of the helper.
 
 #pragma once
 
 #include "io/backed_h5ad/file_lock_error.hpp"
+#include "io/h5_guard.hpp"
 
 #include <hdf5.h>
 #include <algorithm>
@@ -34,7 +40,10 @@
 
 namespace actionet::detail::h5 {
 
-    /// Move-only owner for one HDF5 identifier.
+    using actionet::h5::H5Guard;
+
+    /// Move-only owner for one HDF5 identifier. Closing it is a guarded
+    /// section.
     template <herr_t (*Closer)(hid_t)>
     class Handle {
     public:
@@ -61,6 +70,7 @@ namespace actionet::detail::h5 {
         }
         void reset(hid_t next = -1) {
             if (id_ >= 0) {
+                const H5Guard guard;
                 Closer(id_);
             }
             id_ = next;
@@ -146,11 +156,15 @@ namespace actionet::detail::h5 {
     }
 
     /// The error stack of the calling thread, from the innermost frame
-    /// outward. Call it right after the failed HDF5 call: the next HDF5 API
-    /// call clears the stack.
+    /// outward. Call it right after the failed HDF5 call, in the guarded
+    /// section of that call: the next HDF5 API call, of any thread, clears
+    /// the stack.
     inline OpenFailure read_open_failure() {
         OpenFailure failure;
-        H5Ewalk2(H5E_DEFAULT, H5E_WALK_UPWARD, collect_open_failure, &failure);
+        {
+            const H5Guard guard;
+            H5Ewalk2(H5E_DEFAULT, H5E_WALK_UPWARD, collect_open_failure, &failure);
+        }
         // Driver messages can hold a time stamp followed by a line break.
         std::replace(failure.reason.begin(), failure.reason.end(), '\n', ' ');
         constexpr std::size_t kMaxReason = 400;
@@ -171,7 +185,8 @@ namespace actionet::detail::h5 {
     /// exclusive OS lock held through another libhdf5, a same-library holder
     /// that disabled locking, a filesystem without lock support), it retries
     /// once with locking disabled. HDF5's automatic error-stack printing is
-    /// suppressed for the first attempt only.
+    /// suppressed for the first attempt only. The two attempts and the
+    /// reading of their error stacks are one guarded section.
     ///
     /// ``HDF5_USE_FILE_LOCKING=TRUE`` and ``BEST_EFFORT`` override the
     /// property list, so with them the retry locks too and a lock held by
@@ -203,6 +218,7 @@ namespace actionet::detail::h5 {
     inline hid_t open_h5_readonly(const std::string& file_path,
                                   const char* err_context,
                                   size_t sieve_buffer_bytes = 0) {
+        const H5Guard guard;
         Property fapl(H5Pcreate(H5P_FILE_ACCESS));
         check_h5(static_cast<bool>(fapl),
                  "Failed to create file access property list");
@@ -220,12 +236,14 @@ namespace actionet::detail::h5 {
             }
         } H5E_END_TRY
         if (file_id >= 0) {
+            actionet::h5::detail::count_readonly_open();
             return file_id;
         }
         check_h5(H5Pset_file_locking(fapl.get(), false, true) >= 0,
                  "Failed to disable HDF5 file locking");
         file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
         if (file_id >= 0) {
+            actionet::h5::detail::count_readonly_open();
             return file_id;
         }
         const OpenFailure unlocked = read_open_failure();
@@ -259,6 +277,7 @@ namespace actionet::detail::h5 {
     ///                     via ``H5Fclose``.
     inline hid_t open_h5_readwrite(const std::string& file_path,
                                    const char* err_context) {
+        const H5Guard guard;
         const hid_t file_id =
             H5Fopen(file_path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
         if (file_id < 0) {
@@ -289,23 +308,32 @@ namespace actionet::detail::h5 {
     /// file is still guaranteed by the caller's own ``fsync`` before
     /// ``os.replace``.
     ///
+    /// Only the HDF5 calls are a guarded section. ``fsync`` can take seconds
+    /// and runs after it, on the descriptor of a file that only the calling
+    /// transfer writes.
+    ///
     /// @param file_id     Open, writable HDF5 file identifier.
     /// @param drop_cache  When true, hint the kernel to evict clean pages.
     /// @returns           true if a POSIX ``fsync`` was issued; false when the
     ///                    platform/driver did not expose a usable descriptor.
     inline bool flush_and_fsync_file(hid_t file_id, bool drop_cache) {
-        // Push the HDF5 library cache to the VFD (OS) first so the descriptor
-        // sees every buffered byte. This is cheap and never itself durable.
-        if (H5Fflush(file_id, H5F_SCOPE_LOCAL) < 0) {
-            return false;
-        }
 #if defined(__unix__) || defined(__APPLE__)
-        void* vfd_handle = nullptr;
-        if (H5Fget_vfd_handle(file_id, H5P_DEFAULT, &vfd_handle) < 0 ||
-            vfd_handle == nullptr) {
-            return false;
+        int fd = -1;
+        {
+            const H5Guard guard;
+            // Push the HDF5 library cache to the VFD (OS) first so the
+            // descriptor sees every buffered byte. This is cheap and never
+            // itself durable.
+            if (H5Fflush(file_id, H5F_SCOPE_LOCAL) < 0) {
+                return false;
+            }
+            void* vfd_handle = nullptr;
+            if (H5Fget_vfd_handle(file_id, H5P_DEFAULT, &vfd_handle) < 0 ||
+                vfd_handle == nullptr) {
+                return false;
+            }
+            fd = *static_cast<int*>(vfd_handle);
         }
-        const int fd = *static_cast<int*>(vfd_handle);
         if (fd < 0) {
             return false;
         }
@@ -323,6 +351,8 @@ namespace actionet::detail::h5 {
         return true;
 #else
         (void)drop_cache;
+        const H5Guard guard;
+        (void)H5Fflush(file_id, H5F_SCOPE_LOCAL);
         return false;
 #endif
     }
@@ -337,6 +367,7 @@ namespace actionet::detail::h5 {
     inline H5O_type_t probe_object_type(hid_t file_id,
                                         const std::string& group_path,
                                         const char* err_context) {
+        const H5Guard guard;
         H5O_info_t info;
 #if H5_VERSION_GE(1, 12, 0)
         herr_t status = H5Oget_info_by_name(file_id, group_path.c_str(), &info,
@@ -353,17 +384,35 @@ namespace actionet::detail::h5 {
     }
 
     // ------------------------------------------------------------------
-    // Shared 1-D read helpers.
+    // Shared read helpers.
     //
-    // These centralise the hyperslab/point read pattern that the compute
-    // operators previously duplicated in anonymous-namespace helpers and in
-    // ``read_data_indices_slice_``. All of them use RAII ``Space`` handles so
-    // they cannot leak an HDF5 identifier when a read throws.
+    // The one set of readers of the backed_h5ad code: the compute operators
+    // (through chunk_reader.hpp) and the transfer engine (h5ad_matrix_io.cpp)
+    // both use them. All of them use RAII ``Space`` handles so they cannot
+    // leak an HDF5 identifier when a read throws. Each HDF5 read is one
+    // guarded section; buffers are allocated before it and values are
+    // converted and checked after it.
     // ------------------------------------------------------------------
+
+    /// Dimensions of a dataset (empty for a scalar).
+    inline std::vector<hsize_t> dataset_shape(hid_t dataset) {
+        const H5Guard guard;
+        Space space(H5Dget_space(dataset));
+        check_h5(static_cast<bool>(space), "Failed to open HDF5 dataset dataspace");
+        const int rank = H5Sget_simple_extent_ndims(space.get());
+        check_h5(rank >= 0, "Failed to inspect HDF5 dataset rank");
+        std::vector<hsize_t> dims(static_cast<std::size_t>(rank), 0);
+        if (rank > 0) {
+            check_h5(H5Sget_simple_extent_dims(space.get(), dims.data(), nullptr) == rank,
+                     "Failed to inspect HDF5 dataset dimensions");
+        }
+        return dims;
+    }
 
     /// Read ``count`` contiguous elements starting at ``start`` from a 1-D
     /// dataset into ``destination`` using ``memory_type`` as the in-memory
     /// datatype. ``destination`` must have room for ``count`` elements.
+    /// ``err_context`` is the message of a failed read.
     inline void read_1d_slice_raw(hid_t dataset,
                                   hid_t memory_type,
                                   unsigned long long start,
@@ -375,6 +424,7 @@ namespace actionet::detail::h5 {
         }
         const hsize_t offset[1] = {static_cast<hsize_t>(start)};
         const hsize_t extent[1] = {static_cast<hsize_t>(count)};
+        const H5Guard guard;
         Space file_space(H5Dget_space(dataset));
         check_h5(static_cast<bool>(file_space),
                  "Failed to open 1-D source dataspace");
@@ -389,22 +439,29 @@ namespace actionet::detail::h5 {
                  err_context);
     }
 
-    /// Read a contiguous slice of sparse indices into ``std::uint64_t`` values,
-    /// dispatching on the stored sign so int32/int64/uint32/uint64 sources are
-    /// all handled. Signed sources are checked for negativity; a negative value
-    /// throws. This mirrors ``read_1d_indices`` in ``h5ad_matrix_io.cpp``.
+    /// True if the integer dataset stores an unsigned type.
+    inline bool indices_are_unsigned(hid_t dataset) {
+        const H5Guard guard;
+        Type type(H5Dget_type(dataset));
+        check_h5(static_cast<bool>(type),
+                 "Failed to inspect sparse indices dtype");
+        return H5Tget_sign(type.get()) == H5T_SGN_NONE;
+    }
+
+    /// Read a contiguous slice of sparse indices into ``std::uint64_t`` values.
+    /// ``is_unsigned`` is the stored sign (``indices_are_unsigned``), so
+    /// int32/int64/uint32/uint64 sources are all handled. Signed sources are
+    /// checked for negativity; a negative value throws.
     inline std::vector<std::uint64_t> read_indices_slice(
         hid_t dataset,
+        bool is_unsigned,
         unsigned long long start,
         unsigned long long count) {
         std::vector<std::uint64_t> out(static_cast<std::size_t>(count), 0);
         if (count == 0) {
             return out;
         }
-        Type type(H5Dget_type(dataset));
-        check_h5(static_cast<bool>(type),
-                 "Failed to inspect sparse indices dtype");
-        if (H5Tget_sign(type.get()) == H5T_SGN_NONE) {
+        if (is_unsigned) {
             std::vector<unsigned long long> values(
                 static_cast<std::size_t>(count), 0);
             read_1d_slice_raw(dataset, H5T_NATIVE_ULLONG, start, count,
@@ -423,6 +480,65 @@ namespace actionet::detail::h5 {
                 if (values[i] < 0) {
                     throw std::runtime_error(
                         "Sparse indices contain a negative value");
+                }
+                out[i] = static_cast<std::uint64_t>(values[i]);
+            }
+        }
+        return out;
+    }
+
+    /// ``read_indices_slice`` for a caller that has not looked up the sign.
+    inline std::vector<std::uint64_t> read_indices_slice(
+        hid_t dataset,
+        unsigned long long start,
+        unsigned long long count) {
+        if (count == 0) {
+            return {};
+        }
+        return read_indices_slice(dataset, indices_are_unsigned(dataset), start, count);
+    }
+
+    /// Read a whole 1-D integer dataset (``indptr``, or ``indices`` for a full
+    /// validation) into ``std::uint64_t`` values, dispatching on the stored
+    /// sign. A negative value throws.
+    inline std::vector<std::uint64_t> read_integer_1d(hid_t dataset) {
+        std::size_t count = 0;
+        bool is_unsigned = false;
+        {
+            const H5Guard guard;
+            const auto dims = dataset_shape(dataset);
+            check_h5(dims.size() == 1, "H5AD sparse index datasets must be one-dimensional");
+            count = static_cast<std::size_t>(dims[0]);
+            Type type(H5Dget_type(dataset));
+            check_h5(static_cast<bool>(type) && H5Tget_class(type.get()) == H5T_INTEGER,
+                     "H5AD sparse index dataset must have an integer dtype");
+            is_unsigned = H5Tget_sign(type.get()) == H5T_SGN_NONE;
+        }
+
+        std::vector<std::uint64_t> out(count, 0);
+        if (count == 0) {
+            return out;
+        }
+        if (is_unsigned) {
+            std::vector<unsigned long long> values(count, 0);
+            {
+                const H5Guard guard;
+                check_h5(H5Dread(dataset, H5T_NATIVE_ULLONG, H5S_ALL, H5S_ALL,
+                                 H5P_DEFAULT, values.data()) >= 0,
+                         "Failed to read unsigned HDF5 sparse index dataset");
+            }
+            std::copy(values.begin(), values.end(), out.begin());
+        } else {
+            std::vector<long long> values(count, 0);
+            {
+                const H5Guard guard;
+                check_h5(H5Dread(dataset, H5T_NATIVE_LLONG, H5S_ALL, H5S_ALL,
+                                 H5P_DEFAULT, values.data()) >= 0,
+                         "Failed to read signed HDF5 sparse index dataset");
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                if (values[i] < 0) {
+                    throw std::runtime_error("H5AD sparse index dataset contains a negative value");
                 }
                 out[i] = static_cast<std::uint64_t>(values[i]);
             }
@@ -450,6 +566,7 @@ namespace actionet::detail::h5 {
         if (positions.empty()) {
             return;
         }
+        const H5Guard guard;
         Space file_space(H5Dget_space(dataset));
         check_h5(static_cast<bool>(file_space),
                  "Failed to open sparse data dataspace");
@@ -463,6 +580,39 @@ namespace actionet::detail::h5 {
         check_h5(H5Dread(dataset, H5T_NATIVE_DOUBLE, mem_space.get(),
                          file_space.get(), H5P_DEFAULT, values.data()) >= 0,
                  "Failed to read sparse data points");
+    }
+
+    /// Read the rows ``[row_start, row_start + row_count)`` of a 2-D dataset
+    /// with ``cols`` columns into ``destination`` in row-major order, using
+    /// ``memory_type`` as the in-memory datatype. ``destination`` must have
+    /// room for ``row_count * cols`` elements. ``err_context`` is the message
+    /// of a failed read.
+    inline void read_2d_rows_raw(hid_t dataset,
+                                 hid_t memory_type,
+                                 unsigned long long row_start,
+                                 unsigned long long row_count,
+                                 unsigned long long cols,
+                                 void* destination,
+                                 const char* err_context) {
+        if (row_count == 0 || cols == 0) {
+            return;
+        }
+        const hsize_t offset[2] = {static_cast<hsize_t>(row_start), 0};
+        const hsize_t extent[2] = {static_cast<hsize_t>(row_count),
+                                   static_cast<hsize_t>(cols)};
+        const H5Guard guard;
+        Space file_space(H5Dget_space(dataset));
+        check_h5(static_cast<bool>(file_space),
+                 "Failed to get dense dataset dataspace");
+        check_h5(H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET, offset,
+                                     nullptr, extent, nullptr) >= 0,
+                 "Failed to select dense hyperslab");
+        Space mem_space(H5Screate_simple(2, extent, nullptr));
+        check_h5(static_cast<bool>(mem_space),
+                 "Failed to create dense memory dataspace");
+        check_h5(H5Dread(dataset, memory_type, mem_space.get(),
+                         file_space.get(), H5P_DEFAULT, destination) >= 0,
+                 err_context);
     }
 
     /// Validate that a stored, already-nonnegative index fits within ``extent``

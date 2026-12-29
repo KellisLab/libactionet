@@ -3,20 +3,50 @@
 #include "io/backed_h5ad/lazy_transform.hpp"
 
 #include "_h5_utils.hpp"
+#include "chunk_reader.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+
+// HDF5 access: every read goes through reader_ (chunk_reader.hpp), which takes
+// an H5Guard for the HDF5 calls of that read only.  No code in this file
+// holds a guard, so transforms and products always run outside the HDF5 lock.
 
 namespace {
     using actionet::detail::h5::check_h5;
+    using actionet::detail::h5::DenseSlabReader;
 } // namespace
 
 namespace actionet {
 
     BackedDenseMatrixOperator::BackedDenseMatrixOperator(
+        const std::string& file_path,
+        const std::string& group_path,
+        arma::uword chunk_size,
+        const std::vector<double>& row_scale_factors,
+        bool apply_log1p,
+        double log_scale,
+        size_t slab_byte_budget,
+        int n_threads)
+        : BackedDenseMatrixOperator(
+              DenseSlabReader::open(file_path, group_path, "BackedDenseMatrixOperator"),
+              file_path,
+              group_path,
+              chunk_size,
+              row_scale_factors,
+              apply_log1p,
+              log_scale,
+              slab_byte_budget,
+              n_threads) {}
+
+    // The reader is owned by a member before the body runs: whatever throws below, its
+    // destructor closes the file and the dataset.
+    BackedDenseMatrixOperator::BackedDenseMatrixOperator(
+        std::unique_ptr<detail::h5::DenseSlabReader> reader,
         const std::string& file_path,
         const std::string& group_path,
         arma::uword chunk_size,
@@ -34,31 +64,15 @@ namespace actionet {
           n_obs_(0),
           n_var_(0),
           n_threads_(static_cast<unsigned int>(std::max(0, n_threads))),
-          file_id_(-1),
-          dataset_id_(-1) {
+          reader_(std::move(reader)) {
 
-        const auto matrix_info = h5ad::inspect_matrix(file_path_, group_path_);
+        check_h5(reader_ != nullptr, "BackedDenseMatrixOperator requires an open reader");
         check_h5(
-            matrix_info.encoding == h5ad::MatrixEncoding::Dense,
-            "BackedDenseMatrixOperator requires a dense H5AD matrix");
-        check_h5(
-            matrix_info.rows <= std::numeric_limits<arma::uword>::max() &&
-                matrix_info.cols <= std::numeric_limits<arma::uword>::max(),
+            reader_->rows() <= std::numeric_limits<arma::uword>::max() &&
+                reader_->cols() <= std::numeric_limits<arma::uword>::max(),
             "Dense H5AD shape exceeds the compute operator index range");
-        n_obs_ = static_cast<arma::uword>(matrix_info.rows);
-        n_var_ = static_cast<arma::uword>(matrix_info.cols);
-
-        // A throw during construction does NOT run the destructor, so guard the
-        // open/validate sequence and release partially-acquired handles before
-        // rethrowing to avoid leaking the file/dataset ids.
-        try {
-        file_id_ = actionet::detail::h5::open_h5_readonly(
-            file_path_, "BackedDenseMatrixOperator");
-
-        dataset_id_ = H5Dopen2(file_id_, group_path_.c_str(), H5P_DEFAULT);
-        check_h5(dataset_id_ >= 0,
-                 "Failed to open dense dataset path (expected a 2D dataset, "
-                 "not a sparse group)");
+        n_obs_ = static_cast<arma::uword>(reader_->rows());
+        n_var_ = static_cast<arma::uword>(reader_->cols());
 
         // Clamp effective chunk size to the byte budget.
         // Each slab row is n_var_ doubles (8 bytes each).
@@ -77,58 +91,18 @@ namespace actionet {
         }
         check_h5(std::isfinite(log_scale_) && log_scale_ > 0.0,
                  "log_scale must be finite and > 0");
-        } catch (...) {
-            close_handles_();
-            throw;
-        }
     }
 
-    void BackedDenseMatrixOperator::close_handles_() {
-        if (dataset_id_ >= 0) { H5Dclose(dataset_id_); dataset_id_ = -1; }
-        if (file_id_ >= 0) { H5Fclose(file_id_); file_id_ = -1; }
+    void BackedDenseMatrixOperator::close() {
+        // Closes the file and the dataset (one guarded section).
+        reader_.reset();
     }
 
-    BackedDenseMatrixOperator::~BackedDenseMatrixOperator() {
-        close_handles_();
-    }
-
-    BackedDenseMatrixOperator::BackedDenseMatrixOperator(BackedDenseMatrixOperator&& other) noexcept
-        : file_path_(std::move(other.file_path_)),
-          group_path_(std::move(other.group_path_)),
-          apply_log1p_(other.apply_log1p_),
-          log_scale_(other.log_scale_),
-          chunk_size_(other.chunk_size_),
-          effective_chunk_size_(other.effective_chunk_size_),
-          n_obs_(other.n_obs_),
-          n_var_(other.n_var_),
-          row_scale_(std::move(other.row_scale_)),
-          n_threads_(other.n_threads_),
-          file_id_(other.file_id_),
-          dataset_id_(other.dataset_id_) {
-        other.file_id_ = -1;
-        other.dataset_id_ = -1;
-    }
-
-    BackedDenseMatrixOperator& BackedDenseMatrixOperator::operator=(BackedDenseMatrixOperator&& other) noexcept {
-        if (this != &other) {
-            close_handles_();
-            file_path_ = std::move(other.file_path_);
-            group_path_ = std::move(other.group_path_);
-            apply_log1p_ = other.apply_log1p_;
-            log_scale_ = other.log_scale_;
-            chunk_size_ = other.chunk_size_;
-            effective_chunk_size_ = other.effective_chunk_size_;
-            n_obs_ = other.n_obs_;
-            n_var_ = other.n_var_;
-            row_scale_ = std::move(other.row_scale_);
-            n_threads_ = other.n_threads_;
-            file_id_ = other.file_id_;
-            dataset_id_ = other.dataset_id_;
-            other.file_id_ = -1;
-            other.dataset_id_ = -1;
-        }
-        return *this;
-    }
+    // Out of line: the reader is an incomplete type in the header.
+    BackedDenseMatrixOperator::~BackedDenseMatrixOperator() = default;
+    BackedDenseMatrixOperator::BackedDenseMatrixOperator(BackedDenseMatrixOperator&& other) noexcept = default;
+    BackedDenseMatrixOperator& BackedDenseMatrixOperator::operator=(BackedDenseMatrixOperator&& other) noexcept =
+        default;
 
     void BackedDenseMatrixOperator::read_slab_(
         arma::uword obs_start, arma::uword obs_count, arma::mat& slab) const {
@@ -136,27 +110,15 @@ namespace actionet {
         slab.set_size(obs_count, n_var_);
         if (obs_count == 0) return;
 
-        actionet::detail::h5::Space file_space(H5Dget_space(dataset_id_));
-        check_h5(static_cast<bool>(file_space), "Failed to get dense dataset dataspace");
-
-        hsize_t offset[2] = {static_cast<hsize_t>(obs_start), 0};
-        hsize_t count[2] = {static_cast<hsize_t>(obs_count), static_cast<hsize_t>(n_var_)};
-        check_h5(H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET, offset, nullptr, count, nullptr) >= 0,
-                 "Failed to select dense hyperslab");
-
-        actionet::detail::h5::Space mem_space(H5Screate_simple(2, count, nullptr));
-        check_h5(static_cast<bool>(mem_space), "Failed to create dense memory dataspace");
-
         // HDF5 writes the (obs_count × n_var) hyperslab in row-major order.
         // Read it into an arma::mat that is dimensioned as (n_var × obs_count):
         // arma is column-major, so treating the row-major buffer as a
         // (n_var × obs_count) column-major matrix reinterprets each on-disk
         // row as one column.  A single ``strans`` then yields the desired
         // (obs_count × n_var) slab without an explicit per-element copy.
+        // The read is one guarded section; the transpose runs after it.
         arma::mat tmp(n_var_, obs_count);
-        check_h5(H5Dread(dataset_id_, H5T_NATIVE_DOUBLE, mem_space.get(), file_space.get(),
-                         H5P_DEFAULT, tmp.memptr()) >= 0,
-                 "Failed to read dense slab");
+        reader_->read_rows_double(obs_start, obs_count, tmp.memptr());
         slab = tmp.t();
     }
 

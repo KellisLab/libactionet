@@ -95,4 +95,11 @@ if (LIBACTIONET_ENABLE_HDF5)
     add_executable(test_h5ad_matrix_io test_h5ad_matrix_io.cpp)
     target_link_libraries(test_h5ad_matrix_io PRIVATE actionet)
     add_test(NAME h5ad_matrix_io COMMAND test_h5ad_matrix_io)
+
+    # Guarded HDF5 sections, the readers of the backed operators, one file open
+    # per operator. Includes a private header of src/io/backed_h5ad.
+    add_executable(test_backed_h5_layer test_backed_h5_layer.cpp)
+    target_link_libraries(test_backed_h5_layer PRIVATE actionet)
+    target_include_directories(test_backed_h5_layer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
+    add_test(NAME backed_h5_layer COMMAND test_backed_h5_layer)
 endif ()
