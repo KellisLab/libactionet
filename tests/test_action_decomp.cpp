@@ -113,6 +113,24 @@ void test_clamp_to_rank() {
         check_layout(actionet::decompACTION(low_rank, 2, 6, 5, 1e-16, 2), 2, 3, n_cells);
     report(failure.empty(), "an exhausted residual lowers k_max to the rank", failure);
 
+    // Generic low-rank input: rounding leaves a residual of about 1e-16 past the rank, never exactly 0.
+    for (int rank : {2, 5, 9}) {
+        const arma::mat mixed =
+            arma::normalise(arma::mat(arma::randn(12, rank) * arma::randn(rank, 200)), 1, 0);
+        const arma::vec residuals = actionet::runSPA(mixed, 12).column_norms;
+        const std::string generic_failure =
+            check_layout(actionet::decompACTION(mixed, 2, 12, 5, 1e-16, 2), 2, rank, mixed.n_cols);
+        report(generic_failure.empty(), "generic input of rank " + std::to_string(rank) + " runs 2.." + std::to_string(rank),
+               generic_failure + "; runSPA picked " + std::to_string(residuals.n_elem));
+    }
+
+    // A weak but real direction is kept: relative squared residual about 1e-8.
+    arma::mat weak = reduced_input(6, 200, 13);
+    weak.row(5) *= 1e-4;
+    const std::string weak_failure =
+        check_layout(actionet::decompACTION(weak, 2, 6, 5, 1e-16, 2), 2, 6, weak.n_cols);
+    report(weak_failure.empty(), "a weak direction still counts towards the rank", weak_failure);
+
     for (const arma::mat* input : {&S_r, static_cast<const arma::mat*>(&low_rank)}) {
         bool threw = false;
         try {

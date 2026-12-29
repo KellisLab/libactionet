@@ -8,6 +8,11 @@ namespace actionet::utils_internal::action_numeric_policy {
 // the same discrete decisions even when their floating-point reductions are
 // not bitwise identical.
 inline constexpr double spa_relative_tie_tolerance = 1e-16;
+
+// The rank of a reduction is the number of SPA picks whose squared residual norm exceeds this
+// fraction of the first pick's. Past the rank, rounding leaves about 1e-16 to 1e-15, and rarely
+// an exact 0; real reductions stay above 1e-3.
+inline constexpr double spa_relative_rank_tolerance = 1e-12;
 inline constexpr double aa_singular_squared_norm = 1e-7;
 
 inline constexpr double simplex_l2_regularization = 1e-5;

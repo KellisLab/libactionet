@@ -3,11 +3,14 @@
 #include "action/aa.hpp"
 #include "core/checks.hpp"
 #include "core/parallel.hpp"
+#include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_parallel.hpp"
 
 #include <optional>
 
 namespace actionet {
+    namespace numeric_policy = utils_internal::action_numeric_policy;
+
     namespace {
         constexpr arma::uword kMinCellsToShare = 4096;
 
@@ -33,9 +36,15 @@ namespace actionet {
         throw_if(k_max < k_min, "ACTION: no k to run: k_min is ", k_min, " and k_max is at most ", k_max, " for ",
                  S_r.n_cols, " cells with ", S_r.n_rows, " reduced dimensions");
 
-        // SPA is greedy: its picks at k are the first k picks at k_max.
+        // SPA is greedy: its picks at k are the first k picks at k_max. runSPA itself stops only
+        // at a residual of exactly 0, so the picks past the rank are dropped here.
         const ResSPA spa = runSPA(S_r, k_max);
-        k_max = static_cast<int>(spa.selected_cols.n_elem);
+        const arma::vec& residuals = spa.column_norms; // squared, largest first
+        k_max = 0;
+        while (k_max < static_cast<int>(residuals.n_elem) &&
+               residuals(k_max) > numeric_policy::spa_relative_rank_tolerance * residuals(0)) {
+            ++k_max;
+        }
         throw_if(k_max < k_min, "ACTION: no k to run: k_min is ", k_min, ", but the reduction has rank ", k_max);
 
         ACTIONLevels trace;

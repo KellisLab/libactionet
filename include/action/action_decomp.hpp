@@ -58,8 +58,8 @@ namespace actionet {
     ///            transpose at the boundary (see <code>wp_action.cpp</code>).
     /// @param k_min Minimum number of archetypes. Values below 2 are raised to 2.
     /// @param k_max Maximum number of archetypes. -1 selects the largest possible value, the
-    ///              smaller dimension of <code>S_r</code>; larger values are lowered to it.
-    ///              Past the rank of <code>S_r</code>, SPA would select from rounding noise.
+    ///              rank of <code>S_r</code>; larger values are lowered to it. Past the rank, SPA
+    ///              would select from rounding noise.
     /// @param max_it Maximum number of iterations for AA, at least 1.
     /// @param tol Convergence tolerance for AA. Below machine epsilon AA never stops early
     ///            (see <code>runAA()</code>).

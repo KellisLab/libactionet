@@ -383,9 +383,12 @@ This document records **deliberate architectural and operational decisions** for
 
 **Decision:**
 
-- `decompACTION` lowers `k_max` to `min(S_r.n_rows, S_r.n_cols)` and to the number
-  of columns SPA selects, and runs SPA once. An empty range throws
-  `std::invalid_argument`.
+- `decompACTION` lowers `k_max` to `min(S_r.n_rows, S_r.n_cols)` and to the rank SPA
+  finds, and runs SPA once. An empty range throws `std::invalid_argument`.
+- The rank is the number of SPA picks whose squared residual exceeds
+  `spa_relative_rank_tolerance` (`1e-12`) of the first one's (2026-12-28). It was the
+  number of columns `runSPA` selects, which stops only at a residual of exactly 0. The
+  test is in `decomposeLevels`, because `mergeArchetypes` uses all of `runSPA`'s norms.
 - `collectArchetypes` replaces NaN correlations (constant H rows) by 0, skips the
   specificity test when transitivity has no spread, and throws
   `std::invalid_argument` when nothing is left. The overload for a sparse C takes
@@ -404,7 +407,7 @@ This document records **deliberate architectural and operational decisions** for
 **Rationale:** see the Python record, `../../../context/DECISIONS.md`, under the
 same title.
 
-**Effect:** T3 for `k_max` above the reduction dimension, in R too. Otherwise these
+**Effect:** T3 for `k_max` above the reduction dimension or its rank, in R too. Otherwise these
 changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-12-26
 ("BLAS policy", above) are T1.
 
