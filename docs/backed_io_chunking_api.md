@@ -23,6 +23,9 @@ Thread control wiring:
 
 - High-level `run_svd(...)` and `reduce_kernel(...)` pass
   `backed_n_threads -> _core.create_backed_operator(..., n_threads=...)`.
+- `run_svd(...)`, `reduce_kernel(...)` and the corrections resolve
+  `backed_resident` / `backed_resident_budget_mb` to a byte budget and pass it
+  as `_core.create_backed_operator(..., resident_budget_bytes=...)`.
 - In-memory dense/sparse paths are unchanged and continue to rely on
   BLAS/library threading behavior.
 
@@ -33,6 +36,8 @@ For sparse-backed operators, the new controls are:
 - `io_target_chunk_bytes` (`size_t`, default `0`)
 - `io_target_chunk_fraction_of_cap` (`double`, default `0.5`)
 - `n_threads` (`int`, default `0`; `0` = auto, `1` = serial)
+- `resident_budget_bytes` (`size_t`, default `0`): bytes of decoded blocks the
+  operator may keep; see "Resident mode" below.
 
 Behavior:
 
@@ -119,12 +124,74 @@ the operator's team (`include/io/backed_h5ad/decoded_block.hpp`,
   duplicates summed in stored order before the transform, explicit zeros kept;
 - a pass that needs only the pattern does not read `data`.
 
-The buffers hold one decoded block. A request for that block reads nothing,
-so a matrix that fits one block is read once for any number of products.
+Without a resident store, the buffers hold one decoded block. A request for
+that block reads nothing, so a matrix that fits one block is read once for any
+number of products.
 
 `for_each_block(visitor, content)` hands every decoded block to a visitor, in
 file order, as a `backed::DecodedBlock` (a `SparseView` of the block, its
 outer range and its entry range in the file).
+
+## Resident mode
+
+A sparse operator can keep every block it decodes, so that only the first
+pass over the matrix reads the file.
+
+- `resident_budget_bytes` is the last parameter of the constructor and of
+  `createBackedOperator` (`_core.create_backed_operator(...,
+  resident_budget_bytes=0)`). The operator is *resident-capable* when the
+  decoded size of all planned blocks is at most the budget:
+  `residentDecodedBytes() <= resident_budget_bytes`. `0` keeps nothing.
+- The library has no policy for the budget and does not look at the memory of
+  the machine. The Python front end computes it
+  (`actionet.io._resident`: a quarter of the memory limit of the process, at
+  most half of the memory available now) and passes bytes.
+- `residentDecodedBytes()`: per planned block, its slices plus one offsets,
+  and its stored entries (at least one) indices and values, at the decoded
+  widths. For float64 values and int32 indices that is 12 bytes per stored
+  entry plus 4 bytes per slice and per block. It is known at construction,
+  from `indptr` and the stored types.
+- `residentCapable()`, `residentBytes()` (bytes of the blocks kept now) and
+  `residentDecodedBytes()` are the `resident_capable`, `resident_bytes` and
+  `resident_decoded_bytes` properties in Python; `blockProfile()` and
+  `_core.backed_block_profile` report them with the number of kept blocks and
+  of blocks that came from the store.
+
+What is kept, and when:
+
+- Each planned block is kept in a `backed::DecodedBlock` of its own, whose
+  buffers are allocated for exactly that block. An array that is decoded in
+  place is read straight into the buffer that is kept. `residentBytes()`
+  equals `residentDecodedBytes()` once every block is kept with its values.
+  (Each kept block also costs about 0.3 kB outside this count, for its object
+  and three allocations. That matters only for blocks of a few entries.)
+- Values are kept with the lazy transform applied, and blocks that are not
+  canonical in the file are kept canonical (in buffers of the stored size).
+- Blocks are kept one by one. A pass that ends early, through an exception of
+  a visitor, a cancellation or a block that fails its index checks, leaves the
+  blocks it has read; the block that failed is not kept.
+- A block that is first asked for without values (`BlockContent::Indices`) is
+  kept as a pattern and serves later pattern requests. The first request for
+  its values reads and decodes the block again, with values, and replaces the
+  pattern. A kept block with values serves both.
+- Passes over kept blocks run the same kernels on the same blocks in the same
+  order as streamed passes, and call `cancellation_point()` once per block.
+  Every result is bitwise the same with and without the store.
+- If an allocation for the store fails (`std::bad_alloc`), the store is freed
+  and the operator streams from then on. The block that was being loaded is
+  read through the streaming buffers, so the running pass sees every block
+  once.
+- Requests that are not planned blocks read the file as without a store: the
+  single slices of column takes (every column of a CSC take, and the rows of a
+  dense CSR take of at most 4,096 rows of a file that is not canonical), and
+  the index scan of dense CSR takes.
+- `close()` frees the store. A moved-from operator has none.
+- Buffers of 4 MiB or more are marked for transparent huge pages on Linux
+  (`madvise(MADV_HUGEPAGE)`): a store is all new memory, and reading into
+  4 KiB pages costs a page fault per page.
+
+The dense operator has no resident mode yet: `createBackedOperator` accepts
+the budget for a dense matrix and ignores it.
 
 ## Why default fraction is 0.5
 
@@ -204,7 +271,7 @@ throws `Cancelled` within about one block.
 ## Lifetime and open errors
 
 `close()` releases the HDF5 identifiers and, for the sparse operator, the
-block buffers. A closed operator throws `std::invalid_argument` ("operator is
+block buffers and the resident store. A closed operator throws `std::invalid_argument` ("operator is
 closed") from every method that reads the matrix; `rows()`, `cols()`,
 `filePath()` and `groupPath()` keep working.
 
@@ -221,7 +288,8 @@ Both backed operators (sparse and dense) follow the same rule:
 - All `const` methods are safe to call on **different** operator instances
   concurrently.
 - A **single** operator instance is not re-entrant across host threads
-  because its block buffers (the slab, for a dense operator) are mutable.
+  because its block buffers and its resident store (the slab, for a dense
+  operator) are mutable.
 - Internal OpenMP parallelism is applied only after a block or slab has been
   read; no HDF5 call is made from an OpenMP region.
 - Callers must serialise access to a given operator instance across host

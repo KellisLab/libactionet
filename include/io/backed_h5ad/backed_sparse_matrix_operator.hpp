@@ -62,12 +62,51 @@ namespace actionet {
     /// order.
     ///
     /// @par Buffers
-    /// The raw and decoded buffers are allocated once, for the largest
+    /// Without a resident store (see "Resident mode"), the raw and decoded
+    /// buffers are allocated once, for the largest
     /// block, and reused for every block and every call.  They hold one
     /// decoded block: a request for the block that is in the buffers (same
     /// outer range, and with values if values are needed) reads nothing.  A
     /// matrix that fits one block is therefore read once for any number of
     /// products.  A read or a decode that throws leaves the buffers empty.
+    ///
+    /// @par Resident mode
+    /// With a byte budget (@c resident_budget_bytes) at or above
+    /// @c residentDecodedBytes(), the decoded size of all planned blocks, the
+    /// operator is @e resident-capable: a planned block that is decoded is
+    /// kept, in a block object of its own that holds exactly its arrays, and
+    /// every later request for it gets the kept block.  Nothing is read and
+    /// nothing is decoded again, so from the second pass on a product costs
+    /// what the kernels cost.  The passes run the same kernels on the same
+    /// blocks in the same order as without the store, so every result is
+    /// bitwise the same.
+    ///   - The size is known at construction, from the offsets and the
+    ///     stored types.  With a smaller budget (0 by default) nothing is
+    ///     kept and the operator streams as described under "Buffers".  The
+    ///     library has no policy for the budget: the caller passes bytes.
+    ///   - Blocks are kept one by one.  A pass that ends early (an exception
+    ///     of a visitor, an interrupt, a block that fails its index checks)
+    ///     or a consumer that asks for some blocks only leaves a valid
+    ///     partial store; a block that failed is not kept.
+    ///   - Values are kept with the lazy transform applied, and a block that
+    ///     is not canonical in the file is kept canonical.
+    ///   - A block that was first asked for without values
+    ///     (@c BlockContent::Indices) is kept as a pattern and serves later
+    ///     pattern requests.  The first request that needs its values reads
+    ///     and decodes the block again, with values, and that block replaces
+    ///     the pattern.  A kept block with values serves both kinds.
+    ///   - If an allocation for the store fails (@c std::bad_alloc), the
+    ///     store is freed and the operator streams from then on; the block
+    ///     that was being loaded is read through the streaming buffers, so
+    ///     the running pass goes on and sees every block once.
+    ///   - Requests that are not planned blocks (the single slices of column
+    ///     takes) and the index scan of dense column takes of CSR files read
+    ///     the file as without the store.
+    ///   - @c close() frees the store.
+    ///   - Outside the count of @c residentBytes(), a kept block costs about
+    ///     0.3 kB (its object and three allocations), which matters only for
+    ///     blocks of a few entries.  Buffers of 4 MiB or more are marked for
+    ///     transparent huge pages on Linux (@c block_decode.hpp).
     ///
     /// @par Non-canonical files
     /// A block whose slices have unsorted or duplicate indices is brought to
@@ -87,12 +126,13 @@ namespace actionet {
     /// The operator opens the file once and keeps it, the matrix group and
     /// its three datasets open until @c close() or destruction.  The
     /// identifiers belong to a private reader, so a constructor that throws
-    /// leaves none open.  @c close() releases the reader and the block
-    /// buffers.  After it, every method that reads the matrix throws
-    /// @c std::invalid_argument ("operator is closed"); @c rows(), @c cols(),
-    /// @c filePath(), @c groupPath(), @c isCSR(), @c targetChunkNnz(),
-    /// @c blocks() and @c blockProfile() keep working.  A moved-from operator
-    /// is closed.
+    /// leaves none open.  @c close() releases the reader, the block buffers
+    /// and the resident store.  After it, every method that reads the matrix
+    /// throws @c std::invalid_argument ("operator is closed"); @c rows(),
+    /// @c cols(), @c filePath(), @c groupPath(), @c isCSR(),
+    /// @c targetChunkNnz(), @c blocks(), @c blockProfile() and the three
+    /// resident queries keep working (@c residentCapable() is then false and
+    /// @c residentBytes() is 0).  A moved-from operator is closed.
     ///
     /// @par Thread-safety
     /// - HDF5 calls are serialized for the whole process: opening, every
@@ -145,7 +185,12 @@ namespace actionet {
                                    // peak RSS substantially versus full-cap behavior.
                                    // An explicit io_target_chunk_bytes is not capped.
                                    double io_target_chunk_fraction_of_cap = 0.5,
-                                   int n_threads = 0);
+                                   int n_threads = 0,
+                                   // Bytes of decoded blocks the operator may keep
+                                   // ("Resident mode"). The blocks are kept when all of
+                                   // them fit: residentDecodedBytes() <= this value.
+                                   // 0: nothing is kept.
+                                   size_t resident_budget_bytes = 0);
         ~BackedSparseMatrixOperator() override;
 
         BackedSparseMatrixOperator(const BackedSparseMatrixOperator&) = delete;
@@ -154,8 +199,8 @@ namespace actionet {
         BackedSparseMatrixOperator(BackedSparseMatrixOperator&& other) noexcept;
         BackedSparseMatrixOperator& operator=(BackedSparseMatrixOperator&& other) noexcept;
 
-        /// @brief Release the HDF5 identifiers and the block buffers before
-        /// object destruction.
+        /// @brief Release the HDF5 identifiers, the block buffers and the
+        /// resident store before object destruction.
         ///
         /// Idempotent so a language binding can enforce scoped ownership even
         /// when its wrapper object remains referenced after the scope exits.
@@ -215,6 +260,24 @@ namespace actionet {
         /// most 2^31 - 1 nonzeros unless a single slice has more.
         const std::vector<backed::Block>& blocks() const noexcept { return blocks_; }
 
+        /// @brief True while the operator keeps the blocks it decodes
+        /// ("Resident mode"): the budget given at construction covers
+        /// @c residentDecodedBytes(), no allocation for the store has failed,
+        /// and the operator is open.
+        bool residentCapable() const noexcept;
+        /// @brief Bytes of the buffers of the blocks that are kept now: 0
+        /// without a store, and @c residentDecodedBytes() once every block is
+        /// kept with its values.
+        std::uint64_t residentBytes() const noexcept;
+        /// @brief Bytes of all planned blocks if each were kept with its
+        /// values: per block, its slices plus one offsets, and its stored
+        /// entries (at least one) indices and values, at the decoded widths
+        /// (@c decoded_block.hpp).  Known from the offsets and the stored
+        /// types, before anything is read; 12 bytes per stored entry for
+        /// float64 values and int32 indices.  A block that loses duplicates
+        /// when it is canonicalized still holds buffers of this size.
+        std::uint64_t residentDecodedBytes() const noexcept { return resident_decoded_bytes_; }
+
         using BlockVisitor = std::function<void(const backed::DecodedBlock&)>;
 
         /// @brief Call @p visitor with every block of the matrix, decoded, in
@@ -227,13 +290,15 @@ namespace actionet {
         ///   transform.
         /// - With @c BlockContent::Indices the @c data dataset is not read;
         ///   use @c DecodedBlock::pattern().  (A block that is already in the
-        ///   buffers with its values is handed over as it is.)
+        ///   buffers or in the resident store with its values is handed over
+        ///   as it is.)
         /// - The visitor runs on the calling thread, one block at a time, and
         ///   outside any HDF5 section and OpenMP region: it may start its own
         ///   parallel region, or call the kernels with
         ///   @c block_execution_policy().
         /// - The block and its view are valid only during the call: the next
-        ///   block reuses the buffers.  For the same reason the visitor must
+        ///   block reuses the buffers, and a kept block can be replaced or
+        ///   freed by a later request.  For the same reason the visitor must
         ///   not call another method of this operator that reads the matrix.
         /// - @c cancellation_point() is called before every block.  An
         ///   exception from the visitor ends the pass.
@@ -251,8 +316,11 @@ namespace actionet {
         struct BlockProfile {
             /// Blocks handed to a consumer.
             std::uint64_t blocks_loaded = 0;
-            /// Of those, the blocks that were read (the others were in the buffers).
+            /// Of those, the blocks that were read (the others were in the
+            /// buffers or in the resident store).
             std::uint64_t blocks_read = 0;
+            /// Of those, the blocks that came from the resident store.
+            std::uint64_t blocks_from_store = 0;
             /// Reads that included the @c data dataset.
             std::uint64_t value_reads = 0;
             /// Nonzeros and bytes read.
@@ -265,8 +333,17 @@ namespace actionet {
             double read_seconds = 0.0;
             double decode_seconds = 0.0;
             double visit_seconds = 0.0;
+            /// The resident store when the profile was taken (not accumulated,
+            /// and not changed by @c resetBlockProfile): @c residentCapable(),
+            /// the blocks that are kept, of those the blocks with values,
+            /// @c residentBytes() and @c residentDecodedBytes().
+            bool resident_capable = false;
+            std::uint64_t resident_blocks = 0;
+            std::uint64_t resident_value_blocks = 0;
+            std::uint64_t resident_bytes = 0;
+            std::uint64_t resident_decoded_bytes = 0;
         };
-        BlockProfile blockProfile() const noexcept { return profile_; }
+        BlockProfile blockProfile() const noexcept;
         void resetBlockProfile() const noexcept { profile_ = BlockProfile{}; }
 
         /// @brief Extract selected columns as a dense matrix.
@@ -306,7 +383,7 @@ namespace actionet {
         // the file is opened once.
         friend std::shared_ptr<MatrixOperator> createBackedOperator(
             const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
-            double, int);
+            double, int, size_t);
         BackedSparseMatrixOperator(std::unique_ptr<detail::h5::SparseChunkReader> reader,
                                    const std::string& file_path,
                                    const std::string& group_path,
@@ -316,12 +393,24 @@ namespace actionet {
                                    double log_scale,
                                    size_t io_target_chunk_bytes,
                                    double io_target_chunk_fraction_of_cap,
-                                   int n_threads);
+                                   int n_threads,
+                                   size_t resident_budget_bytes);
 
+        static constexpr std::size_t kNoSlot = static_cast<std::size_t>(-1);
         // The block source: the outer slices of `range`, decoded, from the
-        // buffers or read (one guarded section) and decoded (on the team).
-        // The reference is valid until the next call.
-        const backed::DecodedBlock& load_block_(const backed::Block& range, backed::BlockContent content) const;
+        // resident store or the buffers, or read (one guarded section) and
+        // decoded (on the team).  `slot` is the position of `range` in
+        // blocks_ when the caller knows it; kNoSlot: looked up.  The
+        // reference is valid until the next call.
+        const backed::DecodedBlock& load_block_(const backed::Block& range, backed::BlockContent content,
+                                                std::size_t slot = kNoSlot) const;
+        // Position of `range` in blocks_, or kNoSlot if it is not a planned block.
+        std::size_t plan_slot_(const backed::Block& range) const noexcept;
+        // Read and decode planned block `slot` into a block of its own and
+        // keep it; an index-only block in the slot is replaced.
+        const backed::DecodedBlock& keep_block_(std::size_t slot, backed::BlockContent content) const;
+        // Free the store and stream from now on.
+        void drop_store_() const noexcept;
         // The planned blocks in order, with a cancellation point before each.
         // Defined in the .cpp, where all its callers are.
         template <class Visit>
@@ -378,9 +467,12 @@ namespace actionet {
         std::vector<std::uint64_t> indptr_;
         std::vector<backed::Block> blocks_;
 
-        // The raw buffers of the read and the one decoded block
-        // (src/io/backed_h5ad/block_decode.hpp).  Null after close() and in a
-        // moved-from operator.
+        // Bytes of all planned blocks, decoded with values (residentDecodedBytes()).
+        std::uint64_t resident_decoded_bytes_ = 0;
+
+        // The raw buffers of the read, the one decoded block of streaming and
+        // the resident store (src/io/backed_h5ad/block_decode.hpp).  Null
+        // after close() and in a moved-from operator.
         struct BlockStream;
         mutable std::unique_ptr<BlockStream> stream_;
         mutable BlockProfile profile_;

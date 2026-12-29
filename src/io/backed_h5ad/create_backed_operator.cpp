@@ -20,7 +20,8 @@ namespace actionet {
         double log_scale,
         size_t io_target_chunk_bytes,
         double io_target_chunk_fraction_of_cap,
-        int n_threads) {
+        int n_threads,
+        size_t resident_budget_bytes) {
 
         // One H5Fopen per operator: open the file, look at the object at
         // group_path, and hand the open file to the reader of the concrete
@@ -45,8 +46,10 @@ namespace actionet {
                 log_scale,
                 io_target_chunk_bytes,
                 io_target_chunk_fraction_of_cap,
-                n_threads));
+                n_threads,
+                resident_budget_bytes));
         } else if (obj_type == H5O_TYPE_DATASET) {
+            // A dense matrix is always streamed: resident_budget_bytes is not used.
             const size_t slab_budget = io_target_chunk_bytes > 0
                 ? io_target_chunk_bytes
                 : 256ULL * 1024 * 1024;

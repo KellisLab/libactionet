@@ -38,6 +38,11 @@ namespace actionet {
     /// transform.  The log pass runs on the operator's thread team and its
     /// result does not depend on the thread count.
     ///
+    /// @par No resident mode
+    /// Every pass reads the file: the operator keeps no slab.  The resident
+    /// budget of @c createBackedOperator applies to sparse matrices only and
+    /// is ignored for a dense one.
+    ///
     /// @par Lifetime
     /// The operator opens the file once and keeps it and the dataset open
     /// until @c close() or destruction.  The identifiers belong to a private
@@ -164,7 +169,7 @@ namespace actionet {
         // the file is opened once.
         friend std::shared_ptr<MatrixOperator> createBackedOperator(
             const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
-            double, int);
+            double, int, size_t);
         BackedDenseMatrixOperator(std::unique_ptr<detail::h5::DenseSlabReader> reader,
                                   const std::string& file_path,
                                   const std::string& group_path,

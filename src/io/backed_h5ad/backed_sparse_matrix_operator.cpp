@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
@@ -92,12 +93,30 @@ namespace {
         convert = true;
         return RawType::F64;
     }
+
+    // Sums and products of byte counts that stop at the largest value instead of wrapping.
+    constexpr std::uint64_t kSaturated = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t add_saturating(std::uint64_t a, std::uint64_t b) { return b > kSaturated - a ? kSaturated : a + b; }
+    std::uint64_t multiply_saturating(std::uint64_t a, std::uint64_t b) {
+        return (a != 0 && b > kSaturated / a) ? kSaturated : a * b;
+    }
 } // namespace
 
 namespace actionet {
-    // The buffers of the block source. `raw` is what a read fills; `block` is the one decoded
-    // block. A resident store would keep many blocks and decode each read into a new one; a
-    // read on another thread would fill a second RawBlock while this one is decoded.
+    // The buffers of the block source.
+    //
+    // Streaming: `raw` is what a read fills and `block` is the one decoded block; both are
+    // sized once for the largest planned block and reused.
+    //
+    // Resident (`resident`): `kept` has one slot per planned block, in plan order. A slot
+    // holds nothing until its block is decoded; then it owns that block's arrays, each
+    // allocated for exactly that block, so the bytes held are the bytes decoded. `fill` is the
+    // raw block of the reads that fill the store: an array that is decoded in place is
+    // allocated anew for every read and moves into the kept block; the others are scratch,
+    // freed when every block is kept with its values. Requests that are not planned blocks
+    // use `raw` and `block`.
+    //
+    // A read on another thread would fill a second RawBlock while this one is decoded.
     struct BackedSparseMatrixOperator::BlockStream {
         RawBlock raw;
         DecodedBlock block;
@@ -107,6 +126,15 @@ namespace actionet {
         bool values_as_double = false;
         // Nonzeros of the largest planned block: the buffers are sized for it once.
         std::uint64_t reserve_nnz = 0;
+
+        // True while decoded planned blocks are kept. Set at construction from the budget;
+        // cleared for good when an allocation for the store fails.
+        bool resident = false;
+        std::vector<DecodedBlock> kept;
+        RawBlock fill;
+        std::uint64_t kept_blocks = 0;        // slots that hold a block
+        std::uint64_t kept_value_blocks = 0;  // of those, with values
+        std::uint64_t kept_bytes = 0;         // bytes of their buffers
     };
 
     BackedSparseMatrixOperator::BackedSparseMatrixOperator(
@@ -118,7 +146,8 @@ namespace actionet {
         double log_scale,
         size_t io_target_chunk_bytes,
         double io_target_chunk_fraction_of_cap,
-        int n_threads)
+        int n_threads,
+        size_t resident_budget_bytes)
         : BackedSparseMatrixOperator(
               SparseChunkReader::open(file_path, group_path, "BackedSparseMatrixOperator"),
               file_path,
@@ -129,7 +158,8 @@ namespace actionet {
               log_scale,
               io_target_chunk_bytes,
               io_target_chunk_fraction_of_cap,
-              n_threads) {}
+              n_threads,
+              resident_budget_bytes) {}
 
     // The reader is owned by a member before the body runs: whatever throws below, its
     // destructor closes the file, the group and the datasets.
@@ -143,7 +173,8 @@ namespace actionet {
         double log_scale,
         size_t io_target_chunk_bytes,
         double io_target_chunk_fraction_of_cap,
-        int n_threads)
+        int n_threads,
+        size_t resident_budget_bytes)
         : file_path_(file_path),
           group_path_(group_path),
           is_csr_(true),
@@ -212,16 +243,49 @@ namespace actionet {
         plan.max_block_nnz = narrow_indices ? int32_max : 0;
         target_chunk_nnz_ = backed::target_block_nnz(plan, indptr_.back() - indptr_.front());
         blocks_ = backed::plan_blocks(indptr_, plan);
+
+        // What the blocks take when each is kept with its values: known from the offsets and
+        // the types, before anything is read. A block allocates at least one entry (an empty
+        // block still has arrays). The sum saturates instead of wrapping.
+        const std::uint64_t value_bytes = dtype_size(backed::detail::decoded_value_dtype(stream_->value_type, !no_transform_));
+        std::uint64_t decoded_bytes = 0;
         for (const Block& block : blocks_) {
             stream_->reserve_nnz = std::max(stream_->reserve_nnz, block.nnz());
+            const std::uint64_t index_bytes = dtype_size(backed::detail::decoded_index_dtype(n_inner, block.nnz()));
+            const std::uint64_t entries = std::max<std::uint64_t>(block.nnz(), 1);
+            decoded_bytes = add_saturating(decoded_bytes, add_saturating(multiply_saturating(block.slices() + 1, index_bytes),
+                                                                         multiply_saturating(entries, index_bytes + value_bytes)));
         }
+        resident_decoded_bytes_ = decoded_bytes;
+        // The caller's budget decides; this class has no policy of its own.
+        stream_->resident = resident_budget_bytes > 0 && decoded_bytes <= static_cast<std::uint64_t>(resident_budget_bytes);
     }
 
     void BackedSparseMatrixOperator::close() {
         // Closes the file, the group and the datasets (one guarded section).
         reader_.reset();
-        // Frees the raw and the decoded buffers.
+        // Frees the raw and the decoded buffers and the resident store.
         stream_.reset();
+    }
+
+    bool BackedSparseMatrixOperator::residentCapable() const noexcept {
+        return stream_ != nullptr && reader_ != nullptr && stream_->resident;
+    }
+
+    std::uint64_t BackedSparseMatrixOperator::residentBytes() const noexcept {
+        return stream_ != nullptr ? stream_->kept_bytes : 0;
+    }
+
+    BackedSparseMatrixOperator::BlockProfile BackedSparseMatrixOperator::blockProfile() const noexcept {
+        BlockProfile profile = profile_;
+        profile.resident_capable = residentCapable();
+        profile.resident_bytes = residentBytes();
+        profile.resident_decoded_bytes = resident_decoded_bytes_;
+        if (stream_ != nullptr) {
+            profile.resident_blocks = stream_->kept_blocks;
+            profile.resident_value_blocks = stream_->kept_value_blocks;
+        }
+        return profile;
     }
 
     // Out of line: the reader and the block stream are incomplete types in the header.
@@ -232,11 +296,134 @@ namespace actionet {
 
     // ---- The block source ------------------------------------------------------
 
-    const DecodedBlock& BackedSparseMatrixOperator::load_block_(const Block& range, BlockContent content) const {
+    namespace {
+        // The matrix of an operator, for the decode.
+        backed::detail::DecodeSpec decode_spec(bool is_csr, arma::uword n_obs, arma::uword n_var,
+                                               const std::vector<std::uint64_t>& indptr, const arma::vec& row_scale,
+                                               bool has_row_scale, bool apply_log1p, double log_scale) {
+            backed::detail::DecodeSpec spec;
+            spec.fmt = is_csr ? SparseFormat::CSR : SparseFormat::CSC;
+            spec.n_outer = static_cast<std::uint64_t>(is_csr ? n_obs : n_var);
+            spec.n_inner = static_cast<std::uint64_t>(is_csr ? n_var : n_obs);
+            spec.indptr = indptr.data();
+            spec.row_scale = has_row_scale ? row_scale.memptr() : nullptr;
+            spec.apply_log1p = apply_log1p;
+            spec.log_scale = log_scale;
+            return spec;
+        }
+
+        // Room for `bytes` bytes in a buffer of a raw block that fills the resident store.
+        // `adopted`: the array is decoded in place, so the buffer becomes the kept block's
+        // and must hold exactly `bytes`. Otherwise it is scratch that only grows.
+        void* fill_buffer(backed::BlockBuffer& buffer, std::size_t bytes, bool adopted) {
+            if (adopted && buffer.capacity() != bytes) buffer.release();
+            return backed::detail::reserve_buffer(buffer, bytes);
+        }
+    } // namespace
+
+    std::size_t BackedSparseMatrixOperator::plan_slot_(const Block& range) const noexcept {
+        const auto it = std::lower_bound(blocks_.begin(), blocks_.end(), range.outer_begin,
+                                         [](const Block& block, std::uint64_t outer) { return block.outer_begin < outer; });
+        if (it == blocks_.end() || it->outer_begin != range.outer_begin || it->outer_end != range.outer_end) {
+            return kNoSlot;
+        }
+        return static_cast<std::size_t>(it - blocks_.begin());
+    }
+
+    void BackedSparseMatrixOperator::drop_store_() const noexcept {
+        BlockStream& s = *stream_;
+        s.resident = false;
+        std::vector<DecodedBlock>().swap(s.kept);
+        s.fill.release();
+        s.kept_blocks = s.kept_value_blocks = s.kept_bytes = 0;
+    }
+
+    const DecodedBlock& BackedSparseMatrixOperator::keep_block_(std::size_t slot, BlockContent content) const {
+        BlockStream& s = *stream_;
+        const Block& range = blocks_[slot];
+        const bool with_values = content == BlockContent::Values;
+        if (s.kept.empty()) s.kept.resize(blocks_.size());
+
+        // Read: as in load_block_, into buffers of this block's size.
+        const auto t0 = Clock::now();
+        RawBlock& raw = s.fill;
+        raw.range = range;
+        raw.has_values = with_values;
+        raw.index_type = s.index_type;
+        raw.value_type = s.value_type;
+        const std::size_t index_width = backed::detail::raw_size(raw.index_type);
+        const std::size_t value_width = backed::detail::raw_size(raw.value_type);
+        const auto entries = static_cast<std::size_t>(std::max<std::uint64_t>(range.nnz(), 1));
+        const std::uint64_t n_inner = static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_);
+        const bool index_in_place = index_width == dtype_size(backed::detail::decoded_index_dtype(n_inner, range.nnz()));
+        const bool value_in_place =
+            value_width == dtype_size(backed::detail::decoded_value_dtype(raw.value_type, !no_transform_));
+        void* indices = fill_buffer(raw.indices, entries * index_width, index_in_place);
+        void* values = with_values ? fill_buffer(raw.values, entries * value_width, value_in_place) : nullptr;
+        reader_->read_block(range.nnz_begin, range.nnz(), indices, values, s.values_as_double);
+        const auto t1 = Clock::now();
+
+        // Decode into a block of its own. If the read or the decode throws, the slot keeps
+        // what it had: nothing, or the pattern.
+        DecodedBlock fresh;
+        backed::detail::decode_block(
+            raw, decode_spec(is_csr_, n_obs_, n_var_, indptr_, row_scale_, has_row_scale_, apply_log1p_, log_scale_), content,
+            fresh, execution_policy());
+        const auto t2 = Clock::now();
+
+        ++profile_.blocks_read;
+        profile_.value_reads += with_values ? 1 : 0;
+        profile_.nnz_read += range.nnz();
+        profile_.bytes_read += range.nnz() * (index_width + (with_values ? value_width : 0));
+        profile_.blocks_canonicalized += fresh.canonicalized() ? 1 : 0;
+        profile_.read_seconds += seconds_between(t0, t1);
+        profile_.decode_seconds += seconds_between(t1, t2);
+
+        DecodedBlock& kept = s.kept[slot];
+        if (kept.valid()) {
+            // A pattern that gives way to the block with values.
+            s.kept_bytes -= kept.capacity_bytes();
+            --s.kept_blocks;
+            s.kept_value_blocks -= kept.has_values() ? 1 : 0;
+        }
+        kept = std::move(fresh);
+        s.kept_bytes += kept.capacity_bytes();
+        ++s.kept_blocks;
+        s.kept_value_blocks += with_values ? 1 : 0;
+        // Complete: nothing is read any more, so the scratch of the reads can go.
+        if (s.kept_value_blocks == blocks_.size()) s.fill.release();
+        return kept;
+    }
+
+    const DecodedBlock& BackedSparseMatrixOperator::load_block_(const Block& range, BlockContent content,
+                                                                std::size_t slot) const {
         ensure_open_("load_block");
         BlockStream& s = *stream_;
         ++profile_.blocks_loaded;
         const bool with_values = content == BlockContent::Values;
+
+        // A planned block of a resident operator: the kept one, or read, decoded and kept.
+        if (s.resident) {
+            if (slot == kNoSlot) slot = plan_slot_(range);
+            if (slot != kNoSlot) {
+                if (slot < s.kept.size()) {
+                    const DecodedBlock& kept = s.kept[slot];
+                    if (kept.valid() && (!with_values || kept.has_values())) {
+                        ++profile_.blocks_from_store;
+                        return kept;
+                    }
+                }
+                try {
+                    return keep_block_(slot, content);
+                } catch (const std::bad_alloc&) {
+                    // No memory for the store: free it and stream from now on. The block
+                    // that failed has not reached its consumer; it is read below, through
+                    // the streaming buffers, so the pass sees every block once.
+                    drop_store_();
+                }
+            }
+        }
+
         if (s.block.valid() && s.block.outer_begin() == range.outer_begin && s.block.outer_end() == range.outer_end &&
             (!with_values || s.block.has_values())) {
             return s.block;
@@ -253,22 +440,22 @@ namespace actionet {
         raw.has_values = with_values;
         raw.index_type = s.index_type;
         raw.value_type = s.value_type;
-        const auto entries = static_cast<std::size_t>(std::max<std::uint64_t>({range.nnz(), s.reserve_nnz, 1}));
-        void* indices = raw.indices.reserve(entries * backed::detail::raw_size(raw.index_type));
-        void* values = with_values ? raw.values.reserve(entries * backed::detail::raw_size(raw.value_type)) : nullptr;
+        // Sized once for the largest planned block. Next to a resident store only requests
+        // that are not planned blocks come here (single slices of column takes): the
+        // buffers then grow with the requests instead.
+        const std::uint64_t reserve_nnz = s.resident ? 0 : s.reserve_nnz;
+        const auto entries = static_cast<std::size_t>(std::max<std::uint64_t>({range.nnz(), reserve_nnz, 1}));
+        void* indices = backed::detail::reserve_buffer(raw.indices, entries * backed::detail::raw_size(raw.index_type));
+        void* values = with_values
+                           ? backed::detail::reserve_buffer(raw.values, entries * backed::detail::raw_size(raw.value_type))
+                           : nullptr;
         reader_->read_block(range.nnz_begin, range.nnz(), indices, values, s.values_as_double);
         const auto t1 = Clock::now();
 
         // Decode: on the calling thread or the team, outside the HDF5 lock.
-        backed::detail::DecodeSpec spec;
-        spec.fmt = is_csr_ ? SparseFormat::CSR : SparseFormat::CSC;
-        spec.n_outer = static_cast<std::uint64_t>(is_csr_ ? n_obs_ : n_var_);
-        spec.n_inner = static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_);
-        spec.indptr = indptr_.data();
-        spec.row_scale = has_row_scale_ ? row_scale_.memptr() : nullptr;
-        spec.apply_log1p = apply_log1p_;
-        spec.log_scale = log_scale_;
-        backed::detail::decode_block(raw, spec, content, s.block, execution_policy());
+        backed::detail::decode_block(
+            raw, decode_spec(is_csr_, n_obs_, n_var_, indptr_, row_scale_, has_row_scale_, apply_log1p_, log_scale_), content,
+            s.block, execution_policy());
         const auto t2 = Clock::now();
 
         ++profile_.blocks_read;
@@ -284,11 +471,12 @@ namespace actionet {
 
     template <class Visit>
     void BackedSparseMatrixOperator::for_each_block_(BlockContent content, Visit&& visit) const {
-        for (const Block& range : blocks_) {
+        for (std::size_t slot = 0; slot < blocks_.size(); ++slot) {
             // Outside every HDF5 section and OpenMP region: the poll may wait for a lock of
             // the host (the GIL), which a thread that holds the HDF5 mutex must never do.
+            // Once per block also when the blocks come from the resident store.
             cancellation_point();
-            const DecodedBlock& block = load_block_(range, content);
+            const DecodedBlock& block = load_block_(blocks_[slot], content, slot);
             const auto t0 = Clock::now();
             visit(block);
             profile_.visit_seconds += seconds_between(t0, Clock::now());

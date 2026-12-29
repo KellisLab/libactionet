@@ -33,6 +33,13 @@ namespace actionet {
     ///                              io_target_chunk_bytes == 0.
     /// @param n_threads         OpenMP thread count hint for backed operator compute
     ///                          loops (0 = auto, 1 = serial).
+    /// @param resident_budget_bytes Bytes of decoded blocks a sparse operator may
+    ///                          keep in memory (its "Resident mode"): the blocks are
+    ///                          kept when all of them fit, and later passes then read
+    ///                          nothing.  0 (the default) keeps nothing.  Results do
+    ///                          not depend on it.  The library has no policy for the
+    ///                          value; the caller decides how much memory it may use.
+    ///                          Ignored for a dense matrix, which is always streamed.
     ///
     /// Auto-target math for sparse inputs (CSR and CSC alike):
     ///   bytes_per_nnz = raw plus decoded bytes of one nonzero
@@ -57,7 +64,8 @@ namespace actionet {
         double log_scale = 1.0,
         size_t io_target_chunk_bytes = 0,
         double io_target_chunk_fraction_of_cap = 0.5,
-        int n_threads = 0);
+        int n_threads = 0,
+        size_t resident_budget_bytes = 0);
 
 } // namespace actionet
 

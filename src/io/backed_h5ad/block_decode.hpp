@@ -129,6 +129,18 @@ namespace actionet::backed::detail {
     void decode_block(RawBlock& raw, const DecodeSpec& spec, BlockContent content, DecodedBlock& out,
                       const ExecutionPolicy& pol);
 
+    /// Room for at least `bytes` bytes in `buffer`, as BlockBuffer::reserve(). A buffer that
+    /// is allocated here with kHugePageMinBytes or more is marked for transparent huge pages,
+    /// on Linux (`madvise(MADV_HUGEPAGE)`; nothing elsewhere, and nothing where the system
+    /// has them always or never).
+    ///
+    /// The first write to new memory is a page fault per page. A resident store is all new
+    /// memory: reading 6.2 GB into it took 4.0 s with 1.5 million faults of 4 KiB pages and
+    /// 2.7-3.2 s with huge pages (Xeon 8581C; 1.5 s into buffers that are reused). The hint
+    /// changes no value and no size.
+    void* reserve_buffer(BlockBuffer& buffer, std::size_t bytes);
+    inline constexpr std::size_t kHugePageMinBytes = std::size_t{4} << 20;
+
     /// Give the buffers that `stale` took over from a raw block back to `raw`, for the next
     /// read. `stale` is not valid afterwards.
     void recycle_buffers(DecodedBlock& stale, RawBlock& raw) noexcept;

@@ -1,0 +1,832 @@
+// The resident store of the backed sparse operator
+// (io/backed_h5ad/backed_sparse_matrix_operator.hpp, "Resident mode"): the
+// budget boundary, the fill, later passes that read nothing, results that are
+// bitwise those of streaming, patterns kept before values, partial stores
+// after a pass that ended early, close() and moves, requests that are not
+// planned blocks, and an allocation that fails while the store is filled.
+
+#include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
+#include "io/backed_h5ad/backed_sparse_matrix_operator.hpp"
+#include "io/backed_h5ad/create_backed_operator.hpp"
+#include "io/h5_guard.hpp"
+
+#include "core/parallel.hpp"
+
+#include <hdf5.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+// ---- aligned allocations that fail on request -----------------------------------
+//
+// The block buffers of the operator are the aligned allocations of this program
+// (BlockBuffer, decoded_block.hpp).  Replacing the aligned operator new lets a test
+// make the n-th of them fail, once.
+
+namespace alloc_fault {
+// -1: off.  n >= 0: the aligned allocation after n more fails, and the fault is off again.
+std::atomic<long> countdown{-1};
+std::atomic<long> fired{0};
+} // namespace alloc_fault
+
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    const long left = alloc_fault::countdown.load();
+    if (left >= 0) {
+        alloc_fault::countdown.store(left - 1);
+        if (left == 0) {
+            ++alloc_fault::fired;
+            throw std::bad_alloc();
+        }
+    }
+    const auto align = static_cast<std::size_t>(alignment);
+    // aligned_alloc takes a multiple of the alignment.
+    const std::size_t bytes = std::max<std::size_t>(1, (size + align - 1) / align) * align;
+    void* p = std::aligned_alloc(align, bytes);
+    if (p == nullptr) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+
+namespace {
+
+using actionet::DType;
+using actionet::backed::Block;
+using actionet::backed::BlockContent;
+using actionet::backed::DecodedBlock;
+using Sparse = actionet::BackedSparseMatrixOperator;
+
+constexpr std::size_t kKeep = std::numeric_limits<std::size_t>::max();
+
+void require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+std::uint64_t sections() { return actionet::h5::guard_counters().guarded_sections; }
+
+// ---- fixture ------------------------------------------------------------------------
+
+constexpr std::size_t kRows = 37;
+constexpr std::size_t kCols = 29;
+
+// The matrix of every group: small positive integers, rows 5, 6 and 20 and column 3 empty.
+const arma::mat& fixture() {
+    static const arma::mat dense = [] {
+        arma::mat m(kRows, kCols, arma::fill::zeros);
+        std::uint64_t state = 20261229;
+        for (std::size_t r = 0; r < kRows; ++r) {
+            for (std::size_t c = 0; c < kCols; ++c) {
+                state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+                const bool empty = r == 5 || r == 6 || r == 20 || c == 3;
+                if (!empty && (state >> 33) % 10 < 3) m(r, c) = static_cast<double>(2 + (state >> 40) % 11);
+            }
+        }
+        return m;
+    }();
+    return dense;
+}
+
+struct Compressed {
+    std::vector<double> data;
+    std::vector<long long> indices;
+    std::vector<long long> indptr;
+};
+
+// `messy`: every slice stored in decreasing index order, and its first entry (of value v)
+// split into the duplicates v - 1 and 1.
+Compressed compress(bool csr, bool messy) {
+    const arma::mat& dense = fixture();
+    Compressed out;
+    const std::size_t major = csr ? kRows : kCols;
+    const std::size_t minor = csr ? kCols : kRows;
+    out.indptr.push_back(0);
+    for (std::size_t a = 0; a < major; ++a) {
+        std::vector<std::pair<long long, double>> slice;
+        for (std::size_t b = 0; b < minor; ++b) {
+            const double value = csr ? dense(a, b) : dense(b, a);
+            if (value != 0.0) slice.emplace_back(static_cast<long long>(b), value);
+        }
+        if (messy && !slice.empty()) {
+            const auto first = slice.front();
+            slice.front().second = first.second - 1.0;
+            slice.emplace_back(first.first, 1.0);
+            std::reverse(slice.begin(), slice.end());
+        }
+        for (const auto& [index, value] : slice) {
+            out.indices.push_back(index);
+            out.data.push_back(value);
+        }
+        out.indptr.push_back(static_cast<long long>(out.data.size()));
+    }
+    return out;
+}
+
+void write_string_attr(hid_t object, const char* name, const char* value) {
+    const hid_t type = H5Tcopy(H5T_C_S1);
+    H5Tset_size(type, H5T_VARIABLE);
+    H5Tset_cset(type, H5T_CSET_UTF8);
+    const hid_t space = H5Screate(H5S_SCALAR);
+    const hid_t attr = H5Acreate2(object, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
+    require(attr >= 0 && H5Awrite(attr, type, &value) >= 0, "failed to write a string attribute");
+    H5Aclose(attr);
+    H5Sclose(space);
+    H5Tclose(type);
+}
+
+void write_1d(hid_t parent, const char* name, hid_t file_type, hid_t memory_type, const void* values,
+              std::size_t count) {
+    const hsize_t dims[1] = {count};
+    const hid_t space = H5Screate_simple(1, dims, nullptr);
+    const hid_t dataset = H5Dcreate2(parent, name, file_type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    require(dataset >= 0, std::string("failed to create dataset ") + name);
+    if (count > 0) {
+        require(H5Dwrite(dataset, memory_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, values) >= 0,
+                std::string("failed to write dataset ") + name);
+    }
+    H5Dclose(dataset);
+    H5Sclose(space);
+}
+
+void write_sparse(hid_t file, const char* path, bool csr, const Compressed& m, hid_t data_type, hid_t indices_type) {
+    const hid_t group = H5Gcreate2(file, path, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    require(group >= 0, std::string("failed to create group ") + path);
+    write_string_attr(group, "encoding-type", csr ? "csr_matrix" : "csc_matrix");
+    write_string_attr(group, "encoding-version", "0.1.0");
+    const long long shape[2] = {static_cast<long long>(kRows), static_cast<long long>(kCols)};
+    const hsize_t shape_dims[1] = {2};
+    const hid_t shape_space = H5Screate_simple(1, shape_dims, nullptr);
+    const hid_t shape_attr = H5Acreate2(group, "shape", H5T_STD_I64LE, shape_space, H5P_DEFAULT, H5P_DEFAULT);
+    H5Awrite(shape_attr, H5T_NATIVE_LLONG, shape);
+    H5Aclose(shape_attr);
+    H5Sclose(shape_space);
+    write_1d(group, "data", data_type, H5T_NATIVE_DOUBLE, m.data.data(), m.data.size());
+    write_1d(group, "indices", indices_type, H5T_NATIVE_LLONG, m.indices.data(), m.indices.size());
+    write_1d(group, "indptr", H5T_STD_I64LE, H5T_NATIVE_LLONG, m.indptr.data(), m.indptr.size());
+    H5Gclose(group);
+}
+
+// Row of the CSR fixture that holds the index out of range of "/bad".
+constexpr std::size_t kBadRow = 17;
+
+void write_fixture(const std::string& path) {
+    const hid_t file = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    require(file >= 0, "failed to create the fixture file");
+    const Compressed csr = compress(true, false);
+    const Compressed csc = compress(false, false);
+    // Both arrays decoded in the buffers of the read.
+    write_sparse(file, "/csr", true, csr, H5T_IEEE_F64LE, H5T_STD_I32LE);
+    // float32 values stay float32 without a transform; int64 indices are converted.
+    write_sparse(file, "/csc", false, csc, H5T_IEEE_F32LE, H5T_STD_I64LE);
+    // Neither array is decoded in place.
+    write_sparse(file, "/csr_int16", true, csr, H5T_STD_I16LE, H5T_STD_U16LE);
+    write_sparse(file, "/messy", true, compress(true, true), H5T_IEEE_F64LE, H5T_STD_I32LE);
+    write_sparse(file, "/messy_csc", false, compress(false, true), H5T_IEEE_F64LE, H5T_STD_I32LE);
+    Compressed bad = csr;
+    require(csr.indptr[kBadRow + 1] > csr.indptr[kBadRow], "the fixture row of the bad index is empty");
+    bad.indices[static_cast<std::size_t>(csr.indptr[kBadRow])] = static_cast<long long>(kCols);
+    write_sparse(file, "/bad", true, bad, H5T_IEEE_F64LE, H5T_STD_I32LE);
+    {
+        const hsize_t dims[2] = {kRows, kCols};
+        const hid_t space = H5Screate_simple(2, dims, nullptr);
+        const hid_t dataset = H5Dcreate2(file, "/dense", H5T_IEEE_F64LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        const arma::mat row_major = fixture().t();
+        require(dataset >= 0 && H5Dwrite(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, row_major.memptr()) >= 0,
+                "failed to write the dense matrix");
+        write_string_attr(dataset, "encoding-type", "array");
+        write_string_attr(dataset, "encoding-version", "0.2.0");
+        H5Dclose(dataset);
+        H5Sclose(space);
+    }
+    H5Fclose(file);
+}
+
+// ---- helpers ------------------------------------------------------------------------
+
+struct Matrix {
+    const char* group;
+    std::uint64_t value_bytes;  // decoded value width without a transform
+};
+const Matrix kMatrices[] = {{"/csr", 8}, {"/csc", 4}, {"/csr_int16", 8}, {"/messy", 8}, {"/messy_csc", 8}};
+const arma::uword kChunks[] = {1, 5, 1000};
+
+// What a full store holds, from the plan alone: per block its offsets, and at least one
+// index and value.  The fixture decodes to int32 indices.
+std::uint64_t expected_decoded_bytes(const Sparse& op, std::uint64_t value_bytes) {
+    std::uint64_t total = 0;
+    for (const Block& block : op.blocks()) {
+        const std::uint64_t entries = std::max<std::uint64_t>(block.nnz(), 1);
+        total += (block.slices() + 1) * 4 + entries * (4 + value_bytes);
+    }
+    return total;
+}
+
+std::uint64_t expected_pattern_bytes(const Sparse& op) {
+    std::uint64_t total = 0;
+    for (const Block& block : op.blocks()) {
+        total += (block.slices() + 1) * 4 + std::max<std::uint64_t>(block.nnz(), 1) * 4;
+    }
+    return total;
+}
+
+bool same_bits(const arma::mat& a, const arma::mat& b) {
+    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
+           (a.n_elem == 0 || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+}
+
+// Dense copy of what a pass hands to its visitor; checks the order and the coverage.
+arma::mat collect(const Sparse& op, BlockContent content, const std::function<void(std::size_t)>& after_block = {}) {
+    arma::mat dense(kRows, kCols, arma::fill::zeros);
+    std::uint64_t next_outer = 0;
+    std::size_t visited = 0;
+    op.for_each_block(
+        [&](const DecodedBlock& block) {
+            const bool values = content == BlockContent::Values;
+            const actionet::SparseView view = values ? block.view() : block.pattern();
+            require(block.valid() && block.outer_begin() == next_outer && visited < op.blocks().size() &&
+                        block.outer_end() == op.blocks()[visited].outer_end,
+                    "a pass did not hand out the planned blocks in order, each once");
+            require(!values || block.has_values(), "a pass with values handed out a pattern");
+            actionet::backed::visit_typed(view, [&](const auto* indptr, const auto* indices, const auto* data) {
+                for (std::int64_t o = 0; o < view.outer(); ++o) {
+                    for (auto p = indptr[o]; p < indptr[o + 1]; ++p) {
+                        const auto outer = static_cast<arma::uword>(block.outer_begin()) + static_cast<arma::uword>(o);
+                        const auto inner = static_cast<arma::uword>(indices[p]);
+                        double& cell = op.isCSR() ? dense(outer, inner) : dense(inner, outer);
+                        require(cell == 0.0, "a decoded block has a duplicate entry");
+                        cell = values ? static_cast<double>(data[p]) : 1.0;
+                    }
+                }
+            });
+            next_outer = block.outer_end();
+            ++visited;
+            if (after_block) after_block(visited);
+        },
+        content);
+    require(visited == op.blocks().size() && next_outer == (op.isCSR() ? kRows : kCols),
+            "a pass did not cover the matrix");
+    return dense;
+}
+
+struct Results {
+    arma::mat forward, transpose, indicator, take_dense, take_rows;
+    arma::mat take_sparse;
+    arma::vec sum, sum_sq, count;
+};
+
+Results all_results(const Sparse& op) {
+    static const arma::mat x_cols = [] {
+        arma::arma_rng::set_seed(7);
+        return arma::mat(arma::randn<arma::mat>(kCols, 3));
+    }();
+    static const arma::mat x_rows = arma::randn<arma::mat>(kRows, 9);
+    Results r;
+    op.matmat(x_cols, r.forward);
+    op.rmatmat(x_rows, r.transpose);
+    arma::imat labels(kRows, 2);
+    for (std::size_t i = 0; i < kRows; ++i) {
+        labels(i, 0) = static_cast<arma::sword>(i % 4) - 1;  // -1: unassigned
+        labels(i, 1) = static_cast<arma::sword>(i % 3);
+    }
+    op.rmatmat_indicator(labels, arma::uvec{3, 3}, r.indicator);
+    op.rowStats(r.sum, r.sum_sq, r.count);
+    const arma::uvec cols = {4, 0, 28, 4, 11};
+    const arma::uvec rows = {30, 2, 2, 17, 5};
+    r.take_dense = op.takeColumnsDense(cols);
+    r.take_rows = op.takeColumnsDense(cols, rows);
+    r.take_sparse = arma::mat(op.takeColumnsSparse(cols, rows));
+    return r;
+}
+
+void require_same(const Results& a, const Results& b, const std::string& what) {
+    require(same_bits(a.forward, b.forward), what + ": matmat differs");
+    require(same_bits(a.transpose, b.transpose), what + ": rmatmat differs");
+    require(same_bits(a.indicator, b.indicator), what + ": rmatmat_indicator differs");
+    require(same_bits(a.sum, b.sum) && same_bits(a.sum_sq, b.sum_sq) && same_bits(a.count, b.count),
+            what + ": rowStats differs");
+    require(same_bits(a.take_dense, b.take_dense) && same_bits(a.take_rows, b.take_rows) &&
+                same_bits(a.take_sparse, b.take_sparse),
+            what + ": a column take differs");
+}
+
+Sparse open(const std::string& path, const char* group, arma::uword chunk, std::size_t budget, bool transform = false,
+            int n_threads = 2) {
+    std::vector<double> scale;
+    if (transform) {
+        for (std::size_t r = 0; r < kRows; ++r) scale.push_back(0.5 + 0.125 * static_cast<double>(r % 7));
+    }
+    return Sparse(path, group, chunk, scale, transform, transform ? 1.4426950408889634 : 1.0, 0, 0.5, n_threads, budget);
+}
+
+std::string label(const char* group, arma::uword chunk, bool transform = false) {
+    return std::string(group) + ", chunk " + std::to_string(chunk) + (transform ? ", transformed" : "");
+}
+
+// ---- the budget ---------------------------------------------------------------------
+
+void check_budget_boundary(const std::string& path) {
+    for (const Matrix& m : kMatrices) {
+        for (const arma::uword chunk : kChunks) {
+            for (const bool transform : {false, true}) {
+                const std::string what = label(m.group, chunk, transform);
+                const Sparse streaming = open(path, m.group, chunk, 0, transform);
+                const std::uint64_t total = streaming.residentDecodedBytes();
+                // A transform decodes to float64.
+                require(total == expected_decoded_bytes(streaming, transform ? 8 : m.value_bytes),
+                        what + ": residentDecodedBytes is not what the plan and the widths give");
+                require(!streaming.residentCapable() && streaming.residentBytes() == 0,
+                        what + ": an operator without a budget is resident");
+
+                const Sparse exact = open(path, m.group, chunk, static_cast<std::size_t>(total), transform);
+                const Sparse below = open(path, m.group, chunk, static_cast<std::size_t>(total - 1), transform);
+                const Sparse one = open(path, m.group, chunk, 1, transform);
+                const Sparse all = open(path, m.group, chunk, kKeep, transform);
+                require(exact.residentCapable(), what + ": a budget of the decoded size does not keep the blocks");
+                require(!below.residentCapable(), what + ": a budget one byte short keeps the blocks");
+                require(!one.residentCapable() && all.residentCapable(), what + ": budgets of 1 byte and of everything");
+                for (const Sparse* op : {&exact, &below, &one, &all}) {
+                    require(op->residentDecodedBytes() == total && op->residentBytes() == 0,
+                            what + ": the budget changed the decoded size, or blocks are kept before a pass");
+                    require(op->blocks().size() == streaming.blocks().size(), what + ": the budget changed the plan");
+                }
+
+                // Over budget: nothing is ever kept, and every pass reads.
+                const auto before = sections();
+                collect(below, BlockContent::Values);
+                collect(below, BlockContent::Values);
+                const auto profile = below.blockProfile();
+                require(below.residentBytes() == 0 && profile.resident_blocks == 0 && profile.blocks_from_store == 0 &&
+                            !profile.resident_capable && profile.resident_decoded_bytes == total,
+                        what + ": an operator over budget kept blocks");
+                if (below.blocks().size() > 1) {
+                    require(profile.blocks_read == 2 * below.blocks().size() && sections() > before,
+                            what + ": an operator over budget did not read every pass");
+                }
+            }
+        }
+    }
+
+    // The factory passes the budget on, and ignores it for a dense matrix.
+    {
+        const auto sparse = actionet::createBackedOperator(path, "/csr", 5, {}, false, 1.0, 0, 0.5, 1, kKeep);
+        const auto* concrete = dynamic_cast<const Sparse*>(sparse.get());
+        require(concrete != nullptr && concrete->residentCapable(), "createBackedOperator dropped the budget");
+        const auto defaulted = actionet::createBackedOperator(path, "/csr", 5);
+        require(!dynamic_cast<const Sparse*>(defaulted.get())->residentCapable(),
+                "createBackedOperator keeps blocks by default");
+        const auto dense_kept = actionet::createBackedOperator(path, "/dense", 5, {}, false, 1.0, 0, 0.5, 1, kKeep);
+        const auto dense = actionet::createBackedOperator(path, "/dense", 5);
+        require(dynamic_cast<const actionet::BackedDenseMatrixOperator*>(dense_kept.get()) != nullptr,
+                "a dense matrix with a budget is not a dense operator");
+        const arma::mat x = arma::randn<arma::mat>(kCols, 4);
+        arma::mat a, b;
+        dense_kept->matmat(x, a);
+        dense->matmat(x, b);
+        require(same_bits(a, b), "the budget changed a dense product");
+        const auto before = sections();
+        dense_kept->matmat(x, a);
+        require(sections() > before && same_bits(a, b), "a dense operator with a budget stopped reading");
+    }
+}
+
+// ---- fill, later passes, the bits of streaming -----------------------------------------
+
+void check_store_fill(const std::string& path) {
+    for (const Matrix& m : kMatrices) {
+        for (const arma::uword chunk : kChunks) {
+            for (const bool transform : {false, true}) {
+                const std::string what = label(m.group, chunk, transform);
+                const Sparse streaming = open(path, m.group, chunk, 0, transform);
+                const arma::mat reference = collect(streaming, BlockContent::Values);
+                const Results expected = all_results(streaming);
+                if (!transform) {
+                    require(arma::approx_equal(reference, fixture(), "absdiff", 0.0), what + ": the streamed values");
+                }
+
+                const Sparse op = open(path, m.group, chunk, kKeep, transform);
+                const std::size_t n_blocks = op.blocks().size();
+                std::size_t with_entries = 0;
+                for (const Block& block : op.blocks()) with_entries += block.nnz() > 0 ? 1 : 0;
+                const std::uint64_t total = op.residentDecodedBytes();
+
+                // The first pass reads every block once, in one guarded section each, and
+                // keeps it: a block more after each visit.
+                auto before = sections();
+                const arma::mat first = collect(op, BlockContent::Values, [&](std::size_t visited) {
+                    require(op.blockProfile().resident_blocks == visited, what + ": a visited block was not kept");
+                });
+                require(sections() == before + with_entries, what + ": the filling pass is not one section per block");
+                require(same_bits(first, reference), what + ": the filling pass differs from streaming");
+                auto profile = op.blockProfile();
+                require(profile.blocks_loaded == n_blocks && profile.blocks_read == n_blocks &&
+                            profile.value_reads == n_blocks && profile.blocks_from_store == 0,
+                        what + ": profile of the filling pass");
+                require(profile.resident_capable && profile.resident_blocks == n_blocks &&
+                            profile.resident_value_blocks == n_blocks,
+                        what + ": the store is not complete after one pass");
+                // Every buffer was allocated for its block: the bytes held are the bytes
+                // that were announced, also for a block that lost duplicates.
+                require(op.residentBytes() == total && profile.resident_bytes == total,
+                        what + ": the store holds " + std::to_string(op.residentBytes()) + " bytes, announced " +
+                            std::to_string(total));
+                const bool messy = std::string(m.group).find("messy") != std::string::npos;
+                require((profile.blocks_canonicalized > 0) == messy, what + ": canonicalized blocks");
+
+                // Later passes and every product: no HDF5 section, no read, the same bits.
+                before = sections();
+                std::uint64_t held = 0, decoded = 0;
+                op.for_each_block([&](const DecodedBlock& block) {
+                    held += block.capacity_bytes();
+                    decoded += block.decoded_bytes();
+                    require(block.view().canonical, what + ": a kept block is not canonical");
+                });
+                require(held == total, what + ": the kept blocks do not add up to residentBytes");
+                require(messy ? decoded < held : decoded <= held, what + ": decoded bytes of the kept blocks");
+                const arma::mat second = collect(op, BlockContent::Values);
+                const arma::mat pattern = collect(op, BlockContent::Indices);
+                require(same_bits(second, reference), what + ": a pass over the store differs from streaming");
+                require(arma::approx_equal(pattern, arma::conv_to<arma::mat>::from(reference != 0.0), "absdiff", 0.0) ||
+                            transform || messy,
+                        what + ": the pattern of the store");
+                op.resetBlockProfile();
+                for (int round = 0; round < 2; ++round) require_same(all_results(op), expected, what);
+                profile = op.blockProfile();
+                // Products, the indicator product, the row statistics and the sparse take of a
+                // CSR file come from the store.  The other takes read the file: single
+                // slices are not planned blocks (unless every block is one slice).
+                require(profile.blocks_from_store >= 2 * 4 * n_blocks, what + ": products did not use the store");
+                if (op.isCSR() && !messy) {
+                    require(profile.blocks_read == 0, what + ": a product or a sparse take read a kept block again");
+                }
+                require(op.residentBytes() == total && op.blockProfile().resident_blocks == n_blocks,
+                        what + ": the store changed after it was complete");
+
+                // A fresh operator that starts with the products fills the store the same way.
+                const Sparse products_first = open(path, m.group, chunk, kKeep, transform);
+                require_same(all_results(products_first), expected, what + ", products first");
+                require(products_first.residentBytes() == total, what + ": products did not fill the store");
+                require(same_bits(collect(products_first, BlockContent::Values), reference),
+                        what + ": values after products");
+            }
+        }
+    }
+}
+
+// ---- the pattern first, the values later ---------------------------------------------
+
+void check_pattern_then_values(const std::string& path) {
+    for (const Matrix& m : kMatrices) {
+        for (const arma::uword chunk : kChunks) {
+            const std::string what = label(m.group, chunk);
+            const Sparse streaming = open(path, m.group, chunk, 0);
+            const arma::mat reference = collect(streaming, BlockContent::Values);
+            const arma::mat reference_pattern = collect(streaming, BlockContent::Indices);
+            const Results expected = all_results(streaming);
+
+            const Sparse op = open(path, m.group, chunk, kKeep);
+            const std::size_t n_blocks = op.blocks().size();
+            const std::uint64_t total = op.residentDecodedBytes();
+
+            // A pattern pass keeps patterns: no `data` is read, and no values are held.
+            require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": first pattern pass");
+            auto profile = op.blockProfile();
+            require(profile.blocks_read == n_blocks && profile.value_reads == 0 && profile.resident_blocks == n_blocks &&
+                        profile.resident_value_blocks == 0,
+                    what + ": a pattern pass read values or kept no patterns");
+            require(op.residentBytes() == expected_pattern_bytes(op) && op.residentBytes() < total,
+                    what + ": bytes of a store of patterns");
+            auto before = sections();
+            require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": second pattern pass");
+            require(sections() == before && op.blockProfile().blocks_read == n_blocks,
+                    what + ": a kept pattern was read again for a pattern pass");
+
+            // The first request for values reads the block again and replaces the pattern;
+            // stop in the middle to see both kinds side by side.
+            const std::size_t half = n_blocks / 2;
+            if (half > 0) {
+                std::size_t visited = 0;
+                try {
+                    op.for_each_block([&](const DecodedBlock& block) {
+                        require(block.has_values(), what + ": a value request got a pattern");
+                        if (++visited == half) throw std::runtime_error("half");
+                    });
+                } catch (const std::runtime_error& e) {
+                    require(std::string(e.what()) == "half", what + ": " + e.what());
+                }
+                profile = op.blockProfile();
+                require(profile.resident_blocks == n_blocks && profile.resident_value_blocks == half &&
+                            profile.value_reads == half,
+                        what + ": patterns were not replaced one by one");
+                // Patterns for all blocks still come from the store, with or without values.
+                before = sections();
+                require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": mixed pattern pass");
+                require(sections() == before, what + ": a mixed store read for a pattern pass");
+            }
+            require(same_bits(collect(op, BlockContent::Values), reference), what + ": values after patterns");
+            profile = op.blockProfile();
+            require(profile.value_reads == n_blocks && profile.blocks_read == 2 * n_blocks &&
+                        profile.resident_value_blocks == n_blocks && op.residentBytes() == total,
+                    what + ": the store after the values replaced the patterns");
+            before = sections();
+            require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": last pattern pass");
+            arma::mat y;
+            arma::vec sum, sum_sq, count;
+            op.rmatmat(arma::ones<arma::mat>(kRows, 2), y);
+            op.rowStats(sum, sum_sq, count);
+            require(sections() == before, what + ": the complete store read the file");
+            // (The column takes of all_results read the file: they are not planned blocks.)
+            require_same(all_results(op), expected, what + ", after patterns");
+        }
+    }
+}
+
+// ---- a pass that ends early leaves a valid partial store -------------------------------
+
+void check_partial_store(const std::string& path) {
+    for (const Matrix& m : kMatrices) {
+        for (const arma::uword chunk : {arma::uword{1}, arma::uword{5}}) {
+            const std::string what = label(m.group, chunk);
+            const Sparse streaming = open(path, m.group, chunk, 0);
+            const arma::mat reference = collect(streaming, BlockContent::Values);
+            const Results expected = all_results(streaming);
+            const std::size_t n_blocks = streaming.blocks().size();
+            require(n_blocks >= 4, what + ": the fixture has too few blocks for this test");
+            const std::size_t stop = n_blocks / 2;
+
+            // An exception of the visitor, in block `stop` (counted from 1).
+            {
+                const Sparse op = open(path, m.group, chunk, kKeep);
+                std::size_t visited = 0;
+                bool thrown = false;
+                try {
+                    op.for_each_block([&](const DecodedBlock&) {
+                        if (++visited == stop) throw std::runtime_error("stop here");
+                    });
+                } catch (const std::runtime_error& e) {
+                    thrown = std::string(e.what()) == "stop here";
+                }
+                auto profile = op.blockProfile();
+                require(thrown && visited == stop && profile.resident_blocks == stop && profile.blocks_read == stop,
+                        what + ": the blocks before the exception are not the store");
+                require(profile.resident_capable && op.residentBytes() > 0 && op.residentBytes() < op.residentDecodedBytes(),
+                        what + ": bytes of a partial store");
+                // The next pass takes the kept blocks from the store and reads the others, once.
+                require(same_bits(collect(op, BlockContent::Values), reference), what + ": pass after an exception");
+                profile = op.blockProfile();
+                require(profile.blocks_read == n_blocks && profile.blocks_from_store == stop &&
+                            profile.resident_blocks == n_blocks && op.residentBytes() == op.residentDecodedBytes(),
+                        what + ": the pass after an exception read a kept block again, or did not finish the store");
+                require_same(all_results(op), expected, what + ", after an exception");
+            }
+
+            // A cancellation that is requested during block `stop`: the pass ends before the next block.
+            {
+                const Sparse op = open(path, m.group, chunk, kKeep);
+                const actionet::CancellationToken token;
+                std::size_t visited = 0;
+                bool cancelled = false;
+                {
+                    const actionet::CancellationScope scope(&token);
+                    try {
+                        op.for_each_block([&](const DecodedBlock&) {
+                            if (++visited == stop) token.request();
+                        });
+                    } catch (const actionet::Cancelled&) {
+                        cancelled = true;
+                    }
+                }
+                require(cancelled && visited == stop && op.blockProfile().resident_blocks == stop,
+                        what + ": a cancelled pass did not stop at the next block, or lost its blocks");
+                require_same(all_results(op), expected, what + ", after a cancellation");
+                if (op.isCSR() && std::string(m.group).find("messy") == std::string::npos) {
+                    require(op.blockProfile().blocks_read == n_blocks,
+                            what + ": blocks were read twice after a cancellation");
+                }
+                require(op.residentBytes() == op.residentDecodedBytes(), what + ": the store after a cancellation");
+            }
+
+            // Some blocks only: a consumer that stops after the first block, then products.
+            {
+                const Sparse op = open(path, m.group, chunk, kKeep);
+                arma::mat y;
+                try {
+                    op.for_each_block([&](const DecodedBlock&) { throw std::runtime_error("first"); });
+                } catch (const std::runtime_error&) {
+                }
+                require(op.blockProfile().resident_blocks == 1, what + ": one visited block is not one kept block");
+                require_same(all_results(op), expected, what + ", after one block");
+            }
+        }
+    }
+
+    // A block that fails its index checks is not kept; the blocks before it are.
+    for (const arma::uword chunk : {arma::uword{1}, arma::uword{5}}) {
+        const std::string what = label("/bad", chunk);
+        const Sparse op = open(path, "/bad", chunk, kKeep);
+        std::size_t bad_block = 0;
+        while (op.blocks()[bad_block].outer_end <= kBadRow) ++bad_block;
+        const arma::mat x = arma::randn<arma::mat>(kCols, 2);
+        arma::mat y;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::string message;
+            try {
+                op.matmat(x, y);
+            } catch (const std::runtime_error& e) {
+                message = e.what();
+            }
+            const auto profile = op.blockProfile();
+            require(message.find("Sparse index exceeds minor-axis bounds") != std::string::npos,
+                    what + ": unexpected error '" + message + "'");
+            require(profile.resident_blocks == bad_block && profile.resident_capable,
+                    what + ": the block with the bad index was kept, or the blocks before it were lost");
+            // Each attempt takes the blocks before the failing one from the store. (A read
+            // whose decode fails is not counted as a block that was read.)
+            require(profile.blocks_read == bad_block &&
+                        profile.blocks_from_store == static_cast<std::size_t>(attempt) * bad_block,
+                    what + ": a kept block was read again before the failing one");
+        }
+    }
+}
+
+// ---- close() and moves ------------------------------------------------------------------
+
+template <class Call>
+void expect_closed(const std::string& what, const Call& call) {
+    try {
+        call();
+    } catch (const std::invalid_argument& e) {
+        require(std::string(e.what()).find("operator is closed") != std::string::npos,
+                what + ": unexpected message: " + e.what());
+        return;
+    }
+    throw std::runtime_error(what + " did not throw std::invalid_argument");
+}
+
+void check_close_and_move(const std::string& path) {
+    const arma::mat x = arma::randn<arma::mat>(kCols, 3);
+    arma::mat reference, y;
+    open(path, "/csr", 5, 0).matmat(x, reference);
+
+    Sparse source = open(path, "/csr", 5, kKeep);
+    const std::uint64_t total = source.residentDecodedBytes();
+    source.matmat(x, y);
+    require(source.residentBytes() == total, "the store is not complete before the move");
+
+    // Move construction takes the store along.
+    Sparse moved(std::move(source));
+    require(moved.residentCapable() && moved.residentBytes() == total, "move construction lost the store");
+    require(source.isClosed() && !source.residentCapable() && source.residentBytes() == 0,
+            "a moved-from operator still reports a store");
+    expect_closed("moved-from matmat", [&] { source.matmat(x, y); });
+    expect_closed("moved-from for_each_block", [&] { source.for_each_block([](const DecodedBlock&) {}); });
+    source.close();  // allowed, and does nothing
+    auto before = sections();
+    moved.matmat(x, y);
+    require(sections() == before && same_bits(y, reference), "the moved-to operator read the file or other values");
+
+    // Move assignment frees the store of the target and brings the other one.
+    Sparse target = open(path, "/csc", 5, kKeep);
+    target.matmat(x, y);
+    require(target.residentBytes() == target.residentDecodedBytes() && target.residentBytes() != total,
+            "the target has no store of its own");
+    target = std::move(moved);
+    require(target.isCSR() && target.residentBytes() == total && target.residentCapable() && moved.isClosed() &&
+                moved.residentBytes() == 0,
+            "move assignment did not transfer the store");
+    before = sections();
+    target.matmat(x, y);
+    require(sections() == before && same_bits(y, reference), "the assigned operator read the file or other values");
+
+    // A partial store moves too.
+    Sparse partial = open(path, "/csr", 5, kKeep);
+    try {
+        partial.for_each_block([](const DecodedBlock&) { throw std::runtime_error("one block"); });
+    } catch (const std::runtime_error&) {
+    }
+    const std::uint64_t partial_bytes = partial.residentBytes();
+    Sparse partial_moved(std::move(partial));
+    require(partial_bytes > 0 && partial_moved.residentBytes() == partial_bytes, "a partial store did not move");
+    partial_moved.matmat(x, y);
+    require(same_bits(y, reference) && partial_moved.residentBytes() == total, "a moved partial store is not completed");
+
+    // close() frees the store; the numbers of a closed operator stay readable.
+    target.close();
+    target.close();
+    require(target.isClosed() && !target.residentCapable() && target.residentBytes() == 0 &&
+                target.residentDecodedBytes() == total,
+            "a closed operator still reports a store, or lost its decoded size");
+    const auto profile = target.blockProfile();
+    require(!profile.resident_capable && profile.resident_blocks == 0 && profile.resident_bytes == 0 &&
+                profile.resident_decoded_bytes == total && profile.blocks_loaded > 0,
+            "the profile of a closed operator");
+    expect_closed("closed matmat", [&] { target.matmat(x, y); });
+    expect_closed("closed for_each_block", [&] { target.for_each_block([](const DecodedBlock&) {}); });
+}
+
+// ---- an allocation for the store fails ---------------------------------------------------
+
+void check_allocation_failure(const std::string& path) {
+    for (const Matrix& m : kMatrices) {
+        for (const arma::uword chunk : {arma::uword{5}, arma::uword{1000}}) {
+            const std::string what = label(m.group, chunk);
+            const Sparse streaming = open(path, m.group, chunk, 0, false, 1);
+            const arma::mat reference = collect(streaming, BlockContent::Values);
+            const Results expected = all_results(streaming);
+
+            // Fail the n-th aligned allocation of a filling pass, for every n that the pass has.
+            long covered = 0;
+            for (long n = 0;; ++n) {
+                const Sparse op = open(path, m.group, chunk, kKeep, false, 1);
+                require(op.residentCapable(), what + ": not resident before the fault");
+                const long fired_before = alloc_fault::fired.load();
+                alloc_fault::countdown.store(n);
+                arma::mat got;
+                std::string error;
+                try {
+                    // The visitor sees every block once and in order, or collect() throws.
+                    got = collect(op, BlockContent::Values);
+                } catch (const std::exception& e) {
+                    error = e.what();
+                }
+                alloc_fault::countdown.store(-1);
+                const bool fired = alloc_fault::fired.load() != fired_before;
+                require(error.empty(), what + ": a failed allocation (number " + std::to_string(n) +
+                                           ") ended the pass: " + error);
+                require(same_bits(got, reference), what + ": the pass with a failed allocation differs");
+                if (!fired) {
+                    // The pass has fewer allocations than n: the store is complete and untouched.
+                    require(op.residentCapable() && op.residentBytes() == op.residentDecodedBytes(),
+                            what + ": a pass without a fault did not fill the store");
+                    break;
+                }
+                ++covered;
+                // The store is gone for good, and the operator streams.
+                auto profile = op.blockProfile();
+                require(!op.residentCapable() && op.residentBytes() == 0 && profile.resident_blocks == 0,
+                        what + ": the store survived a failed allocation (number " + std::to_string(n) + ")");
+                const auto read_before = profile.blocks_read;
+                require(same_bits(collect(op, BlockContent::Values), reference), what + ": pass after the fault");
+                require_same(all_results(op), expected, what + ", after a failed allocation");
+                profile = op.blockProfile();
+                require(!profile.resident_capable && profile.resident_blocks == 0 && profile.blocks_from_store == 0,
+                        what + ": blocks were kept again after a failed allocation");
+                if (op.blocks().size() > 1) {
+                    require(profile.blocks_read >= read_before + op.blocks().size(),
+                            what + ": the operator does not stream after a failed allocation");
+                }
+            }
+            require(covered >= 2, what + ": the filling pass made fewer aligned allocations than expected");
+        }
+    }
+
+    // A fault while a pattern is replaced by its values.
+    {
+        const Sparse streaming = open(path, "/csr_int16", 5, 0, false, 1);
+        const arma::mat reference = collect(streaming, BlockContent::Values);
+        for (long n = 0;; ++n) {
+            const Sparse op = open(path, "/csr_int16", 5, kKeep, false, 1);
+            collect(op, BlockContent::Indices);
+            const long fired_before = alloc_fault::fired.load();
+            alloc_fault::countdown.store(n);
+            const arma::mat got = collect(op, BlockContent::Values);
+            alloc_fault::countdown.store(-1);
+            require(same_bits(got, reference), "a fault while values replace patterns changed the pass");
+            if (alloc_fault::fired.load() == fired_before) break;
+            require(!op.residentCapable() && op.residentBytes() == 0, "patterns survived a failed allocation");
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    const auto path = (std::filesystem::temp_directory_path() / "actionet_backed_resident.h5").string();
+    std::filesystem::remove(path);
+    write_fixture(path);
+    // The failing cases would each print HDF5's error stack.
+    H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
+
+    check_budget_boundary(path);
+    check_store_fill(path);
+    check_pattern_then_values(path);
+    check_partial_store(path);
+    check_close_and_move(path);
+    check_allocation_failure(path);
+
+    require(H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL) == 0, "identifiers are open at the end");
+    std::filesystem::remove(path);
+    std::cout << "backed resident store tests passed\n";
+    return 0;
+}

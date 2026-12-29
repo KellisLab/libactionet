@@ -16,6 +16,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace actionet::backed::detail {
 
     // The private members of DecodedBlock, for the decode and the block source.
@@ -414,6 +419,26 @@ namespace actionet::backed::detail {
 
     void invalidate(DecodedBlock& block) noexcept { BlockAccess::invalidate(block); }
 
+    void* reserve_buffer(BlockBuffer& buffer, std::size_t bytes) {
+        if (bytes <= buffer.capacity()) return buffer.data();
+        void* data = buffer.reserve(bytes);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (bytes >= kHugePageMinBytes) {
+            // The whole pages inside the buffer. A failure (no huge pages on this system)
+            // leaves ordinary pages.
+            static const long page_size = ::sysconf(_SC_PAGESIZE);
+            if (page_size > 0) {
+                const auto page = static_cast<std::uintptr_t>(page_size);
+                const auto first = reinterpret_cast<std::uintptr_t>(data);
+                const std::uintptr_t begin = (first + page - 1) / page * page;
+                const std::uintptr_t end = (first + bytes) / page * page;
+                if (end > begin) (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
+            }
+        }
+#endif
+        return data;
+    }
+
     void recycle_buffers(DecodedBlock& stale, RawBlock& raw) noexcept {
         if (BlockAccess::indices_adopted(stale)) {
             BlockAccess::indices(stale).swap(raw.indices);
@@ -460,18 +485,18 @@ namespace actionet::backed::detail {
         BlockBuffer& indptr_buffer = BlockAccess::indptr(out);
         BlockBuffer& index_buffer = BlockAccess::indices(out);
         BlockBuffer& value_buffer = BlockAccess::values(out);
-        indptr_buffer.reserve((static_cast<std::size_t>(n_slices) + 1) * index_bytes);
+        reserve_buffer(indptr_buffer, (static_cast<std::size_t>(n_slices) + 1) * index_bytes);
         if (index_in_place) {
             index_buffer.swap(raw.indices);
         } else {
-            index_buffer.reserve(entries * index_bytes);
+            reserve_buffer(index_buffer, entries * index_bytes);
         }
         BlockAccess::indices_adopted(out) = index_in_place;
         if (with_values) {
             if (value_in_place) {
                 value_buffer.swap(raw.values);
             } else {
-                value_buffer.reserve(entries * value_bytes);
+                reserve_buffer(value_buffer, entries * value_bytes);
             }
             BlockAccess::values_adopted(out) = value_in_place;
         }

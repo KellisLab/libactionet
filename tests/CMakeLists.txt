@@ -109,4 +109,10 @@ if (LIBACTIONET_ENABLE_HDF5)
     target_link_libraries(test_block_decode PRIVATE actionet)
     target_include_directories(test_block_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
     add_test(NAME block_decode COMMAND test_block_decode)
+
+    # The resident store of the backed sparse operator. Replaces the aligned
+    # operator new of its program, to make an allocation for the store fail.
+    add_executable(test_backed_resident test_backed_resident.cpp)
+    target_link_libraries(test_backed_resident PRIVATE actionet)
+    add_test(NAME backed_resident COMMAND test_backed_resident)
 endif ()

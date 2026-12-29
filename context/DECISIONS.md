@@ -719,7 +719,8 @@ T0 without a transform or with row scaling only. R follow-ups are in `TODO.md`.
   "unable to lock" (the file driver's and `H5F_open`'s), "flag values don't match" and "already open for write".
   Taken from the message tables of HDF5 1.10.10 and 2.0, not observed: "file lock failed", "file lock request
   failed" and the SWMR "access flag not the same for file that is already open".
-- `close()` of both operators releases the HDF5 identifiers, and the sparse operator's chunk cache. Afterwards every
+- `close()` of both operators releases the HDF5 identifiers, and the sparse operator's chunk cache (and, since
+  slice D1, its resident store). Afterwards every
   method that reads the matrix throws `std::invalid_argument` ("operator is closed"); `rows()`, `cols()`,
   `filePath()` and `groupPath()` keep working. The row pointers and row scale factors stay until destruction.
 
@@ -799,7 +800,8 @@ throwing constructor, one open per operator, moved-from and closed operators, th
     keeps its blocks does not.
 - **A `DecodedBlock` owns its buffers.** It carries a canonical `SparseView` of the block (block-local `indptr`,
   full inner dimension), its outer range and its entry range in the file. `pattern()` is the same view with
-  implicit ones. The operator streams with one block object; a resident store would keep one per block.
+  implicit ones. The operator streams with one block object; its resident store keeps one per block ("Resident
+  store of decoded blocks").
 - **Non-canonical blocks.** A slice whose indices do not increase is sorted (ties in stored order) and its
   duplicates are summed in that order, before the transform, in float32 for float32 values and in float64
   otherwise; explicit zeros stay. If duplicates were removed the block is compacted. Canonical blocks take no
@@ -813,8 +815,8 @@ throwing constructor, one open per operator, moved-from and closed operators, th
   calling thread, outside any HDF5 section and OpenMP region. `BlockContent::Indices` does not read `data`. The
   block is valid during the call only. The backed specificity scans use it: `Obs = S' H` is `spmm_block` per
   block, the support passes read the pattern only, and `friend struct BackedSparseSpecificityWalker` is gone.
-- **Buffers.** The raw and the decoded buffers are allocated once, for the largest block, without
-  value-initialization, and reused. They hold one decoded block: a request for that block (same outer range, and
+- **Buffers.** Without a resident store, the raw and the decoded buffers are allocated once, for the largest block,
+  without value-initialization, and reused. They hold one decoded block: a request for that block (same outer range, and
   with values if values are asked for) reads nothing. A read or a decode that throws leaves no block. `close()`
   frees them.
 - **Teams.** With GNU OpenMP every region of `src/io/backed_h5ad/` and of the backed sparse scans uses the
@@ -845,6 +847,82 @@ for an explicit byte target and at the 256 MiB cap. R is not affected (it builds
 buffers, team against one thread, cancellation), `tests/test_backed_h5_layer.cpp` (the visitor, one guarded
 section per block, the block in the buffers, closed operators), `tests/test_block_planner.cpp`;
 `docs/backed_io_chunking_api.md`.
+
+### Resident store of decoded blocks
+
+**Decision:**
+
+- **A byte budget at construction.** `BackedSparseMatrixOperator` and `createBackedOperator` take
+  `resident_budget_bytes` as their last parameter (default 0). The operator is *resident-capable* when the decoded
+  size of all planned blocks is at most the budget: `residentDecodedBytes() <= resident_budget_bytes`. With 0, or
+  with a smaller budget, it streams as before.
+- **No policy in the library.** It gets bytes. It does not look at the memory of the machine, at limits of the
+  process or at the environment. The host decides (`../../../context/DECISIONS.md`, "Backed solves keep the matrix
+  in memory when it fits").
+- **The size is known before anything is read.** `residentDecodedBytes()` is, per planned block, its slices plus
+  one offsets and its stored entries (at least one) indices and values, at the decoded widths
+  (`decoded_index_dtype`, `decoded_value_dtype`): 12 bytes per stored entry for float64 values with int32
+  indices, 8 for float32 values without a transform. The sum saturates.
+- **One block object per planned block.** In a resident-capable operator a planned block that is decoded is kept
+  in a `backed::DecodedBlock` of its own (`BlockStream::kept`, one slot per block of the plan). Its buffers are
+  allocated for exactly that block: an array that is decoded in place is read into a buffer of its size, which
+  the block takes over; the raw buffers of the other arrays are scratch and are freed when every block is kept
+  with its values. `residentBytes()` is the sum of the buffers of the kept blocks and equals
+  `residentDecodedBytes()` once the store is complete, also for a block that lost duplicates (it keeps the buffers
+  of the stored entries). A later request for a kept block returns it: no guarded section, no read, no decode.
+- **Kept as decoded.** Values carry the lazy transform, which therefore runs once per solve. A block that is not
+  canonical in the file is kept canonical.
+- **The same passes.** A pass over kept blocks is the pass of streaming: the same kernel calls on the same blocks
+  in the same order, and one `cancellation_point()` per block. Results are bitwise equal by construction.
+- **Blocks are kept one by one.** A pass that ends early (an exception of a visitor, `Cancelled`, a block that
+  fails its index checks) leaves the blocks it has decoded, and the next pass reads only the others. A block
+  whose read or decode throws is not kept.
+- **Pattern first, values later.** A block that is first requested with `BlockContent::Indices` is read without
+  `data` and kept as a pattern. It serves later pattern requests. The first request for its values reads and
+  decodes the block again, with values, and the new block replaces the pattern. A kept block with values serves
+  both kinds of request. Pattern and values are not kept as two objects: canonicalization needs both arrays of a
+  block, and the only consumer of patterns (the support passes of the specificity) runs after a pass with values.
+- **A failed allocation ends resident mode, not the pass.** `load_block_` catches `std::bad_alloc` from the
+  allocation, the read and the decode of a block that was to be kept. It frees the store, clears the
+  resident-capable state for the rest of the operator's life, and loads the same block through the streaming
+  buffers. The block had not reached its consumer, so the pass sees every block once.
+- **Requests that are not planned blocks** go through the streaming buffers, which next to a store grow with the
+  requests instead of being sized for the largest block: every column of a CSC take, and the rows of a dense CSR
+  take with at most 4,096 rows of a file that is not canonical. The index scan of dense CSR takes reads the file
+  on its own, as before. Serving these from the store belongs to the column-take work (P8.12).
+- **Lifetime.** `close()` frees the store. `residentCapable()` is false and `residentBytes()` is 0 for a closed or
+  moved-from operator; `residentDecodedBytes()` stays. A move takes the store along.
+- **Profile.** `BlockProfile` gained `blocks_from_store` and the state of the store (`resident_capable`,
+  `resident_blocks`, `resident_value_blocks`, `resident_bytes`, `resident_decoded_bytes`).
+- **Huge pages for large buffers.** `reserve_buffer` (`src/io/backed_h5ad/block_decode.hpp`) marks a block buffer
+  of 4 MiB or more with `madvise(MADV_HUGEPAGE)` on Linux. The decode and both read paths allocate through it.
+- **The dense operator has no store.** `createBackedOperator` ignores the budget for a dense matrix (P8.13).
+
+**Rationale:**
+
+- A streamed pass is limited by the serial HDF5 read (93% of a pass at 48 threads), and a solve makes 12 to 40
+  passes. Kept blocks turn every pass but the first into the in-memory product. One `S' X` of 1 / 8 / 40 columns
+  at 48 threads (Xeon 8581C, median of 3 runs) takes 0.012 / 0.015 / 0.039 s over 65M nonzeros and 0.10 / 0.13 /
+  0.31 s over 519M, against 0.23-0.26 s and 1.65-1.96 s streamed, and 0.014 / 0.015 / 0.039 s and 0.13 / 0.14 /
+  0.33 s for the kernel on the whole matrix in memory. The pass that fills the store takes 0.36-0.39 s and
+  2.7-3.0 s.
+- One object per block, each with its own buffers, keeps a partial store valid without bookkeeping, lets a block
+  be replaced alone, and frees the memory block by block. The cost is about 0.3 kB per block outside
+  `residentBytes()` (the object and three allocations; measured with 200,000 blocks of 3 entries), which matters
+  only for blocks of a few entries.
+- Exact buffers make `residentBytes()` the memory the store really holds. Sized like the streaming buffers, for
+  the largest block, a store would hold up to the largest block times the number of blocks.
+- A store is all new memory, and the first write to a page is a fault. Reading 6.2 GB into 4 KiB pages took
+  3.9-4.0 s (1.5 million faults) against 2.6-3.2 s with huge pages and 1.5-1.6 s into the reused streaming
+  buffers; at 0.8 GB 0.51-0.56, 0.36-0.39 and 0.22 s. The remaining difference is the kernel zeroing the pages.
+  The hint changes no value and no size, and does nothing where the system gives huge pages always or never.
+
+**Effect:** T0. Nothing changes without a budget. R is not affected (it builds without HDF5).
+
+**Related:** `tests/test_backed_resident.cpp` (budget boundary, fill, bytes held, later passes without an HDF5
+section, the bits of streaming, pattern before values, partial stores after an exception, a cancellation and a
+failing block, close and moves, every aligned allocation of a filling pass failing in turn);
+`docs/backed_io_chunking_api.md` ("Resident mode").
 
 ---
 
