@@ -191,7 +191,7 @@ $10^{-10}$ of the rank detection.
 | $Z_{raw} = S^\top D$ | $O(\mathrm{nnz} \cdot q)$ | $O(\mathrm{nnz} + g q)$ for labels on sparse $S$, in memory or backed |
 | Prior projection, `orth(Z)` | $O(g (p + q)^2)$ | Small dense |
 | $B = -S Z$ | $O(\mathrm{nnz} \cdot r)$ | Second data pass |
-| SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ vector products: ~256–272 (~16 block passes of width $b = 8$) for Block Lanczos at $k = 30$; 12 blocks of $k + 10$ for Halko |
+| SVD of $S (I + C A^\top)$ | $O((\mathrm{nnz} + (n + g)(k + p + r)) \cdot t)$ | $t$ vector products: ~256–272 (32–34 products of width $b = 8$) for Block Lanczos at $k = 30$; 12 blocks of $k + 10$ for Halko |
 | Low-rank update (R only) | $O((n + g)(k + r)(k + r) + (k + r)^3)$ | Instead of the SVD |
 
 ---

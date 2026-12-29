@@ -146,16 +146,17 @@ that a CUDA backend can build on:
 - `CpuOperatorBackend` (`include/decomposition/svd_backend.hpp`, PI) is the
   shared CPU backend for both `halko(backend, options)` (`halko_driver.hpp`,
   `ALG_HALKO`) and `lanczos(backend, options)` (`lanczos_driver.hpp`,
-  `ALG_LANCZOS`). A CUDA backend implements the same Backend concept (block
-  type, `A`, `At`, `AtA`, `orthonormalize`, `unscale`, `expand`, plus
-  `project_out_block`, `compact_basis`, `svd_projected` if also targeting Block
-  Lanczos, and `upload` / `download` transfers); `svd_backend.hpp` and
-  `halko_driver.hpp` list the exact contract, and `CpuOperatorBackend` is the
-  reference. Initial sketches/starting blocks are generated on the host
-  (`randNorm` / `fill_standard_normal`) and uploaded, so CPU and GPU results
-  are comparable.
+  `ALG_LANCZOS`). A CUDA backend for **Halko** implements the Backend concept
+  documented at the top of `halko_driver.hpp`: block type, `A`, `At`, `AtA`,
+  `engine`, `orthonormalize`, `unscale`, `expand`, `svd_projected`, and the
+  `upload` / `download` transfers. Sketches are generated on the host
+  (`randNorm`) and uploaded, so CPU and GPU results are comparable.
+- The **Lanczos** driver is not ready for a device backend. It keeps its bases
+  and blocks in `arma::mat`, reads and writes them directly, and calls the CPU
+  kernels (`kernels::norm2`, `gemm_small`, ...) on them. Porting it means moving
+  those steps behind the backend first. GPU v1 needs only Halko.
 - The kernels in `include/kernels/sparse_kernels.hpp` (`spmm`, `spmm_t`,
-  `spmv`, `spmv_t`, `group_sum`, row and column sums) take a `SparseView` and
+  `group_sum`, row and column sums) take a `SparseView` and
   an `ExecutionPolicy`. They are the CPU product backend, and a parity
   reference for device kernels: their results are identical for every thread
   count.

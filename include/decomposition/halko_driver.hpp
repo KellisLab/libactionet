@@ -8,6 +8,7 @@
 // Backend concept:
 //   using Block;                                           rows x l block
 //   arma::uword rows() const; arma::uword cols() const;
+//   kernels::Engine engine() const;                        where block operations run
 //   Block upload(arma::mat&& host);
 //   arma::mat download(Block&& block);
 //   void A(const Block& X, Block& Y);                      Y = A X
@@ -19,6 +20,7 @@
 //       Given Y = Q R, Z <- Z R^-1.  False (Z untouched) when R is too ill-conditioned.
 //   arma::mat expand(Block&& Q, const arma::mat& small);   Q * small
 //   bool svd_projected(const arma::mat& M, arma::mat& U, arma::vec& s, arma::mat& V);
+//       Thin SVD of a host matrix.  False when it fails.
 #ifndef ACTIONET_HALKO_DRIVER_HPP
 #define ACTIONET_HALKO_DRIVER_HPP
 

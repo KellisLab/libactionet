@@ -83,7 +83,7 @@ This document records **deliberate architectural and operational decisions** for
 - The backed `IRLB -> PRIMME` fast path in `runSVD_Operator` has been removed. Backed operators requesting `ALG_LANCZOS` now use the honest `svdLanczos(const MatrixOperator&, ...)` overload unconditionally.
 - The `MatrixOperator::prefer_block_solver_for_irlb()` virtual hint and its overrides in `BackedSparseMatrixOperator` / `BackedDenseMatrixOperator` have been deleted.
 - `svd_irbla.{cpp,hpp}` (GPL-3 `irlba`-derived), the single-vector broken-arrow helper `svd_lanczos` in `utils_decomp.{hpp,cpp}`, `svd_primme.{cpp,hpp}`, `runSVD_PRIMME_Operator`, the vendored `src/extern/primme/` tree, `cmake/ConfigurePRIMME.cmake`, `svd_feng.{cpp,hpp}`, `ALG_FENG`/`ALG_PRIMME`, and the corresponding C++ dispatch cases have all been deleted.
-- The standalone `actionet-r` package still exposes `algorithm=2` (Feng) and `algorithm=3` (PRIMME) bindings and needs a matching cleanup patch for Feng/PRIMME removal and the PI rename (`ALG_IRLB -> ALG_LANCZOS`, `svdIRLB -> svdLanczos`, `"irlb" -> "lanczos"`); see `TODO.md`. The `wrappers_r/` files inside this repository are reference-only copies and were intentionally left untouched.
+- The standalone `actionet-r` package still exposes `algorithm=2` (Feng) and `algorithm=3` (PRIMME) bindings and needs a matching cleanup patch for Feng/PRIMME removal and the PI rename (`"irlb" -> "lanczos"`); see `TODO.md`.
 
 **Rationale:**
 
@@ -107,13 +107,14 @@ This document records **deliberate architectural and operational decisions** for
 - **Canonical C++ API:** `ALG_IRLB = 0` -> `ALG_LANCZOS = 0`, `svdIRLB` -> `svdLanczos` (`MatrixOperator`, `arma::mat`, `arma::sp_mat`, and `LanczosOptions` overloads).
 - **Shared `CpuOperatorBackend` (`include/decomposition/svd_backend.hpp`):** Serves both `lanczos_driver.hpp` (`ALG_LANCZOS`) and `halko_driver.hpp` (`ALG_HALKO`). Sparse and backed-sparse operators (`products_use_blas() == false`) run all between-product block work on `kernels::Engine::Team` (zero BLAS/LAPACK calls, bitwise thread-count determinism); dense operators (`products_use_blas() == true`) stay on `kernels::Engine::Blas` (preserving `T0` bitwise parity for dense Halko).
 - **Block-only `MatrixOperator`:** `matvec` and `rmatvec` are now non-virtual 1-column convenience wrappers over `matmat` and `rmatmat`, removing 10 single-vector overrides across `DenseMatrixOperator`, `SparseMatrixOperator`, `RightFilteredOperator`, `BackedSparseMatrixOperator`, and `BackedDenseMatrixOperator`. `RightFilteredOperator` block filters honor `Engine::Team`.
-- **Deleted `SparseMatrixOperator::cache_transpose()` and `mirror_`:** Block Lanczos (`block_size = 8`) amortizes cross-format `spmm_t` in L2 tiles and same-format `spmm` in `outer_block<8>` registers across ~16 block passes instead of 150-200 single-vector passes, running faster without a transpose copy at `200k` (`3.92-4.10 s` vs `5.14 s`) while cutting peak RAM overhead from `+1.03-1.10x` to `+0.04-0.08x`.
+- **Deleted `SparseMatrixOperator::cache_transpose()` and `mirror_`:** Block Lanczos (`block_size = 8`) amortizes cross-format `spmm_t` in L2 tiles and same-format `spmm` in `outer_block<8>` registers across 32-34 products of 8 columns (at `k = 30`) instead of about 144 of one column, running faster without a transpose copy at `200k` (`3.92-4.10 s` vs `5.14 s`) while cutting peak RAM overhead from `+1.03-1.10x` to `+0.04-0.08x`.
 - **Removed `k_solve = k + 2` in `orthogonalization.cpp`:** Guarded thick restarts (`r >= k + max(8, b)`) natively retain guard Ritz vectors across restarts.
+- **Tolerance (PI audit, 2026-12-28):** `svdLanczos`, `runSVD_InMemory`, `runSVD_Operator`, `reduceKernel_Operator` and `orthogonalize` take a trailing `tol` (default `kLanczosTol = 1e-5`). Halko ignores it. It is a C++ option only, decided by the user: the field shims for R, the Python bindings and the Python API keep the default. The bound is relative to `sigma_1`, so the trailing singular vectors are less accurate when `sigma_1` dominates: on 25k real cells their worst error is 5e-4 at `k = 30` and 4e-3 at `k = 50`, while singular values stay within 1e-6. With `sigma_1 / sigma_k` near 1000 the subspace error is 0.18 at the default and 1e-4 at `tol = 1e-8`, for twice the products.
 
 **Rationale:**
 
 - Removes GPL-3 `irlba`-derived code from `libactionet`. Independence audit (`../../../plans/core_cleanup/PI_lanczos_spec.md` §10.2) confirmed zero algorithmic overlap: against original GPL-3 import `5785927:svd_irbla.cpp`, `lanczos_driver.hpp` shares only 27 5-grams (Jaccard `0.0048`) and 2 8-grams (`i = 0 ; i < n ;`, `std :: min ( m , n )`); against pre-deletion `HEAD`, pooled 5-gram Jaccard `0.0343` / 8-gram `0.0107`, all public API signatures, Armadillo/C++ boilerplate, or in-house MIT helpers from `5b8d87c`/`2080449`; zero matches for `irlba`, `irbla`, `bwlewis`, `irlb_`, `ALG_IRLB`, `svdIRLB`, `Len_res`, `svratio` in active source.
-- Faster and lower-memory than retired IRLB across every benchmarked regime (2.0-2.6x faster on `scale_200k` sparse with 5.9 GB less RAM on `reduce_kernel`; 10.2x faster at `scale_25k` `k = 50`; 18-19x faster on synthetic flat spectra; 2.2x faster on dense `25k`; 4.0-4.6x faster on backed HDF5 sparse).
+- Faster and lower-memory than retired IRLB across every benchmarked regime (measured side by side on 2026-12-28: 2.0-2.2x faster on `scale_200k` sparse, with 5.9 GB less RAM on `reduce_kernel`; 1.6-2.4x on `scale_25k` sparse; 1.4-1.5x on a synthetic flat spectrum; 1.6x on dense `25k`; 4.1-4.4x on backed HDF5 sparse). The first version of this entry claimed 10.2x and 18-19x, against IRLB timings from before the sparse products were multithreaded.
 
 **Effect:** T3 for every `ALG_LANCZOS` (formerly `ALG_IRLB`) solve, including the field-returning R shims; dense Halko is T0. R follow-ups are in `TODO.md`.
 
@@ -197,7 +198,7 @@ This document records **deliberate architectural and operational decisions** for
 **Decision:**
 
 - *(Superseded & removed in PI, 2026-12-28:)* `SparseMatrixOperator::cache_transpose()` and `mirror_` have been deleted.
-- Previously (P4 audit, 2026-12-25), single-vector IRLB built `kernels::other_format(A)` (8 bytes/nnz float32, 12 bytes/nnz float64) to accelerate 150-200 single-vector products. With PI's Block Lanczos (`block_size = 8`, ~16 block passes), cross-format `spmm_t` is amortized in L2 tiles and same-format `spmm` in `outer_block<8>` registers, making transpose mirroring both slower at `200k` cells (`5.14 s` vs `3.92-4.10 s`) and unnecessary (`+0.04-0.08x` RAM overhead instead of `+1.03-1.10x`, saving 5.9 GB on `reduce_kernel`). `kernels::other_format` remains in `kernels/sparse_kernels.hpp` as a utility.
+- Previously (P4 audit, 2026-12-25), single-vector IRLB built `kernels::other_format(A)` (8 bytes/nnz float32, 12 bytes/nnz float64) to accelerate its many single-vector products (about 144 at `k = 30`). With PI's Block Lanczos (`block_size = 8`, 32-34 products of 8 columns), cross-format `spmm_t` is amortized in L2 tiles and same-format `spmm` in `outer_block<8>` registers, making transpose mirroring both slower at `200k` cells (`5.14 s` vs `3.92-4.10 s`) and unnecessary (`+0.04-0.08x` RAM overhead instead of `+1.03-1.10x`, saving 5.9 GB on `reduce_kernel`). `kernels::other_format` remains in `kernels/sparse_kernels.hpp` as a utility.
 
 **Related:** `tests/test_decomp_utils.cpp` (`test_other_format`); `../../../docs/svd_algorithm_benchmark.md`.
 
@@ -500,7 +501,7 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
     Python's poll calls `PyErr_CheckSignals`, which works only from Python's
     main thread.
 - `include/kernels/sparse_kernels.hpp` is the CPU product backend: `spmm`,
-  `spmm_t`, `spmv`, `spmv_t`, `group_sum`, `row_sums`, `col_sums`,
+  `spmm_t`, `group_sum`, `row_sums`, `col_sums`,
   `row_sum_sq` and `col_sum_sq` over `SparseView`. Index dtypes are int32,
   int64 or uint64; values float32, float64 or implicit ones; CSR or CSC;
   accumulation is float64.
@@ -511,7 +512,7 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
     equal to the inner dimension / 100, outside a parallel region; T2 at
     `rtol=1e-12`).
   - `row_sums` and `row_sum_sq` are bitwise equal to Armadillo's. `col_sums`
-    and `col_sum_sq` equal `spmv_t` with ones, and are T2 against
+    and `col_sum_sq` equal `spmm_t` with a column of ones, and are T2 against
     `sum(S, 0)`.
   - Cross-format products (CSC `A X`, CSR `A^T X`) require canonical input.
 - `MatrixOperator` gains a virtual `normal_matmat(P, Y, Z)` (default:

@@ -23,7 +23,6 @@ Any change here may impact both wrappers and downstream pipelines.
 - `CMakeLists.txt` — root build file
 - `docs/` — algorithm and API documentation
 - `context/` — agent context files and decision records
-- `wrappers_r/` — reference copy of Rcpp wrapper code (primary R package lives in `actionet-r`)
 - `_EXCLUDE/` — deprecated/archived code (not compiled)
 - `**/extern/` — third-party code. Never edit it directly: a local change is a patch file in `vendor/patches/`
 - `vendor/` — catalog of the third-party code (`vendored.toml`), its patches, and `vendor.py` to check and update it

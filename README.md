@@ -48,7 +48,6 @@ cmake/               CMake modules (Apple, BLAS, OpenMP, R configuration)
 docs/                Algorithm and API documentation
 context/             Agent context and project decision records
 tests/               Optional C++ regression tests (build with -DLIBACTIONET_BUILD_TESTS=ON)
-wrappers_r/          Reference copy of Rcpp wrapper code (primary R package lives separately)
 _EXCLUDE/            Deprecated/archived code (not compiled)
 ```
 
