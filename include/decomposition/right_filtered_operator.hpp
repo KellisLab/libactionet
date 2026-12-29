@@ -35,6 +35,8 @@ namespace actionet {
         arma::uword cols() const override { return S_->cols(); }
         bool products_use_blas() const override { return S_->products_use_blas(); }
         ExecutionPolicy execution_policy() const override { return S_->execution_policy(); }
+        bool normal_matmat_is_fused() const override { return S_->normal_matmat_is_fused(); }
+        bool reads_storage_per_pass() const override { return S_->reads_storage_per_pass(); }
 
         void matmat(const arma::mat& X, arma::mat& Y) const override {
             if (A_.n_cols == 0) {

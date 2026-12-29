@@ -14,8 +14,15 @@ namespace actionet {
 /// @brief Randomized SVD using the Halko method (driver: halko_driver.hpp).
 ///
 /// Computes a rank-@p dim approximation of @p A from a sketch of `dim + 10` columns (at
-/// most `min(m, n)`), refined by power iterations, followed by an exact SVD of the projected matrix.  Makes
-/// `2 * (iters + 1)` passes over @p A.
+/// most `min(m, n)`), refined by power iterations, followed by an exact SVD of the projected matrix.
+///
+/// Passes over @p A: `2 * (iters + 1)` products, one of A or A' each.  Where
+/// `A.normal_matmat_is_fused()` (a backed sparse operator on a CSR file with its `fuse_normal`
+/// option; in-memory operators never), the fused variant of the driver runs instead
+/// (`HalkoOptions::fused_power`): `iters + 1` normal products, each one pass, plus one product
+/// with A' only if the last block is too ill-conditioned to recover A' Q without it.  The fused
+/// variant always sketches the columns (A * Omega), the other one the smaller side, so the two
+/// agree up to rounding for m >= n and give different approximations for m < n.
 ///
 /// @param A       Operator for an m × n matrix, m and n at least 2 (throws otherwise).
 /// @param dim     Number of singular triplets, clamped to `min(m, n) - 2` (at least 1).

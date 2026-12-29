@@ -1,17 +1,21 @@
 // Decomposition utilities: the portable sketch RNG, CholeskyQR2 and Gram-Schmidt
 // orthonormalization, the small SVD and SVD sign orientation (utils_decomp.hpp), the orientation of perturbedSVD outputs, the
-// Halko driver (halko_driver.hpp) and RightFilteredOperator.
+// Halko driver (halko_driver.hpp), RightFilteredOperator, SideProductOperator and the choice of
+// Halko's fused variant by the operator.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_decomp_utils
 
 #include "action/reduce_kernel.hpp"
 #include "decomposition/halko_driver.hpp"
 #include "decomposition/right_filtered_operator.hpp"
+#include "decomposition/side_product_operator.hpp"
 #include "decomposition/svd_backend.hpp"
 #include "decomposition/svd_halko.hpp"
 #include "decomposition/svd_lanczos.hpp"
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
+
+#include "probe_operator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -877,6 +881,236 @@ void test_right_filtered_operator() {
     report(threw_nan, "orthonormalize rejects NaN input");
 }
 
+// A sparse matrix with a decaying spectrum, so that Halko's variants can be compared.
+arma::sp_mat sparse_test_matrix(arma::uword m, arma::uword n, std::uint64_t seed) {
+    arma::mat dense = actionet::randNorm(m, 6, seed) * arma::diagmat(arma::vec{9, 7, 5, 4, 3, 2}) *
+                      actionet::randNorm(6, n, seed + 1) + actionet::randNorm(m, n, seed + 2);
+    dense.elem(arma::find(arma::abs(dense) < 1.2)).zeros();
+    return arma::sp_mat(dense);
+}
+
+// SideProductOperator: S R rides on the first forward product, with the bits of a product of
+// its own, and every other call is the call of S.
+void test_side_product_operator() {
+    const arma::uword m = 300, n = 90;
+    const arma::sp_mat S = sparse_test_matrix(m, n, 81);
+    const arma::mat X = actionet::randNorm(n, 5, 85);
+    const arma::mat R = actionet::randNorm(n, 2, 86);
+    const arma::mat P = actionet::randNorm(n, 7, 87);
+    const arma::mat Q = actionet::randNorm(m, 3, 88);
+    const actionet::SparseMatrixOperator plain(S);
+    arma::mat want_Y, want_R, want_Yn, want_Zn, want_W;
+    plain.matmat(X, want_Y);
+    plain.matmat(R, want_R);
+    plain.normal_matmat(P, want_Yn, want_Zn);
+    plain.rmatmat(Q, want_W);
+    using Widths = std::vector<arma::uword>;
+
+    {
+        // The first matmat.
+        const ProbeOperator op(S, false, true);
+        int calls = 0;
+        arma::mat seen;
+        const actionet::SideProductOperator side(op, R, [&](const arma::mat& SR) {
+            ++calls;
+            seen = SR;
+        });
+        report(!side.has_side() && side.rows() == m && side.cols() == n && !side.products_use_blas() &&
+                   side.reads_storage_per_pass() && !side.normal_matmat_is_fused() && op.passes() == 0,
+               "SideProductOperator has the shape and the traits of S and makes no product when built");
+        arma::mat Y;
+        side.matmat(X, Y);
+        report(op.forward == 1 && op.forward_widths == Widths{7} && op.passes() == 1,
+               "SideProductOperator: the first matmat is one product of S with [X, R]");
+        report(bitwise_equal(Y, want_Y) && side.has_side() && bitwise_equal(side.side(), want_R),
+               "SideProductOperator: S X and S R have the bits of separate products");
+        report(calls == 1 && bitwise_equal(seen, want_R), "SideProductOperator calls the callback once, with S R");
+
+        arma::mat Y2, W, Yn, Zn;
+        side.matmat(X, Y2);
+        side.rmatmat(Q, W);
+        side.normal_matmat(P, Yn, Zn);
+        report(op.forward == 3 && op.transpose == 2 && op.forward_widths == Widths{7, 5, 7} && calls == 1 &&
+                   bitwise_equal(Y2, want_Y) && bitwise_equal(W, want_W) && bitwise_equal(Yn, want_Yn) &&
+                   bitwise_equal(Zn, want_Zn) && bitwise_equal(side.side(), want_R) && op.passes() == 5,
+               "SideProductOperator: later products are those of S");
+
+        arma::imat labels(m, 1);
+        for (arma::uword i = 0; i < m; ++i) labels(i, 0) = static_cast<arma::sword>(i % 3);
+        arma::mat G, want_G;
+        side.rmatmat_indicator(labels, arma::uvec{3}, G);
+        plain.rmatmat_indicator(labels, arma::uvec{3}, want_G);
+        report(op.indicator == 1 && bitwise_equal(G, want_G), "SideProductOperator forwards rmatmat_indicator");
+    }
+    {
+        // The first normal product of an operator without a fused pass: the default, and only
+        // its forward product carries R.
+        const ProbeOperator op(S, false, true);
+        const actionet::SideProductOperator side(op, R);
+        arma::mat Yn, Zn;
+        side.normal_matmat(P, Yn, Zn);
+        report(op.forward == 1 && op.transpose == 1 && op.normal == 0 && op.forward_widths == Widths{9} &&
+                   bitwise_equal(Yn, want_Yn) && bitwise_equal(Zn, want_Zn) && bitwise_equal(side.side(), want_R),
+               "SideProductOperator: an unfused normal product carries R on its forward product only");
+    }
+    {
+        // A fused operator: one normal product with [P, R]; Z loses the side columns.
+        const ProbeOperator op(S, true, true);
+        int calls = 0;
+        const actionet::SideProductOperator side(op, R, [&](const arma::mat&) { ++calls; });
+        arma::mat Yn, Zn;
+        side.normal_matmat(P, Yn, Zn);
+        report(side.normal_matmat_is_fused() && op.normal == 1 && op.normal_widths == Widths{9} && op.passes() == 1,
+               "SideProductOperator: a fused normal product is one call of S with [P, R]");
+        report(bitwise_equal(Yn, want_Yn) && bitwise_equal(Zn, want_Zn) && bitwise_equal(side.side(), want_R) &&
+                   calls == 1,
+               "SideProductOperator: fused Y, Z and S R have the bits of separate products");
+        side.normal_matmat(P, Yn, Zn);
+        report(op.normal == 2 && op.normal_widths == Widths{9, 7} && bitwise_equal(Zn, want_Zn) && calls == 1,
+               "SideProductOperator: later fused products are those of S");
+    }
+    {
+        // No forward product: side() makes it.
+        const ProbeOperator op(S, true, true);
+        int calls = 0;
+        const actionet::SideProductOperator side(op, R, [&](const arma::mat&) { ++calls; });
+        arma::mat W;
+        side.rmatmat(Q, W);
+        report(!side.has_side() && op.forward == 0, "SideProductOperator: a transposed product does not carry R");
+        const bool same = bitwise_equal(side.side(), want_R);
+        report(same && op.forward == 1 && op.forward_widths == Widths{2} && calls == 1 && side.has_side(),
+               "SideProductOperator: side() computes S R when no forward product was made");
+        arma::mat Y;
+        side.matmat(X, Y);
+        report(op.forward_widths == Widths{2, 5} && bitwise_equal(Y, want_Y),
+               "SideProductOperator: products after side() are those of S");
+    }
+    {
+        // A callback that throws ends the product; S R stays, and later calls pass through.
+        const ProbeOperator op(S, false, true);
+        actionet::SideProductOperator side(op, R, [](const arma::mat&) { throw std::invalid_argument("checked"); });
+        arma::mat Y;
+        bool threw = false;
+        try {
+            side.matmat(X, Y);
+        } catch (const std::invalid_argument& e) {
+            threw = std::string(e.what()) == "checked";
+        }
+        report(threw && side.has_side() && bitwise_equal(side.side(), want_R),
+               "SideProductOperator: an exception of the callback leaves the product, S R is kept");
+        side.matmat(X, Y);
+        report(op.forward_widths == Widths{7, 5} && bitwise_equal(Y, want_Y),
+               "SideProductOperator: the operator works after the exception");
+        const arma::mat taken = side.take_side();
+        report(bitwise_equal(taken, want_R), "SideProductOperator::take_side moves S R out");
+    }
+    {
+        // No side columns: S itself, and the callback still runs once.
+        const ProbeOperator op(S, true, true);
+        int calls = 0;
+        const actionet::SideProductOperator side(op, arma::mat(n, 0), [&](const arma::mat& SR) {
+            calls += SR.n_rows == m && SR.n_cols == 0 ? 1 : 100;
+        });
+        arma::mat Yn, Zn, Y;
+        side.normal_matmat(P, Yn, Zn);
+        side.matmat(X, Y);
+        report(op.normal_widths == Widths{7} && op.forward_widths == Widths{5} && bitwise_equal(Yn, want_Yn) &&
+                   bitwise_equal(Zn, want_Zn) && bitwise_equal(Y, want_Y) && calls == 1 && side.side().n_cols == 0,
+               "SideProductOperator without side columns is S");
+    }
+    {
+        const ProbeOperator op(S, false, false);
+        bool threw = false;
+        try {
+            const actionet::SideProductOperator bad(op, arma::mat(n + 1, 2, arma::fill::zeros));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        const actionet::SideProductOperator side(op, R);
+        report(threw && !side.reads_storage_per_pass(),
+               "SideProductOperator rejects side columns of the wrong length and forwards reads_storage_per_pass");
+    }
+}
+
+// svdHalko takes its variant from the operator: the fused one where a normal product is one
+// pass, also through the wrappers.
+void test_halko_follows_the_operator() {
+    for (const bool is_wide : {false, true}) {
+        const std::string shape = is_wide ? " (wide)" : " (tall)";
+        const arma::sp_mat S = is_wide ? sparse_test_matrix(80, 200, 91) : sparse_test_matrix(200, 80, 91);
+        const arma::vec exact = arma::svd(arma::mat(S));
+
+        const ProbeOperator separate(S, false, true);
+        const actionet::SVDResult plain = actionet::svdHalko(separate, 6, 5, 0, false);
+        report(separate.forward == 6 && separate.transpose == 6 && separate.normal == 0,
+               "svdHalko makes 2 * (iters + 1) passes over an operator without a fused pass" + shape);
+
+        const ProbeOperator one_pass(S, true, true);
+        const actionet::SVDResult fused = actionet::svdHalko(one_pass, 6, 5, 0, false);
+        report(one_pass.normal == 6 && one_pass.forward == 0 && one_pass.transpose == 0 &&
+                   one_pass.normal_widths == std::vector<arma::uword>(6, 16),
+               "svdHalko makes iters + 1 passes over an operator with a fused pass" + shape,
+               std::to_string(one_pass.normal) + " fused, " + std::to_string(one_pass.forward + one_pass.transpose) +
+                   " single");
+        report(fused.diagnostics.n_matvec == plain.diagnostics.n_matvec && is_oriented(fused.U, fused.V) &&
+                   orthonormality_error(fused.U) < 1e-12 && orthonormality_error(fused.V) < 1e-12,
+               "fused svdHalko returns oriented orthonormal factors and the same product count" + shape);
+        report(max_sigma_error(fused.sigma, exact) < 1e-6 && max_sigma_error(plain.sigma, exact) < 1e-6,
+               "fused and separate svdHalko sigma" + shape,
+               num(max_sigma_error(fused.sigma, exact)) + " fused, " + num(max_sigma_error(plain.sigma, exact)));
+        if (!is_wide) {
+            // Both sketch the columns of a tall matrix: the same polynomial of it, up to rounding.
+            report(arma::abs(fused.sigma / plain.sigma - 1.0).max() < 1e-12,
+                   "fused svdHalko equals the separate passes on a tall matrix",
+                   num(arma::abs(fused.sigma / plain.sigma - 1.0).max()));
+        }
+
+        // Through a filter, and through the side-product wrapper under it.
+        const arma::mat A = arma::ones<arma::mat>(S.n_cols, 1);
+        const arma::mat C = -A / static_cast<double>(S.n_cols);
+        const arma::mat T = arma::mat(S).each_col() - arma::mean(arma::mat(S), 1);
+        const arma::vec exact_T = arma::svd(T);
+        one_pass.reset();
+        const actionet::RightFilteredOperator filtered(one_pass, A, C);
+        const actionet::SVDResult centered = actionet::svdHalko(filtered, 6, 5, 0, false);
+        report(filtered.normal_matmat_is_fused() && filtered.reads_storage_per_pass() && one_pass.normal == 6 &&
+                   one_pass.passes() == 6 && max_sigma_error(centered.sigma, exact_T) < 1e-6,
+               "RightFilteredOperator forwards the fused pass" + shape, num(max_sigma_error(centered.sigma, exact_T)));
+
+        one_pass.reset();
+        const arma::mat R = actionet::randNorm(S.n_cols, 3, 95);
+        arma::mat want_R;
+        actionet::SparseMatrixOperator(S).matmat(R, want_R);
+        const actionet::SideProductOperator with_side(one_pass, R);
+        const actionet::RightFilteredOperator filtered_side(with_side, A, C);
+        const actionet::SVDResult centered_side = actionet::svdHalko(filtered_side, 6, 5, 0, false);
+        std::vector<arma::uword> widths(6, 16);
+        widths[0] = 19;
+        report(one_pass.passes() == 6 && one_pass.normal_widths == widths && bitwise_equal(with_side.side(), want_R),
+               "fused svdHalko with side columns makes iters + 1 passes, the first one wider" + shape);
+        report(bitwise_equal(centered_side.U, centered.U) && bitwise_equal(centered_side.V, centered.V) &&
+                   bitwise_equal(centered_side.sigma, centered.sigma),
+               "side columns do not change a bit of the fused solve" + shape);
+
+        // Lanczos cannot fuse: the same products on both operators, and the same bits.
+        separate.reset();
+        one_pass.reset();
+        const actionet::SVDResult l1 = actionet::svdLanczos(separate, 6, 1000, 0, false);
+        const actionet::SVDResult l2 = actionet::svdLanczos(one_pass, 6, 1000, 0, false);
+        report(one_pass.normal == 0 && one_pass.forward == separate.forward && one_pass.transpose == separate.transpose &&
+                   bitwise_equal(l1.U, l2.U) && bitwise_equal(l1.V, l2.V) && bitwise_equal(l1.sigma, l2.sigma),
+               "svdLanczos does not use the fused pass" + shape);
+    }
+
+    const arma::sp_mat S = sparse_test_matrix(60, 40, 97);
+    const arma::mat dense(S);
+    report(!actionet::SparseMatrixOperator(S).normal_matmat_is_fused() &&
+               !actionet::SparseMatrixOperator(S).reads_storage_per_pass() &&
+               !actionet::DenseMatrixOperator(dense).normal_matmat_is_fused() &&
+               !actionet::DenseMatrixOperator(dense).reads_storage_per_pass(),
+           "in-memory operators report no fused pass and no storage passes");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -896,6 +1130,8 @@ int main() {
     test_svd_request_validation();
     test_other_format();
     test_right_filtered_operator();
+    test_side_product_operator();
+    test_halko_follows_the_operator();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

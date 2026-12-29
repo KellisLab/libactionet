@@ -2,6 +2,7 @@
 #define ACTIONET_BACKED_SPARSE_MATRIX_OPERATOR_HPP
 
 #include "decomposition/matrix_operator.hpp"
+#include "io/backed_h5ad/backed_options.hpp"
 #include "io/backed_h5ad/block_planner.hpp"
 #include "io/backed_h5ad/decoded_block.hpp"
 #include "io/backed_h5ad/lazy_transform.hpp"
@@ -108,6 +109,24 @@ namespace actionet {
     ///     blocks of a few entries.  Buffers of 4 MiB or more are marked for
     ///     transparent huge pages on Linux (@c block_decode.hpp).
     ///
+    /// @par Fused normal product
+    /// For a CSR file, @c normal_matmat(P, Y, Z) is one pass instead of two:
+    /// each block of rows gives its rows of @c Y = S P and, at once, adds
+    /// its terms of @c Z = S' Y, while the block is decoded.  Both steps are
+    /// the kernel calls of @c matmat and @c rmatmat on that block, in the
+    /// same order, so @c Y and @c Z are bitwise those of @c matmat(P, Y)
+    /// followed by @c rmatmat(Y, Z), for every block size and thread count
+    /// and with or without a resident store.  A CSC file is read in blocks
+    /// of columns, and a row of @c Y is complete only after the last block:
+    /// it keeps the two passes.
+    ///   - @c normal_matmat_is_fused() says whether the product is one pass.
+    ///     It follows from the storage format and the @c fuse_normal option
+    ///     of the constructor alone, never from the resident store or its
+    ///     budget, because @c svdHalko chooses its variant by it and results
+    ///     must not depend on the memory of the machine.
+    ///   - With @c fuse_normal off, the operator reports @c false and
+    ///     @c normal_matmat is the default of @c MatrixOperator.
+    ///
     /// @par Non-canonical files
     /// A block whose slices have unsorted or duplicate indices is brought to
     /// scipy's canonical form while it is decoded: indices sorted, duplicates
@@ -190,7 +209,10 @@ namespace actionet {
                                    // ("Resident mode"). The blocks are kept when all of
                                    // them fit: residentDecodedBytes() <= this value.
                                    // 0: nothing is kept.
-                                   size_t resident_budget_bytes = 0);
+                                   size_t resident_budget_bytes = 0,
+                                   // Compute normal_matmat in one pass where the
+                                   // format allows it ("Fused normal product").
+                                   bool fuse_normal = backed::kFuseNormalDefault);
         ~BackedSparseMatrixOperator() override;
 
         BackedSparseMatrixOperator(const BackedSparseMatrixOperator&) = delete;
@@ -245,6 +267,21 @@ namespace actionet {
         /// One pass over the file each, through @c kernels::spmm_block.
         void matmat(const arma::mat& X, arma::mat& Y) const override;
         void rmatmat(const arma::mat& X, arma::mat& Y) const override;
+        /// @c Y = S P and @c Z = S' Y, with the bits of @c matmat(P, Y)
+        /// followed by @c rmatmat(Y, Z).  One pass over the file when
+        /// @c normal_matmat_is_fused(), else those two calls.  @c Y and @c Z
+        /// may be @c P; if @c Y and @c Z are one object it ends up as @c Z.
+        void normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const override;
+        /// True for a CSR file unless @c fuse_normal was switched off: the
+        /// storage format and the option decide, not the resident store.
+        /// Keeps its value after @c close().
+        bool normal_matmat_is_fused() const override { return fuse_normal_ && is_csr_; }
+        /// Every product reads the file (or the resident store that a pass
+        /// filled), and the kernels compute each column of a product on its
+        /// own: callers may merge products (@c side_product_operator.hpp).
+        bool reads_storage_per_pass() const override { return true; }
+        /// @brief The @c fuse_normal option given at construction.
+        bool fuseNormal() const noexcept { return fuse_normal_; }
         /// One pass over the file, whatever the number of factors and levels
         /// (@c kernels::group_sum_block).
         void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const override;
@@ -383,7 +420,7 @@ namespace actionet {
         // the file is opened once.
         friend std::shared_ptr<MatrixOperator> createBackedOperator(
             const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
-            double, int, size_t);
+            double, int, size_t, bool);
         BackedSparseMatrixOperator(std::unique_ptr<detail::h5::SparseChunkReader> reader,
                                    const std::string& file_path,
                                    const std::string& group_path,
@@ -394,7 +431,8 @@ namespace actionet {
                                    size_t io_target_chunk_bytes,
                                    double io_target_chunk_fraction_of_cap,
                                    int n_threads,
-                                   size_t resident_budget_bytes);
+                                   size_t resident_budget_bytes,
+                                   bool fuse_normal);
 
         static constexpr std::size_t kNoSlot = static_cast<std::size_t>(-1);
         // The block source: the outer slices of `range`, decoded, from the
@@ -448,6 +486,7 @@ namespace actionet {
         std::string file_path_;
         std::string group_path_;
         bool is_csr_;
+        bool fuse_normal_;
         bool apply_log1p_;
         double log_scale_;
         bool has_row_scale_;

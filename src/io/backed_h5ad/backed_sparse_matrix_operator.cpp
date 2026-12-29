@@ -147,7 +147,8 @@ namespace actionet {
         size_t io_target_chunk_bytes,
         double io_target_chunk_fraction_of_cap,
         int n_threads,
-        size_t resident_budget_bytes)
+        size_t resident_budget_bytes,
+        bool fuse_normal)
         : BackedSparseMatrixOperator(
               SparseChunkReader::open(file_path, group_path, "BackedSparseMatrixOperator"),
               file_path,
@@ -159,7 +160,8 @@ namespace actionet {
               io_target_chunk_bytes,
               io_target_chunk_fraction_of_cap,
               n_threads,
-              resident_budget_bytes) {}
+              resident_budget_bytes,
+              fuse_normal) {}
 
     // The reader is owned by a member before the body runs: whatever throws below, its
     // destructor closes the file, the group and the datasets.
@@ -174,10 +176,12 @@ namespace actionet {
         size_t io_target_chunk_bytes,
         double io_target_chunk_fraction_of_cap,
         int n_threads,
-        size_t resident_budget_bytes)
+        size_t resident_budget_bytes,
+        bool fuse_normal)
         : file_path_(file_path),
           group_path_(group_path),
           is_csr_(true),
+          fuse_normal_(fuse_normal),
           apply_log1p_(apply_log1p),
           log_scale_(log_scale),
           has_row_scale_(!row_scale_factors.empty()),
@@ -562,6 +566,62 @@ namespace actionet {
             materialize_into(dense_view_c(by_row.memptr(), static_cast<std::int64_t>(n_out), k), out.memptr(), pol);
         }
         if (&out != &Y) Y = std::move(aliased);
+    }
+
+    // Y = S P and Z = S' Y in one pass over a CSR file.
+    //
+    // Per block of rows, the two kernel calls that matmat and rmatmat make on that block:
+    //   1. same format: the block's rows of Y = S P.  They are written by row
+    //      (BlockOutput{rows, k, 1}), which is the layout the next call reads;
+    //   2. cross format: Z += S_blk' Y_blk, added to an output that is stored by row, as in
+    //      rmatmat.
+    // Call 1 stores the accumulators that matmat stores in a column-major Y, and call 2 reads
+    // the values that rmatmat packs from Y (pack_rows) and makes its additions in the order of
+    // rmatmat, block after block.  So Y and Z have the bits of matmat(P, Y) and
+    // rmatmat(Y, Z), for every blocking and thread count.
+    //
+    // A CSC file cannot do this: its blocks are columns, and a row of Y is complete only
+    // after the last block.
+    void BackedSparseMatrixOperator::normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const {
+        if (!normal_matmat_is_fused()) {
+            MatrixOperator::normal_matmat(P, Y, Z);
+            return;
+        }
+        ensure_open_("normal_matmat");
+        if (P.n_rows != n_var_) {
+            throw std::runtime_error("BackedSparseMatrixOperator::normal_matmat dimension mismatch");
+        }
+        const auto k = static_cast<std::int64_t>(P.n_cols);
+        if (k == 0) {
+            Y.zeros(n_obs_, 0);
+            Z.zeros(n_var_, 0);
+            return;
+        }
+        const ExecutionPolicy pol = execution_policy();
+        const ExecutionPolicy block_pol = block_execution_policy();
+        const kernels::PackedRows xt = kernels::pack_rows(view_of(P), pol);
+
+        // Y by row (k x n_obs), from a cache line boundary as the packed rows of rmatmat
+        // are, and Z by row (k x n_var), zeroed: every block adds to it.  Every row of Y is
+        // written by the block that holds it.
+        constexpr std::size_t line_doubles = 64 / sizeof(double);
+        arma::vec y_storage(static_cast<arma::uword>(n_obs_) * P.n_cols + (line_doubles - 1), arma::fill::none);
+        const std::size_t past = (reinterpret_cast<std::uintptr_t>(y_storage.memptr()) / sizeof(double)) % line_doubles;
+        double* const y_rows = y_storage.memptr() + (past == 0 ? 0 : line_doubles - past);
+        arma::mat z_rows(P.n_cols, n_var_, arma::fill::zeros);
+
+        for_each_block_(BlockContent::Values, [&](const DecodedBlock& block) {
+            double* const y_block = y_rows + static_cast<std::int64_t>(block.outer_begin()) * k;
+            kernels::spmm_block(block.view(), xt.data(), k, false, kernels::BlockOutput{y_block, k, 1}, block_pol);
+            kernels::spmm_block(block.view(), y_block, k, true, kernels::BlockOutput{z_rows.memptr(), k, 1},
+                                block_pol);
+        });
+
+        // P is not read any more, so Y and Z may be P.
+        Y.set_size(n_obs_, P.n_cols);
+        materialize_into(dense_view_c(y_rows, static_cast<std::int64_t>(n_obs_), k), Y.memptr(), pol);
+        Z.set_size(n_var_, static_cast<arma::uword>(k));
+        materialize_into(dense_view_c(z_rows.memptr(), static_cast<std::int64_t>(n_var_), k), Z.memptr(), pol);
     }
 
     void BackedSparseMatrixOperator::rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels,

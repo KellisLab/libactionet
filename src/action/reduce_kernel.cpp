@@ -13,6 +13,7 @@
 #include "action/reduce_kernel.hpp"
 #include "core/parallel.hpp"
 #include "decomposition/right_filtered_operator.hpp"
+#include "decomposition/side_product_operator.hpp"
 #include "decomposition/svd_main.hpp"
 #include "kernels/dense_kernels.hpp"
 #include <cmath>
@@ -78,15 +79,9 @@ namespace actionet {
             }
         }
 
-        /// @brief Centering perturbation terms of S (cells × genes), from two passes.
-        ///
-        ///   a1 = mu / ||mu||    (normalised gene-mean direction, genes-length)
-        ///   b1 = -(S * a1)      (cell-length projection)
-        ///   a2 = ones           (gene-length all-ones vector)
-        ///   b2 = -(mean(a1) * b1 + row_means_of_S)
-        ///
-        /// A = [a1, a2] (genes × 2), B = [b1, b2] (cells × 2).
-        void computeKernelPerturbationTerms(const MatrixOperator& S, arma::mat& A, arma::mat& B) {
+        /// @brief The normalised gene-mean direction a1 = mu / ||mu|| of S (cells × genes),
+        ///        from one pass (S' * ones).
+        arma::vec geneMeanDirection(const MatrixOperator& S) {
             arma::uword m = S.rows();  // cells (obs)
             arma::uword n = S.cols();  // genes (var)
             if (m == 0 || n == 0) {
@@ -107,14 +102,32 @@ namespace actionet {
                 throw std::runtime_error("computeKernelPerturbationTerms: mean vector has zero norm");
             }
 
-            arma::vec a1 = mu / mu_norm;                       // genes-length
-            arma::mat rhs(n, 2);                               // genes x 2
+            return mu / mu_norm;                               // genes-length
+        }
+
+        /// @brief The gene-side centering terms A = [a1, ones] (genes × 2).  They are also the
+        ///        columns whose products with S give the cell-side terms.
+        arma::mat centeringDirections(const arma::vec& a1) {
+            arma::mat rhs(a1.n_elem, 2);                       // genes x 2
             rhs.col(0) = a1;
             rhs.col(1).ones();
+            return rhs;
+        }
+
+        /// @brief Centering perturbation terms of S (cells × genes), from two passes.
+        ///
+        ///   a1 = mu / ||mu||    (normalised gene-mean direction, genes-length)
+        ///   b1 = -(S * a1)      (cell-length projection)
+        ///   a2 = ones           (gene-length all-ones vector)
+        ///   b2 = -(mean(a1) * b1 + row_means_of_S)
+        ///
+        /// A = [a1, a2] (genes × 2), B = [b1, b2] (cells × 2).
+        void computeKernelPerturbationTerms(const MatrixOperator& S, arma::mat& A, arma::mat& B) {
+            const arma::vec a1 = geneMeanDirection(S);
             arma::mat projected;
             cancellation_point();
-            S.matmat(rhs, projected);                          // cells x 2
-            assemblePerturbationFromMeansAndProjection(a1, projected, n, A, B);
+            S.matmat(centeringDirections(a1), projected);      // cells x 2
+            assemblePerturbationFromMeansAndProjection(a1, projected, S.cols(), A, B);
         }
 
         // Build the reduction from an oriented SVD of the centered matrix and its history.
@@ -204,9 +217,26 @@ namespace actionet {
         check_svd_request(S.rows(), S.cols(), k, "reduceKernel_Operator");
 
         arma::mat A, B;
-        computeKernelPerturbationTerms(S, A, B);
-        const RightFilteredOperator centered(S, A, historyFilter(A));
-        SVDResult svd = runSVD_Operator(centered, k, max_it, seed, svd_alg, verbose, tol);
+        SVDResult svd;
+        if (S.reads_storage_per_pass() && !S.products_use_blas()) {
+            // Every product reads the file.  The solve needs only the gene-side terms A; the
+            // cell-side terms B = -S [a1, ones] (up to the mean shift) are needed after it.
+            // They ride on the first forward product of the solve as two more columns, which
+            // the kernels compute with the bits of a product of their own
+            // (side_product_operator.hpp): one pass for the gene means, then the solve.
+            const arma::vec a1 = geneMeanDirection(S);
+            A = centeringDirections(a1);
+            cancellation_point();
+            const SideProductOperator with_side(S, A);
+            const RightFilteredOperator centered(with_side, A, historyFilter(A));
+            svd = runSVD_Operator(centered, k, max_it, seed, svd_alg, verbose, tol);
+            arma::mat A_again;
+            assemblePerturbationFromMeansAndProjection(a1, with_side.side(), S.cols(), A_again, B);
+        } else {
+            computeKernelPerturbationTerms(S, A, B);
+            const RightFilteredOperator centered(S, A, historyFilter(A));
+            svd = runSVD_Operator(centered, k, max_it, seed, svd_alg, verbose, tol);
+        }
         KernelReductionResult out = assemble_reduction(std::move(svd), std::move(A), std::move(B));
 
         if (verbose) {

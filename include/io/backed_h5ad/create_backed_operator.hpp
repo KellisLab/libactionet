@@ -2,6 +2,7 @@
 #define ACTIONET_CREATE_BACKED_OPERATOR_HPP
 
 #include "decomposition/matrix_operator.hpp"
+#include "io/backed_h5ad/backed_options.hpp"
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,6 +41,15 @@ namespace actionet {
     ///                          not depend on it.  The library has no policy for the
     ///                          value; the caller decides how much memory it may use.
     ///                          Ignored for a dense matrix, which is always streamed.
+    /// @param fuse_normal       Let a sparse operator on a CSR file compute
+    ///                          @c normal_matmat in one pass and report
+    ///                          @c normal_matmat_is_fused(), which makes
+    ///                          @c svdHalko run its fused variant: half the passes,
+    ///                          and other results than with the option off (by
+    ///                          rounding where cells >= genes, at the level of
+    ///                          Halko's error otherwise; @c backed_options.hpp).
+    ///                          CSC files and dense matrices ignore it: they keep
+    ///                          two passes per normal product.
     ///
     /// Auto-target math for sparse inputs (CSR and CSC alike):
     ///   bytes_per_nnz = raw plus decoded bytes of one nonzero
@@ -65,7 +75,8 @@ namespace actionet {
         size_t io_target_chunk_bytes = 0,
         double io_target_chunk_fraction_of_cap = 0.5,
         int n_threads = 0,
-        size_t resident_budget_bytes = 0);
+        size_t resident_budget_bytes = 0,
+        bool fuse_normal = backed::kFuseNormalDefault);
 
 } // namespace actionet
 

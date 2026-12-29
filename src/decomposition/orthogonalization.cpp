@@ -2,6 +2,7 @@
 #include "core/parallel.hpp"
 #include "decomposition/matrix_operator.hpp"
 #include "decomposition/right_filtered_operator.hpp"
+#include "decomposition/side_product_operator.hpp"
 #include "decomposition/svd_main.hpp"
 #include "kernels/dense_kernels.hpp"
 #include "utils_internal/utils_decomp.hpp"
@@ -301,31 +302,64 @@ namespace actionet {
             return unchanged;
         }
 
-        // One pass: S Z, plus S times a combination of the stored history to check it.
-        arma::mat B_new;
-        if (p > 0) {
-            arma::mat projected;
-            S.matmat(arma::join_rows(Z, times_(C_prior, w, engine, pol)), projected);
-            check_history_(projected.col(q), times_(reduction.B, w, engine, pol), engine, pol);
-            projected.shed_col(q);
-            B_new = -projected;
-        } else {
-            S.matmat(Z, B_new);
-            B_new *= -1.0;
+        // S Z, plus S times a combination of the stored history to check it: one product.
+        // The solve needs neither (its operator is S (I + C A'), from gene-side matrices
+        // only), so where every product reads a file the columns ride on the first forward
+        // product of the solve (side_product_operator.hpp), with the bits of a product of
+        // their own, and the history is checked when that product returns.  Elsewhere the
+        // product comes first, as a pass of its own.
+        const bool side_products = S.reads_storage_per_pass() && !S.products_use_blas();
+        const arma::mat side_columns = p > 0 ? arma::mat(arma::join_rows(Z, times_(C_prior, w, engine, pol))) : Z;
+        const auto check_projected = [&](const arma::mat& projected) {
+            if (p > 0) {
+                check_history_(projected.col(q), times_(reduction.B, w, engine, pol), engine, pol);
+            }
+        };
+        // -S Z from the product S [Z, C_prior w].
+        const auto new_history = [&](arma::mat&& projected) {
+            if (p > 0) {
+                projected.shed_col(q);
+                return arma::mat(-projected);
+            }
+            projected *= -1.0;
+            return std::move(projected);
+        };
+
+        arma::mat projected;
+        if (!side_products) {
+            S.matmat(side_columns, projected);
+            check_projected(projected);
         }
 
         KernelReductionResult out;
         out.A = p > 0 ? arma::mat(arma::join_rows(reduction.A, Z)) : Z;
-        out.B = p > 0 ? arma::mat(arma::join_rows(reduction.B, B_new)) : std::move(B_new);
         const arma::mat C = p > 0 ? arma::mat(arma::join_rows(C_prior, -Z)) : arma::mat(-Z);
 
         stdout_printf("\tSolving for the corrected reduction ... ");
         FLUSH;
         const arma::uword k = reduction.sigma.n_elem;
-        const RightFilteredOperator corrected(S, out.A, C);
-        SVDResult svd = runSVD_Operator(corrected, static_cast<int>(k), max_it, seed, svd_alg, false, tol);
+        SVDResult svd;
+        if (side_products) {
+            SideProductOperator with_side(S, side_columns, check_projected);
+            const RightFilteredOperator corrected(with_side, out.A, C);
+            try {
+                svd = runSVD_Operator(corrected, static_cast<int>(k), max_it, seed, svd_alg, false, tol);
+            } catch (...) {
+                // The history check runs inside the solve here, after the message above, where
+                // the separate product makes it before.  End that line before the error leaves.
+                stdout_printf("\n");
+                FLUSH;
+                throw;
+            }
+            projected = with_side.take_side();
+        } else {
+            const RightFilteredOperator corrected(S, out.A, C);
+            svd = runSVD_Operator(corrected, static_cast<int>(k), max_it, seed, svd_alg, false, tol);
+        }
         stdout_printf("done\n");
         FLUSH;
+        arma::mat B_new = new_history(std::move(projected));
+        out.B = p > 0 ? arma::mat(arma::join_rows(reduction.B, B_new)) : std::move(B_new);
 
         const arma::uword keep = std::min(k, svd.sigma.n_elem);
         out.sigma = svd.sigma.head(keep);

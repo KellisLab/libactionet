@@ -12,6 +12,8 @@
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
+#include "probe_operator.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -384,6 +386,144 @@ void test_tolerance(const Data& d) {
                actionet::reduceKernel_Operator(S, kK, halko, 0, 0, false, 1e-12), 0.0, "Halko kernel ignores tol");
 }
 
+bool same_bits(const arma::mat& a, const arma::mat& b) {
+    return arma::size(a) == arma::size(b) && (a.n_elem == 0 || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
+}
+
+bool same_bits(const KernelReductionResult& a, const KernelReductionResult& b) {
+    return same_bits(a.S_r, b.S_r) && same_bits(a.sigma, b.sigma) && same_bits(a.U, b.U) && same_bits(a.A, b.A) &&
+           same_bits(a.B, b.B) && a.svd_diagnostics.n_matvec == b.svd_diagnostics.n_matvec &&
+           a.svd_diagnostics.converged == b.svd_diagnostics.converged;
+}
+
+// An operator whose products read storage (a backed sparse file) gets the setup products of
+// the kernel and of a correction as side columns of the first forward product of the solve:
+// one pass fewer, and not a bit of difference.  With a fused normal product on top, Halko
+// needs iters + 1 passes for the solve.
+void test_side_products(const Data& d) {
+    const arma::mat Z = directions(actionet::SparseMatrixOperator(d.sparse), d.design);
+    using Widths = std::vector<arma::uword>;
+
+    for (const int alg : {actionet::ALG_LANCZOS, actionet::ALG_HALKO}) {
+        const std::string name = alg == actionet::ALG_LANCZOS ? ", Lanczos" : ", Halko";
+        const ProbeOperator memory(d.sparse, false, false);   // as an in-memory operator
+        const ProbeOperator storage(d.sparse, false, true);   // as a backed CSC file, or Lanczos on any
+        const KernelReductionResult r0 = actionet::reduceKernel_Operator(memory, kK, alg, 0, 0, false);
+        const KernelReductionResult r1 = actionet::reduceKernel_Operator(storage, kK, alg, 0, 0, false);
+        report(same_bits(r0, r1), "kernel with side products has the bits of the separate products" + name);
+        report(storage.passes() == memory.passes() - 1 && memory.forward_widths.front() == 2,
+               "kernel with side products makes one pass fewer" + name,
+               std::to_string(storage.passes()) + " against " + std::to_string(memory.passes()));
+        if (alg == actionet::ALG_HALKO) {
+            // 150 cells and 60 genes: the sketch A * Omega of 16 columns, first by itself and
+            // then with [a1, 1].
+            report(memory.passes() == 14 && storage.passes() == 13 && storage.forward_widths.front() == 18 &&
+                       memory.forward_widths[1] == 16,
+                   "Halko kernel: 14 passes with separate setup products, 13 with side products");
+        }
+
+        memory.reset();
+        storage.reset();
+        const KernelReductionResult b0 = actionet::orthogonalize(memory, r0, Z, alg);
+        const KernelReductionResult b1 = actionet::orthogonalize(storage, r1, Z, alg);
+        report(same_bits(b0, b1) && storage.passes() == memory.passes() - 1,
+               "batch correction with side products: same bits, one pass fewer" + name,
+               std::to_string(storage.passes()) + " against " + std::to_string(memory.passes()));
+        // Three new directions and the history check ride along.
+        report(memory.forward_widths.front() == 4 && (alg != actionet::ALG_HALKO || storage.forward_widths.front() == 20),
+               "batch correction: S [Z, C w] has 4 columns" + name);
+
+        memory.reset();
+        storage.reset();
+        const KernelReductionResult c0 = actionet::orthogonalize(memory, b0, d.basal, alg);
+        const KernelReductionResult c1 = actionet::orthogonalize(storage, b1, d.basal, alg);
+        report(same_bits(c0, c1) && storage.passes() == memory.passes() - 1,
+               "basal correction on top with side products: same bits, one pass fewer" + name);
+
+        // A rank-0 correction has no solve: the check is a product of its own, as before.
+        memory.reset();
+        storage.reset();
+        const KernelReductionResult again0 = actionet::orthogonalize(memory, b0, Z, alg);
+        const KernelReductionResult again1 = actionet::orthogonalize(storage, b1, Z, alg);
+        report(same_bits(again0, again1) && storage.passes() == 1 && memory.passes() == 1,
+               "rank-0 correction: one product for the history check on both operators" + name);
+
+        // A reduction without a history (the plain SVD): nothing to check, S Z rides alone.
+        KernelReductionResult bare;
+        {
+            const actionet::SVDResult svd = actionet::svdLanczos(actionet::SparseMatrixOperator(d.sparse), kK, 1000, 0, false);
+            bare.S_r = svd.U * arma::diagmat(svd.sigma);
+            bare.sigma = svd.sigma;
+            bare.U = svd.V;
+        }
+        memory.reset();
+        storage.reset();
+        const KernelReductionResult n0 = actionet::orthogonalize(memory, bare, d.basal, alg);
+        const KernelReductionResult n1 = actionet::orthogonalize(storage, bare, d.basal, alg);
+        report(same_bits(n0, n1) && storage.passes() == memory.passes() - 1 && n1.A.n_cols == 1,
+               "correction of a reduction without history with side products: same bits" + name);
+
+        // The history check now runs inside the solve, after its first forward product, with
+        // the same exception and message.
+        const arma::sp_mat log_data(arma::mat(arma::log1p(d.dense)));
+        const ProbeOperator other_memory(log_data, false, false);
+        const ProbeOperator other_storage(log_data, false, true);
+        const arma::mat Z_other = directions(actionet::SparseMatrixOperator(log_data), d.design);
+        std::string what_memory, what_storage;
+        try {
+            actionet::orthogonalize(other_memory, r0, Z_other, alg);
+        } catch (const std::invalid_argument& e) {
+            what_memory = e.what();
+        }
+        try {
+            actionet::orthogonalize(other_storage, r0, Z_other, alg);
+        } catch (const std::invalid_argument& e) {
+            what_storage = e.what();
+        }
+        report(!what_memory.empty() && what_memory == what_storage &&
+                   what_memory.find("does not match this matrix") != std::string::npos,
+               "a mismatched history throws the same error from inside the solve" + name, what_storage);
+        report(other_memory.passes() == 1 && other_storage.forward == 1 && other_storage.forward_widths.front() > 4,
+               "the mismatch is found in the first forward product of the solve" + name,
+               std::to_string(other_storage.passes()) + " passes");
+    }
+
+    // A fused normal product: one pass for the gene means, then iters + 1 for the solve.
+    const ProbeOperator separate(d.sparse, false, true);
+    const ProbeOperator fused(d.sparse, true, true);
+    const int halko = actionet::ALG_HALKO;
+    const KernelReductionResult r_separate = actionet::reduceKernel_Operator(separate, kK, halko, 0, 0, false);
+    const KernelReductionResult r_fused = actionet::reduceKernel_Operator(fused, kK, halko, 0, 0, false);
+    Widths expected(6, 16);
+    expected[0] = 18;
+    report(fused.passes() == 7 && fused.transpose == 1 && fused.normal == 6 && fused.normal_widths == expected,
+           "fused Halko kernel: 7 passes, the first fused one with the two side columns",
+           std::to_string(fused.passes()) + " passes");
+    report(same_bits(r_fused.A, r_separate.A) && same_bits(r_fused.B, r_separate.B),
+           "fused Halko kernel: the centering terms have the bits of the separate products");
+    // 150 cells and 60 genes: both variants sketch the genes, so they agree up to rounding.
+    check_small(max_abs(r_fused.sigma / r_separate.sigma - 1.0), 1e-12, "fused Halko kernel sigma equals unfused (cells >= genes)");
+    check_small(max_abs(d.sparse * actionet::historyFilter(r_fused.A) - r_fused.B), 1e-10, "fused kernel: B = S * historyFilter(A)");
+
+    separate.reset();
+    fused.reset();
+    const KernelReductionResult b_separate = actionet::orthogonalize(separate, r_separate, Z, halko);
+    const KernelReductionResult b_fused = actionet::orthogonalize(fused, r_separate, Z, halko);
+    expected[0] = 20;
+    report(separate.passes() == 12 && fused.passes() == 6 && fused.normal_widths == expected,
+           "fused Halko correction: iters + 1 passes (12 unfused), the first one with S [Z, C w]",
+           std::to_string(fused.passes()) + " and " + std::to_string(separate.passes()) + " passes");
+    report(same_bits(b_fused.A, b_separate.A) && same_bits(b_fused.B, b_separate.B),
+           "fused Halko correction: the history has the bits of the separate products");
+    check_small(max_abs(b_fused.sigma / b_separate.sigma - 1.0), 1e-12, "fused Halko correction sigma equals unfused (cells >= genes)");
+
+    const arma::sp_mat log_data(arma::mat(arma::log1p(d.dense)));
+    const ProbeOperator other(log_data, true, true);
+    check_throws([&] { actionet::orthogonalize(other, r_separate, directions(actionet::SparseMatrixOperator(log_data), d.design), halko); },
+                 "fused correction of another matrix throws");
+    report(other.normal == 1 && other.passes() == 1, "fused correction: the mismatch is found after the first pass");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -398,6 +538,7 @@ int main() {
     test_field_entry_points(d, d.sparse, "sparse");
     test_operator_policy_determinism(d);
     test_tolerance(d);
+    test_side_products(d);
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

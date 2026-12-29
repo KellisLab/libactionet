@@ -322,12 +322,13 @@ void require_same(const Results& a, const Results& b, const std::string& what) {
 }
 
 Sparse open(const std::string& path, const char* group, arma::uword chunk, std::size_t budget, bool transform = false,
-            int n_threads = 2) {
+            int n_threads = 2, bool fuse_normal = actionet::backed::kFuseNormalDefault) {
     std::vector<double> scale;
     if (transform) {
         for (std::size_t r = 0; r < kRows; ++r) scale.push_back(0.5 + 0.125 * static_cast<double>(r % 7));
     }
-    return Sparse(path, group, chunk, scale, transform, transform ? 1.4426950408889634 : 1.0, 0, 0.5, n_threads, budget);
+    return Sparse(path, group, chunk, scale, transform, transform ? 1.4426950408889634 : 1.0, 0, 0.5, n_threads, budget,
+                  fuse_normal);
 }
 
 std::string label(const char* group, arma::uword chunk, bool transform = false) {
@@ -809,6 +810,96 @@ void check_allocation_failure(const std::string& path) {
     }
 }
 
+// ---- the fused normal product -----------------------------------------------------------
+
+// normal_matmat of a CSR file with fuse_normal is one pass over the blocks and has the bits
+// of matmat followed by rmatmat, streamed or from the store; a CSC file, and any file
+// without the option, make the two passes.  normal_matmat_is_fused() follows the format
+// and the option, not the store.
+void check_fused_normal(const std::string& path) {
+    arma::mat P(kCols, 3);
+    for (arma::uword i = 0; i < P.n_elem; ++i) {
+        P(i) = std::sin(0.37 * static_cast<double>(i + 1)) + 0.01 * static_cast<double>(i % 5);
+    }
+    const arma::mat p1 = P.col(0);
+    for (const Matrix& m : kMatrices) {
+        for (const arma::uword chunk : kChunks) {
+            for (const bool transform : {false, true}) {
+                arma::mat first_Y, first_Z;
+                for (const std::size_t budget : {std::size_t{0}, kKeep}) {
+                    for (const bool fuse : {true, false}) {
+                        const std::string what = label(m.group, chunk, transform) + (budget > 0 ? ", store" : ", streamed") +
+                                                 (fuse ? ", fuse_normal" : ", no fuse_normal");
+                        const Sparse op = open(path, m.group, chunk, budget, transform, 2, fuse);
+                        const bool fused = fuse && op.isCSR();
+                        require(op.normal_matmat_is_fused() == fused && op.fuseNormal() == fuse &&
+                                    op.reads_storage_per_pass() && op.residentCapable() == (budget > 0),
+                                what + ": the flags of the operator");
+
+                        arma::mat Y, Z, Y_two, Z_two;
+                        op.resetBlockProfile();
+                        op.normal_matmat(P, Y, Z);
+                        const std::uint64_t loaded = op.blockProfile().blocks_loaded;
+                        op.matmat(P, Y_two);
+                        op.rmatmat(Y_two, Z_two);
+                        require(same_bits(Y, Y_two) && same_bits(Z, Z_two),
+                                what + ": normal_matmat differs from matmat then rmatmat");
+                        // Every block once when fused, twice otherwise.
+                        require(loaded == (fused ? 1 : 2) * op.blocks().size(), what + ": passes of the normal product");
+                        require(op.normal_matmat_is_fused() == fused, what + ": the flag changed with the store");
+                        if (first_Y.is_empty()) {
+                            first_Y = Y;
+                            first_Z = Z;
+                        }
+                        require(same_bits(Y, first_Y) && same_bits(Z, first_Z),
+                                what + ": the normal product depends on the store or the option");
+
+                        // An output that is the input, for a block of columns and for one column
+                        // (which the kernels read in place).
+                        const arma::mat& block = P;
+                        for (const arma::mat* input : {&block, &p1}) {
+                            arma::mat want_Y, want_Z;
+                            op.matmat(*input, want_Y);
+                            op.rmatmat(want_Y, want_Z);
+                            arma::mat in_place = *input, other;
+                            op.normal_matmat(in_place, in_place, other);
+                            require(same_bits(in_place, want_Y) && same_bits(other, want_Z), what + ": Y is P");
+                            in_place = *input;
+                            op.normal_matmat(in_place, other, in_place);
+                            require(same_bits(other, want_Y) && same_bits(in_place, want_Z), what + ": Z is P");
+                        }
+
+                        op.normal_matmat(arma::mat(kCols, 0), Y, Z);
+                        require(Y.n_rows == kRows && Y.n_cols == 0 && Z.n_rows == kCols && Z.n_cols == 0,
+                                what + ": a product without columns");
+                    }
+                }
+            }
+        }
+    }
+
+    Sparse closed = open(path, "/csr", 5, 0, false, 2, true);
+    closed.close();
+    expect_closed("normal_matmat", [&] {
+        arma::mat Y, Z;
+        closed.normal_matmat(P, Y, Z);
+    });
+    require(closed.normal_matmat_is_fused(), "a closed CSR operator keeps normal_matmat_is_fused()");
+
+    // createBackedOperator passes the option on; a dense matrix ignores it.
+    const auto make = [&](const char* group, bool fuse) {
+        return actionet::createBackedOperator(path, group, 5, {}, false, 1.0, 0, 0.5, 1, 0, fuse);
+    };
+    require(make("/csr", true)->normal_matmat_is_fused() && !make("/csr", false)->normal_matmat_is_fused() &&
+                !make("/csc", true)->normal_matmat_is_fused() && make("/csc", true)->reads_storage_per_pass(),
+            "createBackedOperator: fuse_normal of a sparse matrix");
+    require(!make("/dense", true)->normal_matmat_is_fused() && !make("/dense", true)->reads_storage_per_pass(),
+            "createBackedOperator: a dense matrix has no fused pass");
+    require(actionet::createBackedOperator(path, "/csr", 5)->normal_matmat_is_fused() ==
+                actionet::backed::kFuseNormalDefault,
+            "createBackedOperator: the default of fuse_normal");
+}
+
 } // namespace
 
 int main() {
@@ -823,6 +914,7 @@ int main() {
     check_pattern_then_values(path);
     check_partial_store(path);
     check_close_and_move(path);
+    check_fused_normal(path);
     check_allocation_failure(path);
 
     require(H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL) == 0, "identifiers are open at the end");

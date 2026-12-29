@@ -193,6 +193,50 @@ What is kept, and when:
 The dense operator has no resident mode yet: `createBackedOperator` accepts
 the budget for a dense matrix and ignores it.
 
+## Fused normal product and side products
+
+`MatrixOperator::normal_matmat(P, Y, Z)` computes `Y = S P` and `Z = S' Y`.
+The default makes the two products, which are two passes over a backed file.
+
+- **One pass for CSR files.** With `fuse_normal` (the last parameter of the
+  constructor and of `createBackedOperator`;
+  `_core.create_backed_operator(..., fuse_normal=...)`; default
+  `backed::kFuseNormalDefault`, which is `false`), `BackedSparseMatrixOperator`
+  on a CSR file overrides `normal_matmat`: per block of rows it computes the
+  block's rows of `Y` (the same-format kernel call of `matmat`, written by
+  row) and at once adds `S_blk' Y_blk` to `Z` (the cross-format call of
+  `rmatmat`). These are the kernel calls of the two products on the same
+  blocks in the same order, so `Y` and `Z` have the bits of `matmat(P, Y)`
+  followed by `rmatmat(Y, Z)`, for every block size and thread count and with
+  or without a resident store. `Y` and `Z` may be `P`.
+- **Not for CSC files.** Their blocks are columns, and a row of `Y` is
+  complete only after the last block. They keep the default, as does every
+  operator without the option, and the dense operator.
+- **`normal_matmat_is_fused()`** (virtual of `MatrixOperator`, `false` by
+  default; the `normal_matmat_is_fused` property in Python) says whether the
+  product is one pass. For the sparse operator it is `fuse_normal && isCSR()`:
+  the storage format and the option, never the resident store or its budget.
+  `RightFilteredOperator` and `SideProductOperator` forward it.
+- **Halko follows it.** `svdHalko(const MatrixOperator&, ...)` sets
+  `HalkoOptions::fused_power` from it: `iters + 1` passes instead of
+  `2 * (iters + 1)`. The fused variant always sketches the columns, so its
+  results equal the unfused ones up to rounding for rows >= columns and are
+  another approximation of the same accuracy in the singular values for rows
+  < columns (`decomposition/svd_halko.hpp`). Lanczos orthonormalizes between
+  the two products and cannot fuse.
+- **Side products.** `reads_storage_per_pass()` (virtual, `false` by default,
+  `true` for the sparse operator) tells `reduceKernel_Operator` and
+  `orthogonalize` that a product is a pass over a file. They then wrap the
+  operator in a `SideProductOperator`
+  (`decomposition/side_product_operator.hpp`), which appends their setup
+  columns to the first forward product of the solve: `[a1, 1]` for the kernel,
+  `[Z, C w]` for a correction. The sparse kernels compute every column of a
+  block on its own, so the results are bitwise those of a separate product,
+  with one pass fewer, for both solvers and independently of `fuse_normal`.
+  The history check of a correction runs when that first product returns.
+  Operators that multiply in BLAS (`products_use_blas()`) keep the separate
+  product.
+
 ## Why default fraction is 0.5
 
 A coarse sweep on

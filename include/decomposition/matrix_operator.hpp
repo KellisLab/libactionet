@@ -90,11 +90,32 @@ namespace actionet {
         /// @brief Compute Y = A * P and Z = A' * Y.
         ///
         /// The default calls matmat then rmatmat. Backed operators can override
-        /// it with one fused pass over the data.
+        /// it with one fused pass over the data; an override must return the
+        /// bits of the two calls.
         virtual void normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const {
             matmat(P, Y);
             rmatmat(Y, Z);
         }
+
+        /// @brief Whether normal_matmat is a single pass over the data.
+        ///
+        /// False for the default, which makes two.  svdHalko runs its fused variant on an
+        /// operator that reports true (halko_driver.hpp, HalkoOptions::fused_power), and
+        /// that variant gives other results than the separate products where the matrix
+        /// has fewer rows than columns.  An operator therefore decides this from what it
+        /// is (its storage format), never from what it holds in memory at the moment.
+        /// Wrappers forward it.
+        virtual bool normal_matmat_is_fused() const { return false; }
+
+        /// @brief Whether every product is a pass over storage outside memory.
+        ///
+        /// True for operators that read a file per product.  A caller that needs S R
+        /// next to a solve then saves a pass by multiplying R along with the first block
+        /// of the solve (side_product_operator.hpp).  It may do so only if the columns of
+        /// a product do not depend on the other columns of the block, bit for bit, which
+        /// holds for the sparse kernels and not for BLAS: check products_use_blas() too.
+        /// Wrappers forward it.
+        virtual bool reads_storage_per_pass() const { return false; }
 
         /// @brief Whether products run in BLAS, on its threads, rather than on the OpenMP team.
         ///

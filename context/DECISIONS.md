@@ -206,7 +206,7 @@ This document records **deliberate architectural and operational decisions** for
 
 **Decision:**
 
-- `halko(be, opt)` (`decomposition/halko_driver.hpp`) is the only Halko implementation, and `lanczos(be, opt)` (`decomposition/lanczos_driver.hpp`, PI) is the only Lanczos implementation. Both work on the shared `CpuOperatorBackend` (`decomposition/svd_backend.hpp`), which wraps any `MatrixOperator`. `fused_power` uses `normal_matmat` and is off by default.
+- `halko(be, opt)` (`decomposition/halko_driver.hpp`) is the only Halko implementation, and `lanczos(be, opt)` (`decomposition/lanczos_driver.hpp`, PI) is the only Lanczos implementation. Both work on the shared `CpuOperatorBackend` (`decomposition/svd_backend.hpp`), which wraps any `MatrixOperator`. `fused_power` uses `normal_matmat`; it is off in `HalkoOptions`, and `svdHalko` sets it from `MatrixOperator::normal_matmat_is_fused()` (P8, "Fused normal product and side products").
 - `RightFilteredOperator` applies `S (I + C A')` for any `MatrixOperator`. `historyFilter(A)` gives the `C` with `B = S C` for a reduction history.
 - `reduceKernel_Operator` and `orthogonalize` solve for the truncated SVD of `S + B A'`. `orthogonalize` takes `(svd_alg, max_it, seed)`, returns diagnostics, and throws `std::invalid_argument` when the stored history does not match `S`. (Until 2026-12-27 it was three functions; see "One orthogonalize function" below.)
 - `reduceKernelFromSVD_Operator` and the field-returning functions (`reduceKernel<T>`, `orthogonalizeBatchEffect<T>`, `orthogonalizeBatchEffect_sparse_labels`, `orthogonalizeBasal<T>`) keep the `perturbedSVD` update.
@@ -923,6 +923,70 @@ section per block, the block in the buffers, closed operators), `tests/test_bloc
 section, the bits of streaming, pattern before values, partial stores after an exception, a cancellation and a
 failing block, close and moves, every aligned allocation of a filling pass failing in turn);
 `docs/backed_io_chunking_api.md` ("Resident mode").
+
+### Fused normal product and side products
+
+**Decision:**
+
+- **Two virtuals of `MatrixOperator`,** both `false` by default and forwarded by `RightFilteredOperator` and
+  `SideProductOperator`:
+  - `virtual bool normal_matmat_is_fused() const`: `normal_matmat` is a single pass over the data. An operator
+    decides it from what it is (its storage format and options), never from what it holds in memory, because
+    `svdHalko` chooses its variant by it.
+  - `virtual bool reads_storage_per_pass() const`: every product is a pass over storage outside memory. Together
+    with `!products_use_blas()` it tells a caller that products may be merged into one block.
+- **`BackedSparseMatrixOperator::normal_matmat`** is one pass for a CSR file with `fuse_normal`. Per block it
+  makes the two kernel calls that `matmat` and `rmatmat` make on that block: `spmm_block` in the same format,
+  which writes the block's rows of `Y` by row (`BlockOutput{rows, k, 1}`), and `spmm_block` across formats,
+  which reads those rows and adds `S_blk' Y_blk` to an output stored by row. Both outputs are transposed once at
+  the end. `Y` and `Z` have the bits of `matmat(P, Y)` followed by `rmatmat(Y, Z)`, for every block size, thread
+  count and transform and with or without a resident store; `Y` and `Z` may be `P`. A CSC file (a row of `Y` is
+  complete only after its last block of columns) and an operator without the option use the default of the base
+  class. `normal_matmat_is_fused()` is `fuse_normal && isCSR()`, also after `close()`;
+  `reads_storage_per_pass()` is `true`.
+- **`fuse_normal`** is the last parameter of the constructor and of `createBackedOperator`. Its default is
+  `backed::kFuseNormalDefault` (`io/backed_h5ad/backed_options.hpp`), which is `false`. The dense operator
+  ignores it and reports `false` for both virtuals.
+- **`svdHalko(const MatrixOperator&, ...)`** sets `HalkoOptions::fused_power` from
+  `A.normal_matmat_is_fused()`: `iters + 1` normal products instead of `2 * (iters + 1)` products. In-memory
+  operators report `false`, so the `arma::mat` and `arma::sp_mat` overloads do what they did. The fused variant
+  sketches `A * Omega` for every shape, the other one the smaller side; `n_matvec` counts the same products.
+- **`SideProductOperator`** (`decomposition/side_product_operator.hpp`) wraps an operator `S` and side columns
+  `R` (n x s):
+  - the first `matmat(X, Y)` computes `S [X, R]` in one call of `S`, returns the first columns and keeps `S R`;
+  - the first `normal_matmat(P, Y, Z)`, if it comes first, does the same with `[P, R]`: one
+    `S.normal_matmat([P, R])` whose `Z` loses the side columns when `S` is fused, else the wrapper's `matmat`
+    followed by `S.rmatmat(Y, Z)`;
+  - later calls, `rmatmat` and `rmatmat_indicator` are the calls of `S`;
+  - `side()` returns `S R` and computes it if no forward product was made; `take_side()` moves it out;
+  - an optional callback gets `S R` once, right after the product that made it. It may throw, and `side()` stays
+    valid.
+- **`reduceKernel_Operator` and `orthogonalize` use it** when `S.reads_storage_per_pass() &&
+  !S.products_use_blas()`. The kernel makes one pass for the gene means and then solves with `R = [a1, 1]`; a
+  correction solves with `R = [Z, C_prior w]` and checks the stored history in the callback, which throws the
+  same `std::invalid_argument` as before, now from inside the solve. If the solve throws, `orthogonalize` ends
+  its progress line first. For every other operator both functions make the separate product and the same calls
+  as before. `reduceKernelFromSVD_Operator` and a correction of rank 0 make no solve and are unchanged.
+
+**Rationale:** a pass over a streamed file is limited by its serial read, and a solve makes 12 to 70 of them.
+The sparse kernels accumulate every output element on its own, so a column has the same bits whatever the width
+of the block: a setup product can ride on the first product of the solve, and the two products of a normal
+product can share a block while it is decoded. BLAS gives no such promise, hence the two conditions. The default
+of `fuse_normal` is `false` because the evidence gate of P8.10 did not pass as written: with fewer rows than
+columns the fused variant is another approximation (as accurate in the singular values, less accurate on the row
+side and more on the column side of the vectors). Measurements and the gate are in
+`../../../context/DECISIONS.md`, "Side products ride on the solve; the fused Halko pass is an option".
+
+**Effect:** T0 at the default: every result is bitwise unchanged, and a kernel reduction and a correction on a
+backed sparse operator read the file once less (Halko: 13 passes instead of 14). With `fuse_normal`, Halko on a
+backed CSR file changes (T3): 6 passes for a solve, 7 for a kernel reduction. R is not affected: it builds
+without HDF5, in-memory operators make the same calls, and the field-returning functions are unchanged.
+
+**Related:** `tests/test_decomp_utils.cpp` (`SideProductOperator`; `svdHalko` follows the operator, also through
+the wrappers), `tests/test_kernel_correction.cpp` (kernel and corrections with side products: same bits, pass
+counts, the history check from inside the solve), `tests/test_backed_resident.cpp` (the fused product of the
+backed operator), `tests/probe_operator.hpp`; `docs/backed_io_chunking_api.md` ("Fused normal product and side
+products").
 
 ---
 

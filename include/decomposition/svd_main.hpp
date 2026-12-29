@@ -105,9 +105,10 @@ namespace actionet {
     ///
     /// @note Default is @c ALG_HALKO — this differs from the in-memory
     /// @c runSVD default (@c ALG_LANCZOS).  Halko is preferred for backed
-    /// operators because its matvec count is fixed at @c 2*(iters+1) passes,
-    /// giving a predictable NNZ-proportional I/O cost model.  See
-    /// @c context/DECISIONS.md.
+    /// operators because its number of passes is fixed: @c 2*(iters+1)
+    /// products, or @c iters+1 normal products on an operator that reports
+    /// @c normal_matmat_is_fused() (svd_halko.hpp), giving a predictable
+    /// NNZ-proportional I/O cost model.  See @c context/DECISIONS.md.
     ///
     /// @param op        Matrix operator representing an m × n matrix.
     /// @param k         Number of singular vectors/values to compute, at least 1; clamped to what

@@ -43,6 +43,13 @@ namespace actionet {
     /// budget of @c createBackedOperator applies to sparse matrices only and
     /// is ignored for a dense one.
     ///
+    /// @par No fused normal product, no side products
+    /// @c normal_matmat is the default of @c MatrixOperator (two passes),
+    /// @c normal_matmat_is_fused() and @c reads_storage_per_pass() are false,
+    /// and the @c fuse_normal option of @c createBackedOperator is ignored:
+    /// Halko makes @c 2 * (iters + 1) passes over a dense file, and kernel
+    /// reductions and corrections make their setup products separately.
+    ///
     /// @par Lifetime
     /// The operator opens the file once and keeps it and the dataset open
     /// until @c close() or destruction.  The identifiers belong to a private
@@ -169,7 +176,7 @@ namespace actionet {
         // the file is opened once.
         friend std::shared_ptr<MatrixOperator> createBackedOperator(
             const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
-            double, int, size_t);
+            double, int, size_t, bool);
         BackedDenseMatrixOperator(std::unique_ptr<detail::h5::DenseSlabReader> reader,
                                   const std::string& file_path,
                                   const std::string& group_path,
