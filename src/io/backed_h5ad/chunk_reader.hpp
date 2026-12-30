@@ -109,7 +109,7 @@ namespace actionet::detail::h5 {
         H5D_layout_t data_layout() const { return data_layout_; }
         hsize_t data_io_block_elements() const { return data_io_block_elements_; }
 
-        // -- Converting reads (what the operators use today) -------------
+        // -- Converting reads --------------------------------------------
 
         /// ``data[start, start + count)`` as double; ``values`` is resized.
         void read_data_double(unsigned long long start, unsigned long long count,
@@ -150,10 +150,10 @@ namespace actionet::detail::h5 {
                                void* indices_destination) const;
 
         /// The read of one block (block_decode.hpp), in one guarded section:
-        /// ``indices[start, start + count)`` in ``indices_type()`` and,
-        /// unless ``data_destination`` is null, the same range of ``data``,
-        /// in ``data_type()`` or, with ``data_as_double``, converted by HDF5
-        /// to double. No HDF5 call for ``count == 0``. Uses no OpenMP, so it
+        /// ``indices[start, start + count)`` in ``indices_type()`` and the
+        /// same range of ``data``, in ``data_type()`` or, with
+        /// ``data_as_double``, converted by HDF5 to double. A null
+        /// destination leaves that dataset out. No HDF5 call for ``count == 0``. Uses no OpenMP, so it
         /// can run on a thread of its own.
         void read_block(unsigned long long start, unsigned long long count, void* indices_destination,
                         void* data_destination, bool data_as_double) const;

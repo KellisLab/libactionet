@@ -181,10 +181,11 @@ What is kept, and when:
   and the operator streams from then on. The block that was being loaded is
   read through the streaming buffers, so the running pass sees every block
   once.
-- Requests that are not planned blocks read the file as without a store: the
-  single slices of column takes (every column of a CSC take, and the rows of a
-  dense CSR take of at most 4,096 rows of a file that is not canonical), and
-  the index scan of dense CSR takes.
+- Column takes of a CSR file use the kept blocks. Where a block is not kept, the
+  sparse take of all rows (or of more than 4,096) reads it whole and keeps it;
+  the other takes read what they need from the file and keep nothing.
+- Requests that are not planned blocks (every column of a CSC take) read the
+  file as without a store.
 - `close()` frees the store. A moved-from operator has none.
 - Buffers of 4 MiB or more are marked for transparent huge pages on Linux
   (`madvise(MADV_HUGEPAGE)`): a store is all new memory, and reading into
@@ -193,6 +194,34 @@ What is kept, and when:
 The dense operator has no resident mode: `createBackedOperator` accepts the
 budget for a dense matrix and ignores it, as it does `fuse_normal` and
 `prefetch`. This is a known limitation, not work in progress.
+
+## Column takes
+
+`takeColumnsDense` and `takeColumnsSparse` go over a CSR file in the same three
+steps per block, or per distinct row when at most 4,096 rows are selected:
+
+1. **Scan.** Only `indices` are read, at the width of the file, and searched for
+   the selected columns on the operator's team.
+2. **Read.** The values of the entries found. By HDF5 point selection when they
+   lie in few read units of `data`, else with one read of the block's values, at
+   the width of the file. Nothing is read when no entry was found.
+3. **Scatter.** The transformed values go to every output position that asked
+   for them (repeated rows and columns included), dense or sparse.
+
+A read unit is an HDF5 chunk, or 4 KiB of a contiguous dataset. Points are used
+
+- for at most 5% of the read units, whatever the layout; and
+- for at most 50% of the chunks when a chunk is not larger than 1 MiB (HDF5's
+  default chunk cache) and there is at most one point per 256 values. HDF5 then
+  reads whole chunks in either case, so points only leave chunks out.
+
+A block that is already in memory (the block buffers, the resident store) is
+scanned there. A block with a scanned row that is not canonical is decoded, and
+the take is made from the decoded block. Rows that are not selected are not
+checked: a take does not report an invalid index in them.
+
+A CSC file is read column by column, each requested column once for sparse
+output.
 
 ## Prefetch
 

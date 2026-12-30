@@ -581,6 +581,11 @@ void check_readers(const std::string& path) {
                      [&] { large.matmat(arma::ones<arma::mat>(kCols, 1), y); });
         expect_throw("index out of range, column take", "Sparse column index is negative or exceeds matrix shape",
                      [&] { large.takeColumnsDense(arma::uvec{0, 1}); });
+        // The sparse take reports it as the products do.
+        expect_throw("negative index, sparse column take", "Sparse indices contain a negative value",
+                     [&] { op.takeColumnsSparse(arma::uvec{0, 1}); });
+        expect_throw("index out of range, sparse column take", "Sparse index exceeds minor-axis bounds",
+                     [&] { large.takeColumnsSparse(arma::uvec{0, 1}); });
     }
     {
         const auto negative = actionet::h5ad::validate_matrix(path, "/negative_index",

@@ -150,7 +150,9 @@ namespace actionet::detail::h5 {
                 read_data_native(start, count, data_destination);
             }
         }
-        read_indices_native(start, count, indices_destination);
+        if (indices_destination != nullptr) {
+            read_indices_native(start, count, indices_destination);
+        }
     }
 
     // ---- DenseSlabReader ------------------------------------------------

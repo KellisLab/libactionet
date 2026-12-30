@@ -825,7 +825,7 @@ throwing constructor, one open per operator, moved-from and closed operators, th
     65,536 with a conversion or row scaling, 10,923 with `log1p`;
   - the kernels, with `block_execution_policy()`: the operator's policy with a parallel threshold of 131,072
     multiply-adds per block instead of 32,768 (GNU OpenMP only; results do not depend on it);
-  - the index scan of `take_columns_dense_csr_`, below or above 32,768 entries (it was capped at 8 threads);
+  - the index scan of CSR column takes (`scan_rows_`), below or above 32,768 entries (it was capped at 8 threads);
   - `pack_rows` and the final transposes (`core/views_arma.hpp`).
 
   LLVM and Intel OpenMP size these teams by the work. The dense operator is unchanged: its products run in BLAS
@@ -887,9 +887,8 @@ section per block, the block in the buffers, closed operators), `tests/test_bloc
   resident-capable state for the rest of the operator's life, and loads the same block through the streaming
   buffers. The block had not reached its consumer, so the pass sees every block once.
 - **Requests that are not planned blocks** go through the streaming buffers, which next to a store grow with the
-  requests instead of being sized for the largest block: every column of a CSC take, and the rows of a dense CSR
-  take with at most 4,096 rows of a file that is not canonical. The index scan of dense CSR takes reads the file
-  on its own, as before. Serving these from the store belongs to the column-take work (P8.12).
+  requests instead of being sized for the largest block: every column of a CSC
+  take, and the steps of a CSR take whose block is not kept ("Column takes scan, read and scatter").
 - **Lifetime.** `close()` frees the store. `residentCapable()` is false and `residentBytes()` is 0 for a closed or
   moved-from operator; `residentDecodedBytes()` stays. A move takes the store along.
 - **Profile.** `BlockProfile` gained `blocks_from_store` and the state of the store (`resident_capable`,
@@ -1047,6 +1046,32 @@ next block ahead".
 **Related:** `tests/test_read_ahead.cpp` (the hand-over; also under ThreadSanitizer), `tests/test_backed_resident.cpp`
 (every check of the store runs with and without prefetch; the plan and the team); `docs/backed_io_chunking_api.md`
 ("Prefetch").
+
+### Column takes scan, read and scatter
+
+**Decision (2026-12-30):**
+
+- **One path for both outputs.** `takeColumnsDense` and `takeColumnsSparse` of a CSR file share `take_columns_csr_`. It
+  goes over the planned blocks, or over the distinct selected rows when at most 4,096 rows are selected. Each step
+  is a scan of `indices` (`scan_rows_`), a read of the values found (`read_take_values_`) and a scatter, which is the
+  only part that differs between dense and sparse output. The sparse take used to decode every block with its values.
+- **Buffers.** The reads use the raw buffers of the block source, at the widths of the file. Values are converted to
+  double and transformed for the selected entries only, on the team when there are many.
+- **Blocks in memory** (the block buffers, the resident store) are scanned there. The sparse take of all or of more
+  than 4,096 rows still fills a resident store; other takes keep nothing.
+- **Fallback to the decode** for a step with a row that is not canonical. For sparse output also for an invalid
+  index, so its error messages are those of the products; the dense take keeps its own message.
+- **Point reads** for at most 5% of the read units of `data`, as before; and, new, for at most 50% of the chunks when a
+  chunk is at most 1 MiB and there is at most one point per 256 values of the block.
+- **Sparse results** are written straight into CSC arrays by a counting sort (`SparseEntries`).
+
+**Rationale, measurements, known edges:** `../../../context/DECISIONS.md`, "Column takes read the indices, then only the
+values they need".
+
+**Effect:** T0. R is not affected (it builds without HDF5).
+
+**Related:** `tests/test_backed_h5_layer.cpp`, `tests/test_backed_resident.cpp`; `docs/backed_io_chunking_api.md` ("Column
+takes").
 
 ---
 

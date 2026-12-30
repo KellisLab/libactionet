@@ -104,9 +104,12 @@ namespace actionet {
     ///     store is freed and the operator streams from then on; the block
     ///     that was being loaded is read through the streaming buffers, so
     ///     the running pass goes on and sees every block once.
-    ///   - Requests that are not planned blocks (the single slices of column
-    ///     takes) and the index scan of dense column takes of CSR files read
-    ///     the file as without the store.
+    ///   - A column take of a CSR file uses the blocks that are kept.  For
+    ///     blocks that are not, the sparse take of all rows (or of more than
+    ///     4096) reads and keeps them; every other take reads what it needs
+    ///     from the file and keeps nothing ("Column takes").
+    ///   - Requests that are not planned blocks (every column of a CSC take)
+    ///     read the file as without the store.
     ///   - @c close() frees the store.
     ///   - Outside the count of @c residentBytes(), a kept block costs about
     ///     0.3 kB (its object and three allocations), which matters only for
@@ -185,6 +188,23 @@ namespace actionet {
     /// before the lazy transform (@c log1p(a + b)), which is what the
     /// in-memory path gives for the same matrix.  @c rowStats then counts a
     /// duplicated entry once.
+    ///
+    /// @par Column takes
+    /// @c takeColumnsDense and @c takeColumnsSparse read a CSR file the same
+    /// way, block by block (with at most 4096 selected rows: row by row, each
+    /// distinct row once):
+    ///   -# scan: @c indices alone are read, checked, and searched for the
+    ///      selected columns, on the operator's team;
+    ///   -# read: the values of the entries found, by HDF5 point selection if
+    ///      they lie in few read units of @c data, else with one read of the
+    ///      block's values; nothing if no entry was found;
+    ///   -# scatter: each value, transformed, to every output position that
+    ///      asked for it, in the dense or the sparse result.
+    /// The reads use the block buffers.  A block that is in memory (in the
+    /// buffers or in the resident store) is scanned there and not read.  A
+    /// block with a scanned row that is not canonical is decoded instead.
+    /// Only the selected rows are checked for invalid indices.  A CSC file is
+    /// read column by column: only the selected ones.
     ///
     /// @par Interrupts
     /// Every pass over the blocks calls @c cancellation_point() once per
@@ -417,8 +437,9 @@ namespace actionet {
                             backed::BlockContent content = backed::BlockContent::Values) const;
 
         /// @brief Accumulated cost of the block source, for measurements and
-        /// tests.  Column takes of a CSR file that scan @c indices on their
-        /// own are not counted.
+        /// tests.  A step of a CSR column take (a block, or a single row)
+        /// counts as a block that is read, and @c nnz_read counts its scanned
+        /// indices; @c bytes_read adds the values it read, all or by points.
         struct BlockProfile {
             /// Blocks handed to a consumer.
             std::uint64_t blocks_loaded = 0;
@@ -473,7 +494,8 @@ namespace actionet {
 
         /// @brief Extract selected columns as a sparse matrix.
         ///
-        /// Same semantics as takeColumnsDense but returns CSC sparse output.
+        /// Same semantics as takeColumnsDense but returns CSC sparse output:
+        /// rows sorted within each column, values that are zero left out.
         arma::sp_mat takeColumnsSparse(const arma::uvec& col_indices,
                                        const arma::uvec& row_indices = {}) const;
 
@@ -576,9 +598,29 @@ namespace actionet {
             }
         }
 
-        void take_columns_dense_csr_(const arma::uvec& col_indices,
-                                     const arma::uvec& row_indices,
-                                     arma::mat& out) const;
+        // Column takes of a CSR file, step by step: the planned blocks, or single
+        // rows when few are selected.  Each step scans the indices, reads the
+        // values of the entries it found, and hands them to `scatter`, which
+        // writes the dense or the sparse output.  Defined in the .cpp, where all
+        // their callers are.
+        struct ColumnTake;
+        template <class Scatter>
+        void take_columns_csr_(ColumnTake& take, const arma::uvec& row_indices, const Scatter& scatter) const;
+        // Scan and read of the rows `range`: from the block that holds them if it is
+        // in memory, else from the file, through the decode if a row is not
+        // canonical.  `slot`: position of `range` in blocks_, or kNoSlot.
+        void take_step_(ColumnTake& take, const backed::Block& range, std::size_t slot) const;
+        void take_from_block_(ColumnTake& take, const backed::DecodedBlock& block, const backed::Block& range) const;
+        int take_from_file_(ColumnTake& take, const backed::Block& range) const;
+        template <bool Check, class Index, class Offset>
+        int scan_rows_(ColumnTake& take, arma::uword row_begin, arma::uword row_end, const Index* indices,
+                       const Offset& offset) const;
+        void read_take_values_(ColumnTake& take, const backed::Block& range) const;
+        template <class ValueOf>
+        void set_take_values_(ColumnTake& take, const ValueOf& value_of) const;
+        // Position in blocks_ of the planned block that holds slice `outer`, if that
+        // block is in memory with its values, else kNoSlot.
+        std::size_t block_in_memory_(std::uint64_t outer) const noexcept;
         void take_columns_dense_csc_(const arma::uvec& col_indices,
                                      const arma::uvec& row_indices,
                                      arma::mat& out) const;
