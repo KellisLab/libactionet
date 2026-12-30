@@ -83,11 +83,16 @@
   * **Rename in the R API:** the algorithm string `"irlb"` -> `"lanczos"` in `R/r_reduction.R` (`reduceKernel` and `runSVD`), and the Roxygen text of `wr_decomposition.cpp`, which still credits the IRLBA package, plus `NEWS`. The id stays `0`. The package does not use `ALG_IRLB` or `svdIRLB` (checked 2026-12-28), so it compiles without changes. Can be bundled with the Feng/PRIMME binding removal above. `runSVD` and `reduceKernel` shims keep their signatures and default to `ALG_LANCZOS = 0`.
   * **Output change (T3):** GPL-3 `svd_irbla.{hpp,cpp}` and `utils_decomp`'s `svd_lanczos` broken-arrow helper have been deleted and replaced by clean-room Thick-Restart Block Golub-Kahan-Lanczos (`block_size = 8`). Every `algorithm = 0` (`ALG_LANCZOS`) SVD, kernel reduction, and correction result changes (1.4-2.4x faster in memory, 4x on backed data, bitwise thread-count deterministic via `CpuOperatorBackend` / `Engine::Team`, and `+0.04-0.08x` RAM overhead instead of `+1.0x`). Regenerate R reference outputs.
   * **Operator API cleanup:** `SparseMatrixOperator::cache_transpose()` and `mirror_` have been deleted; `MatrixOperator::matvec` and `rmatvec` are now non-virtual 1-column convenience wrappers over `matmat` / `rmatmat` (no action needed unless custom `MatrixOperator` subclasses override `matvec`/`rmatvec`).
-* `actionet-r` after bumping past P8 slice A (backed operators, 2026-12-29; see `context/DECISIONS.md` "Lazy transforms use the exact `log1p`" and "Open errors and lifetime of backed operators"). Not yet built or tested in R:
+* `actionet-r` after bumping past P8 (backed operators, 2026-12-30; see `context/DECISIONS.md` "Backed H5AD operators"). Not yet built or tested in R:
   * `include/extern/fastapprox/` is removed. Its BSD-3 notice is now `vendor/notices/fastapprox.txt` (the `jsd` distance still uses the `fasterlog2` formula); ship that file wherever the R package lists third-party notices.
   * Backed operators created with `apply_log1p = true` return the exact `log1p` (T3): values change by up to 0.3%. `h5ad::transform_matrix` at pseudocount 1 changes in the last digits.
   * A closed backed operator throws `std::invalid_argument` ("operator is closed") instead of failing inside HDF5, and `close()` frees the chunk cache.
   * Read-only opens throw `actionet::h5::FileLockError` (a `std::runtime_error`) when another handle holds the file; other open errors now end with HDF5's reason. Code that matches the old message `"failed to open h5ad file: <path>"` exactly must allow the suffix.
+  * `createBackedOperator` has three new last parameters with defaults: `resident_budget_bytes` (0: stream every pass), `fuse_normal` and `prefetch` (both on). Existing calls compile. To keep a matrix in memory during a solve, pass a budget; Python computes one from the free memory.
+  * **Output change (T3, rounding level):** Halko on a backed CSR file with rows >= columns fuses the two products of an iteration. Other backed products give the bits of the in-memory kernels.
+  * **Non-canonical files (T2):** rows with unsorted or duplicate indices are sorted and summed when they are read.
+  * `<hdf5.h>` is no longer included by the public backed headers. Code that relied on that must include it.
+  * If the R package shares one libhdf5 with another package that calls it from other threads (`rhdf5`, `hdf5r`), install the outer lock of `io/h5_guard.hpp`. R itself is single-threaded, so nothing is needed by default.
 
 ## Secondary
 * Compile to Windows x86

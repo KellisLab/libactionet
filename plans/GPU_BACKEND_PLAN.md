@@ -122,11 +122,12 @@ boundary:
 The precise chunk representation, buffering strategy, and transform placement
 are implementation details to be decided by spikes and benchmarks.
 
-## Seams Available After P3, P4, and PI
+## Seams Available After P3, P4, PI, and P8
 
 The core-cleanup phases P3 (2026-12-07,
-`../../../plans/core_cleanup/P3_shared_cpp_seams.md`), P4, and PI (2026-12-28,
-`../../../plans/core_cleanup/PI_irlb_cleanroom.md`) added CPU-side seams
+`../../../plans/core_cleanup/P3_shared_cpp_seams.md`), P4, PI (2026-12-28,
+`../../../plans/core_cleanup/PI_irlb_cleanroom.md`) and P8 (2026-12-30,
+`../../../plans/core_cleanup/P8_backed_compute_operators.md`) added CPU-side seams
 that a CUDA backend can build on:
 
 - `ExecutionPolicy::backend` (`include/core/execution_policy.hpp`) reserves
@@ -155,6 +156,18 @@ that a CUDA backend can build on:
   and blocks in `arma::mat`, reads and writes them directly, and calls the CPU
   kernels (`kernels::norm2`, `gemm_small`, ...) on them. Porting it means moving
   those steps behind the backend first. GPU v1 needs only Halko.
+- **The streaming boundary for disk-backed sparse data** (P8, 2026-12-30). A CUDA path replaces only the product step:
+  - `backed::plan_blocks` (`include/io/backed_h5ad/block_planner.hpp`) is a pure function, without HDF5, from `indptr`
+    and a byte budget to the list of blocks. A device budget can use it as it is.
+  - `BackedSparseMatrixOperator::for_each_block(visitor, content)` hands every block to a visitor in order, as a
+    `backed::DecodedBlock` (`decoded_block.hpp`): a `SparseView` of host memory with a block-local `indptr`, checked
+    indices and the lazy transform applied. The view is valid during the call only, so a visitor copies the block to
+    the device.
+  - Reading ahead on an I/O thread (`prefetch`) and keeping the blocks in host memory (`resident_budget_bytes`) work
+    below this interface and need nothing from the visitor.
+  - One pass per power iteration exists for CSR files with cells >= genes (`normal_matmat_is_fused()`), and
+    `SideProductOperator` (`include/decomposition/side_product_operator.hpp`) adds other products to a pass.
+  - Dense backed files have no such interface; their operator is correct but slow (slice E was left out).
 - The kernels in `include/kernels/sparse_kernels.hpp` (`spmm`, `spmm_t`,
   `group_sum`, row and column sums) take a `SparseView` and
   an `ExecutionPolicy`. They are the CPU product backend, and a parity
