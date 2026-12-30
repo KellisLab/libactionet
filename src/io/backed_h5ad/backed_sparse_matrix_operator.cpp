@@ -568,7 +568,8 @@ namespace actionet {
         if (&out != &Y) Y = std::move(aliased);
     }
 
-    // Y = S P and Z = S' Y in one pass over a CSR file.
+    // Y = S P and Z = S' Y in one pass over a CSR file with rows >= cols
+    // (normal_matmat_is_fused()), else the two products of the base class.
     //
     // Per block of rows, the two kernel calls that matmat and rmatmat make on that block:
     //   1. same format: the block's rows of Y = S P.  They are written by row
@@ -581,7 +582,10 @@ namespace actionet {
     // rmatmat(Y, Z), for every blocking and thread count.
     //
     // A CSC file cannot do this: its blocks are columns, and a row of Y is complete only
-    // after the last block.
+    // after the last block.  A CSR file with fewer rows than columns could, with the same
+    // bits, but keeps the two products: the operator must not report a fused pass there
+    // (Halko's fused variant is another approximation for that shape), and what it reports
+    // is what it does.
     void BackedSparseMatrixOperator::normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const {
         if (!normal_matmat_is_fused()) {
             MatrixOperator::normal_matmat(P, Y, Z);

@@ -110,22 +110,34 @@ namespace actionet {
     ///     transparent huge pages on Linux (@c block_decode.hpp).
     ///
     /// @par Fused normal product
-    /// For a CSR file, @c normal_matmat(P, Y, Z) is one pass instead of two:
-    /// each block of rows gives its rows of @c Y = S P and, at once, adds
-    /// its terms of @c Z = S' Y, while the block is decoded.  Both steps are
-    /// the kernel calls of @c matmat and @c rmatmat on that block, in the
-    /// same order, so @c Y and @c Z are bitwise those of @c matmat(P, Y)
-    /// followed by @c rmatmat(Y, Z), for every block size and thread count
-    /// and with or without a resident store.  A CSC file is read in blocks
-    /// of columns, and a row of @c Y is complete only after the last block:
-    /// it keeps the two passes.
-    ///   - @c normal_matmat_is_fused() says whether the product is one pass.
-    ///     It follows from the storage format and the @c fuse_normal option
-    ///     of the constructor alone, never from the resident store or its
-    ///     budget, because @c svdHalko chooses its variant by it and results
+    /// For a CSR file with at least as many rows as columns (cells >= genes),
+    /// @c normal_matmat(P, Y, Z) is one pass instead of two: each block of
+    /// rows gives its rows of @c Y = S P and, at once, adds its terms of
+    /// @c Z = S' Y, while the block is decoded.  Both steps are the kernel
+    /// calls of @c matmat and @c rmatmat on that block, in the same order, so
+    /// @c Y and @c Z are bitwise those of @c matmat(P, Y) followed by
+    /// @c rmatmat(Y, Z), for every block size and thread count and with or
+    /// without a resident store.
+    ///   - @c normal_matmat_is_fused() says whether the product is one pass:
+    ///     @c fuse_normal (an option of the constructor, on by default), a
+    ///     CSR file, and @c rows() >= @c cols().  @c svdHalko runs its fused
+    ///     variant on an operator that reports @c true: @c iters + 1 passes
+    ///     instead of @c 2 * (iters + 1).
+    ///   - The rule follows from the storage format and the shape alone,
+    ///     never from the resident store or its budget, the block size or
+    ///     the thread count: Halko chooses its variant by it, and results
     ///     must not depend on the memory of the machine.
-    ///   - With @c fuse_normal off, the operator reports @c false and
-    ///     @c normal_matmat is the default of @c MatrixOperator.
+    ///   - A CSC file is read in blocks of columns, and a row of @c Y is
+    ///     complete only after the last block: it cannot fuse.
+    ///   - A CSR file with fewer rows than columns could compute the product
+    ///     in one pass, but does not: the fused variant of Halko sketches the
+    ///     columns, the unfused one the smaller side, so for such a matrix
+    ///     the fused solve would be another approximation than the unfused
+    ///     one (@c backed_options.hpp).  For rows >= columns the two agree
+    ///     up to rounding.  @c fuse_normal cannot force the fused pass here.
+    ///   - Where the operator does not fuse, and always with @c fuse_normal
+    ///     off, it reports @c false and @c normal_matmat is the default of
+    ///     @c MatrixOperator: the two products.
     ///
     /// @par Non-canonical files
     /// A block whose slices have unsorted or duplicate indices is brought to
@@ -210,8 +222,9 @@ namespace actionet {
                                    // them fit: residentDecodedBytes() <= this value.
                                    // 0: nothing is kept.
                                    size_t resident_budget_bytes = 0,
-                                   // Compute normal_matmat in one pass where the
-                                   // format allows it ("Fused normal product").
+                                   // Compute normal_matmat in one pass for a CSR file
+                                   // with rows >= columns ("Fused normal product").
+                                   // false: never.
                                    bool fuse_normal = backed::kFuseNormalDefault);
         ~BackedSparseMatrixOperator() override;
 
@@ -272,10 +285,11 @@ namespace actionet {
         /// @c normal_matmat_is_fused(), else those two calls.  @c Y and @c Z
         /// may be @c P; if @c Y and @c Z are one object it ends up as @c Z.
         void normal_matmat(const arma::mat& P, arma::mat& Y, arma::mat& Z) const override;
-        /// True for a CSR file unless @c fuse_normal was switched off: the
-        /// storage format and the option decide, not the resident store.
-        /// Keeps its value after @c close().
-        bool normal_matmat_is_fused() const override { return fuse_normal_ && is_csr_; }
+        /// True for a CSR file with at least as many rows as columns, unless
+        /// @c fuse_normal was switched off: the storage format, the shape and
+        /// the option decide, not the resident store, the blocks or the
+        /// threads.  Keeps its value after @c close().
+        bool normal_matmat_is_fused() const override { return fuse_normal_ && is_csr_ && n_obs_ >= n_var_; }
         /// Every product reads the file (or the resident store that a pass
         /// filled), and the kernels compute each column of a product on its
         /// own: callers may merge products (@c side_product_operator.hpp).

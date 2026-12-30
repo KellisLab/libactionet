@@ -4,7 +4,11 @@
 // bitwise those of streaming, patterns kept before values, partial stores
 // after a pass that ended early, close() and moves, requests that are not
 // planned blocks, and an allocation that fails while the store is filled.
+// Also the fused normal product ("Fused normal product"): its bits, and the
+// rule by which an operator fuses (CSR, rows >= columns, fuse_normal), which
+// must not depend on the store.
 
+#include "decomposition/svd_halko.hpp"
 #include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
 #include "io/backed_h5ad/backed_sparse_matrix_operator.hpp"
 #include "io/backed_h5ad/create_backed_operator.hpp"
@@ -160,12 +164,13 @@ void write_1d(hid_t parent, const char* name, hid_t file_type, hid_t memory_type
     H5Sclose(space);
 }
 
-void write_sparse(hid_t file, const char* path, bool csr, const Compressed& m, hid_t data_type, hid_t indices_type) {
+void write_sparse(hid_t file, const char* path, bool csr, const Compressed& m, hid_t data_type, hid_t indices_type,
+                  std::size_t rows = kRows, std::size_t cols = kCols) {
     const hid_t group = H5Gcreate2(file, path, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     require(group >= 0, std::string("failed to create group ") + path);
     write_string_attr(group, "encoding-type", csr ? "csr_matrix" : "csc_matrix");
     write_string_attr(group, "encoding-version", "0.1.0");
-    const long long shape[2] = {static_cast<long long>(kRows), static_cast<long long>(kCols)};
+    const long long shape[2] = {static_cast<long long>(rows), static_cast<long long>(cols)};
     const hsize_t shape_dims[1] = {2};
     const hid_t shape_space = H5Screate_simple(1, shape_dims, nullptr);
     const hid_t shape_attr = H5Acreate2(group, "shape", H5T_STD_I64LE, shape_space, H5P_DEFAULT, H5P_DEFAULT);
@@ -194,6 +199,12 @@ void write_fixture(const std::string& path) {
     write_sparse(file, "/csr_int16", true, csr, H5T_STD_I16LE, H5T_STD_U16LE);
     write_sparse(file, "/messy", true, compress(true, true), H5T_IEEE_F64LE, H5T_STD_I32LE);
     write_sparse(file, "/messy_csc", false, compress(false, true), H5T_IEEE_F64LE, H5T_STD_I32LE);
+    // Other shapes, for the rule of the fused pass.  The transpose (29 x 37, fewer rows than
+    // columns): its CSR arrays are the CSC arrays of the fixture, and the reverse.  And the
+    // fixture with 8 more empty columns (37 x 37).
+    write_sparse(file, "/wide", true, csc, H5T_IEEE_F64LE, H5T_STD_I32LE, kCols, kRows);
+    write_sparse(file, "/wide_csc", false, csr, H5T_IEEE_F64LE, H5T_STD_I32LE, kCols, kRows);
+    write_sparse(file, "/square", true, csr, H5T_IEEE_F64LE, H5T_STD_I32LE, kRows, kRows);
     Compressed bad = csr;
     require(csr.indptr[kBadRow + 1] > csr.indptr[kBadRow], "the fixture row of the bad index is empty");
     bad.indices[static_cast<std::size_t>(csr.indptr[kBadRow])] = static_cast<long long>(kCols);
@@ -812,10 +823,11 @@ void check_allocation_failure(const std::string& path) {
 
 // ---- the fused normal product -----------------------------------------------------------
 
-// normal_matmat of a CSR file with fuse_normal is one pass over the blocks and has the bits
-// of matmat followed by rmatmat, streamed or from the store; a CSC file, and any file
-// without the option, make the two passes.  normal_matmat_is_fused() follows the format
-// and the option, not the store.
+// normal_matmat of a CSR file with rows >= columns and fuse_normal (the default) is one pass
+// over the blocks and has the bits of matmat followed by rmatmat, streamed or from the store;
+// a CSC file, a CSR file with fewer rows than columns, and any file without the option, make
+// the two passes.  normal_matmat_is_fused() follows the format, the shape and the option, not
+// the store, the blocks or the threads, and svdHalko follows it.
 void check_fused_normal(const std::string& path) {
     arma::mat P(kCols, 3);
     for (arma::uword i = 0; i < P.n_elem; ++i) {
@@ -831,7 +843,7 @@ void check_fused_normal(const std::string& path) {
                         const std::string what = label(m.group, chunk, transform) + (budget > 0 ? ", store" : ", streamed") +
                                                  (fuse ? ", fuse_normal" : ", no fuse_normal");
                         const Sparse op = open(path, m.group, chunk, budget, transform, 2, fuse);
-                        const bool fused = fuse && op.isCSR();
+                        const bool fused = fuse && op.isCSR();  // every matrix here is 37 x 29
                         require(op.normal_matmat_is_fused() == fused && op.fuseNormal() == fuse &&
                                     op.reads_storage_per_pass() && op.residentCapable() == (budget > 0),
                                 what + ": the flags of the operator");
@@ -895,9 +907,93 @@ void check_fused_normal(const std::string& path) {
             "createBackedOperator: fuse_normal of a sparse matrix");
     require(!make("/dense", true)->normal_matmat_is_fused() && !make("/dense", true)->reads_storage_per_pass(),
             "createBackedOperator: a dense matrix has no fused pass");
-    require(actionet::createBackedOperator(path, "/csr", 5)->normal_matmat_is_fused() ==
-                actionet::backed::kFuseNormalDefault,
-            "createBackedOperator: the default of fuse_normal");
+    require(actionet::backed::kFuseNormalDefault && actionet::createBackedOperator(path, "/csr", 5)->normal_matmat_is_fused() &&
+                Sparse(path, "/csr", 5).normal_matmat_is_fused() && Sparse(path, "/csr", 5).fuseNormal(),
+            "the fused pass is on by default");
+    require(!actionet::createBackedOperator(path, "/wide", 5)->normal_matmat_is_fused() &&
+                !actionet::createBackedOperator(path, "/csc", 5)->normal_matmat_is_fused() &&
+                actionet::createBackedOperator(path, "/square", 5)->normal_matmat_is_fused(),
+            "createBackedOperator: the default follows the format and the shape");
+}
+
+// The rule: an operator fuses exactly when its file is CSR, it has at least as many rows as
+// columns, and fuse_normal is on.  Nothing else enters: not the store, the block size or the
+// thread count.  svdHalko then makes iters + 1 passes instead of 2 * (iters + 1), with results
+// that equal the unfused ones up to rounding; where the operator does not fuse, the default
+// gives the bits of fuse_normal = false.
+void check_fuse_rule(const std::string& path) {
+    struct Shape {
+        const char* group;
+        std::size_t rows, cols;
+        bool csr;
+    };
+    const Shape shapes[] = {{"/csr", kRows, kCols, true},      {"/square", kRows, kRows, true},
+                            {"/wide", kCols, kRows, true},     {"/csc", kRows, kCols, false},
+                            {"/wide_csc", kCols, kRows, false}};
+    const auto same_svd = [](const actionet::SVDResult& a, const actionet::SVDResult& b) {
+        return same_bits(a.U, b.U) && same_bits(a.sigma, b.sigma) && same_bits(a.V, b.V);
+    };
+    for (const Shape& m : shapes) {
+        const bool can_fuse = m.csr && m.rows >= m.cols;
+        arma::mat P(m.cols, 4);
+        for (arma::uword i = 0; i < P.n_elem; ++i) P(i) = std::cos(0.61 * static_cast<double>(i + 2));
+
+        actionet::SVDResult first_default, first_unfused;
+        for (const arma::uword chunk : {arma::uword{3}, arma::uword{5}, arma::uword{1000}}) {
+            for (const std::size_t budget : {std::size_t{0}, std::size_t{1}, kKeep}) {
+                for (const int threads : {1, 2}) {
+                    const std::string what = std::string(m.group) + ", chunk " + std::to_string(chunk) + ", budget " +
+                                             (budget == kKeep ? std::string("all") : std::to_string(budget)) + ", " +
+                                             std::to_string(threads) + " threads";
+                    const Sparse by_default(path, m.group, chunk, {}, false, 1.0, 0, 0.5, threads, budget);
+                    const Sparse on = open(path, m.group, chunk, budget, false, threads, true);
+                    const Sparse off = open(path, m.group, chunk, budget, false, threads, false);
+                    require(by_default.rows() == m.rows && by_default.cols() == m.cols && by_default.isCSR() == m.csr,
+                            what + ": the fixture");
+                    require(by_default.normal_matmat_is_fused() == can_fuse && on.normal_matmat_is_fused() == can_fuse &&
+                                !off.normal_matmat_is_fused(),
+                            what + ": normal_matmat_is_fused() is not (CSR and rows >= cols and fuse_normal)");
+
+                    // The product: one pass where the operator reports it, and the same bits.
+                    arma::mat Y, Z, Y_off, Z_off;
+                    by_default.normal_matmat(P, Y, Z);
+                    const std::uint64_t loaded = by_default.blockProfile().blocks_loaded;
+                    off.normal_matmat(P, Y_off, Z_off);
+                    require(same_bits(Y, Y_off) && same_bits(Z, Z_off), what + ": the normal product depends on the option");
+                    require(loaded == (can_fuse ? 1 : 2) * by_default.blocks().size() &&
+                                off.blockProfile().blocks_loaded == 2 * off.blocks().size(),
+                            what + ": passes of the normal product");
+
+                    // Halko: 6 or 12 passes of the file.
+                    by_default.resetBlockProfile();
+                    off.resetBlockProfile();
+                    const actionet::SVDResult fused = actionet::svdHalko(by_default, 5, 5, 0, false);
+                    const actionet::SVDResult unfused = actionet::svdHalko(off, 5, 5, 0, false);
+                    require(by_default.blockProfile().blocks_loaded == (can_fuse ? 6 : 12) * by_default.blocks().size() &&
+                                off.blockProfile().blocks_loaded == 12 * off.blocks().size(),
+                            what + ": passes of svdHalko");
+                    require(by_default.normal_matmat_is_fused() == can_fuse, what + ": the flag changed during the solve");
+                    if (can_fuse) {
+                        // The same polynomial of the same sketch, in another order of operations.
+                        const double sigma = arma::abs(fused.sigma / unfused.sigma - 1.0).max();
+                        const double left = arma::norm(fused.U * (fused.U.t() * unfused.U) - unfused.U, 2);
+                        require(sigma < 1e-10 && left < 1e-8,
+                                what + ": fused svdHalko is not the unfused one up to rounding (sigma " +
+                                    std::to_string(sigma) + ", subspace " + std::to_string(left) + ")");
+                    } else {
+                        require(same_svd(fused, unfused), what + ": the default differs from fuse_normal = false");
+                    }
+                    // Neither result depends on the blocks, the store or the threads.
+                    if (first_default.sigma.is_empty()) {
+                        first_default = fused;
+                        first_unfused = unfused;
+                    }
+                    require(same_svd(fused, first_default) && same_svd(unfused, first_unfused),
+                            what + ": svdHalko depends on the blocks, the store or the threads");
+                }
+            }
+        }
+    }
 }
 
 } // namespace
@@ -915,6 +1011,7 @@ int main() {
     check_partial_store(path);
     check_close_and_move(path);
     check_fused_normal(path);
+    check_fuse_rule(path);
     check_allocation_failure(path);
 
     require(H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL) == 0, "identifiers are open at the end");

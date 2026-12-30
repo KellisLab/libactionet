@@ -46,7 +46,8 @@ namespace actionet {
         /// Use AtA (one pass over the data per product pair) instead of separate A and A'
         /// passes: power_iters + 1 passes instead of 2 * (power_iters + 1).  svdHalko sets it
         /// from MatrixOperator::normal_matmat_is_fused(): on for an operator whose normal
-        /// product is one pass, off for every in-memory operator.
+        /// product is one pass (a backed CSR file with rows >= cols), off for every
+        /// in-memory operator.
         bool fused_power = false;
         bool verbose = false;
     };

@@ -5,18 +5,27 @@
 
 namespace actionet::backed {
 
-    /// @brief Default of the @c fuse_normal option of the backed operators.
+    /// @brief Default of the @c fuse_normal option of the backed operators: on.
     ///
-    /// With the option, an operator that can compute @c normal_matmat (Y = S P and
-    /// Z = S' Y) in one pass over its file does so and reports
-    /// @c normal_matmat_is_fused(), and @c svdHalko then runs its fused variant:
-    /// @c iters + 1 passes instead of @c 2 * (iters + 1).  The fused pass returns
-    /// the bits of the two products, but the fused variant of Halko starts from a
-    /// sketch of the columns for every shape, so its results differ from the
-    /// unfused ones: by rounding where the matrix has at least as many rows as
-    /// columns, and at the level of Halko's own error where it has fewer
-    /// (@c halko_driver.hpp).  Today only a sparse operator on a CSR file can fuse.
-    inline constexpr bool kFuseNormalDefault = false;
+    /// With the option, a sparse operator on a CSR file with at least as many rows
+    /// as columns (cells >= genes) computes @c normal_matmat (Y = S P and Z = S' Y)
+    /// in one pass over its file and reports @c normal_matmat_is_fused(), and
+    /// @c svdHalko then runs its fused variant: @c iters + 1 passes instead of
+    /// @c 2 * (iters + 1).
+    ///
+    /// The fused pass returns the bits of the two products.  The fused variant of
+    /// Halko sketches the columns (A * Omega), which is what the unfused one does
+    /// for rows >= columns: there the two apply the same polynomial of the matrix to
+    /// the same sketch, and their results agree up to rounding.  With fewer rows
+    /// than columns the unfused variant sketches the rows, and a fused solve would
+    /// be another approximation (as accurate in the singular values, less accurate
+    /// on the row side of the vectors); an operator of that shape therefore does
+    /// not fuse, with or without the option.  Nor does a CSC file, whose blocks are
+    /// columns, or a dense matrix.
+    ///
+    /// Without the option nothing fuses: every result is then bitwise that of the
+    /// separate products.
+    inline constexpr bool kFuseNormalDefault = true;
 
 } // namespace actionet::backed
 

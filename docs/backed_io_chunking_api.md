@@ -198,32 +198,47 @@ the budget for a dense matrix and ignores it.
 `MatrixOperator::normal_matmat(P, Y, Z)` computes `Y = S P` and `Z = S' Y`.
 The default makes the two products, which are two passes over a backed file.
 
-- **One pass for CSR files.** With `fuse_normal` (the last parameter of the
-  constructor and of `createBackedOperator`;
-  `_core.create_backed_operator(..., fuse_normal=...)`; default
-  `backed::kFuseNormalDefault`, which is `false`), `BackedSparseMatrixOperator`
-  on a CSR file overrides `normal_matmat`: per block of rows it computes the
-  block's rows of `Y` (the same-format kernel call of `matmat`, written by
-  row) and at once adds `S_blk' Y_blk` to `Z` (the cross-format call of
-  `rmatmat`). These are the kernel calls of the two products on the same
-  blocks in the same order, so `Y` and `Z` have the bits of `matmat(P, Y)`
-  followed by `rmatmat(Y, Z)`, for every block size and thread count and with
-  or without a resident store. `Y` and `Z` may be `P`.
-- **Not for CSC files.** Their blocks are columns, and a row of `Y` is
-  complete only after the last block. They keep the default, as does every
-  operator without the option, and the dense operator.
+- **One pass for CSR files with rows >= columns.** `BackedSparseMatrixOperator`
+  on a CSR file with at least as many rows as columns (cells >= genes)
+  overrides `normal_matmat`: per block of rows it computes the block's rows of
+  `Y` (the same-format kernel call of `matmat`, written by row) and at once
+  adds `S_blk' Y_blk` to `Z` (the cross-format call of `rmatmat`). These are
+  the kernel calls of the two products on the same blocks in the same order,
+  so `Y` and `Z` have the bits of `matmat(P, Y)` followed by `rmatmat(Y, Z)`,
+  for every block size and thread count and with or without a resident store.
+  `Y` and `Z` may be `P`.
+- **`fuse_normal`** (the last parameter of the constructor and of
+  `createBackedOperator`; `_core.create_backed_operator(..., fuse_normal=...)`)
+  is on by default (`backed::kFuseNormalDefault`). `false` turns the fused
+  pass off for every file. `true` cannot turn it on where the rule below says
+  no.
 - **`normal_matmat_is_fused()`** (virtual of `MatrixOperator`, `false` by
   default; the `normal_matmat_is_fused` property in Python) says whether the
-  product is one pass. For the sparse operator it is `fuse_normal && isCSR()`:
-  the storage format and the option, never the resident store or its budget.
-  `RightFilteredOperator` and `SideProductOperator` forward it.
+  product is one pass. For the sparse operator it is
+  `fuse_normal && isCSR() && rows() >= cols()`: the option, the storage format
+  and the shape, never the resident store or its budget, the block size or
+  the thread count. `RightFilteredOperator` and `SideProductOperator` forward
+  it. Where it is `false`, `normal_matmat` is the default of the base class.
 - **Halko follows it.** `svdHalko(const MatrixOperator&, ...)` sets
   `HalkoOptions::fused_power` from it: `iters + 1` passes instead of
-  `2 * (iters + 1)`. The fused variant always sketches the columns, so its
-  results equal the unfused ones up to rounding for rows >= columns and are
-  another approximation of the same accuracy in the singular values for rows
-  < columns (`decomposition/svd_halko.hpp`). Lanczos orthonormalizes between
-  the two products and cannot fuse.
+  `2 * (iters + 1)`. Lanczos orthonormalizes between the two products and
+  cannot fuse.
+- **Why rows >= columns.** The fused variant of Halko always sketches the
+  columns (`A * Omega`); the unfused one sketches the smaller side. For
+  rows >= columns both apply the same polynomial of the matrix to the same
+  sketch, and the results agree up to rounding (1.6e-14 in the singular values
+  and 1.7e-12 in the sines of the singular subspaces on 200,000 x 31,728). For
+  fewer rows than columns the fused solve is another approximation: as
+  accurate in the singular values, about 1.6 times less accurate on the row
+  (cell) side of the leading vectors and as much more accurate on the column
+  side (25,000 x 31,728; `decomposition/svd_halko.hpp`). A wide CSR file
+  therefore keeps the two passes, and its results are bitwise those of
+  `fuse_normal = false`.
+- **Not for CSC files.** Their blocks are columns, and a row of `Y` is
+  complete only after the last block. Nor for the dense operator.
+  Consequence: a CSR and a CSC file of one matrix with rows >= columns give
+  Halko results that differ in their last digits; for fewer rows than columns
+  they give the same bits.
 - **Side products.** `reads_storage_per_pass()` (virtual, `false` by default,
   `true` for the sparse operator) tells `reduceKernel_Operator` and
   `orthogonalize` that a product is a pass over a file. They then wrap the

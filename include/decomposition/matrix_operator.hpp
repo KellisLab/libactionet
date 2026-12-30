@@ -100,10 +100,15 @@ namespace actionet {
         /// @brief Whether normal_matmat is a single pass over the data.
         ///
         /// False for the default, which makes two.  svdHalko runs its fused variant on an
-        /// operator that reports true (halko_driver.hpp, HalkoOptions::fused_power), and
-        /// that variant gives other results than the separate products where the matrix
-        /// has fewer rows than columns.  An operator therefore decides this from what it
-        /// is (its storage format), never from what it holds in memory at the moment.
+        /// operator that reports true (halko_driver.hpp, HalkoOptions::fused_power).  That
+        /// variant sketches the columns for every shape: for rows() >= cols() it equals
+        /// the separate products up to rounding, for fewer rows it is another
+        /// approximation.  An operator therefore
+        ///   - decides this from what it is (its storage format and its shape), never
+        ///     from what it holds in memory at the moment, so that results do not depend
+        ///     on the machine;
+        ///   - should report true only where rows() >= cols(), as the backed sparse
+        ///     operator does, unless it wants the other approximation.
         /// Wrappers forward it.
         virtual bool normal_matmat_is_fused() const { return false; }
 

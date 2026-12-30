@@ -41,15 +41,16 @@ namespace actionet {
     ///                          not depend on it.  The library has no policy for the
     ///                          value; the caller decides how much memory it may use.
     ///                          Ignored for a dense matrix, which is always streamed.
-    /// @param fuse_normal       Let a sparse operator on a CSR file compute
-    ///                          @c normal_matmat in one pass and report
-    ///                          @c normal_matmat_is_fused(), which makes
-    ///                          @c svdHalko run its fused variant: half the passes,
-    ///                          and other results than with the option off (by
-    ///                          rounding where cells >= genes, at the level of
-    ///                          Halko's error otherwise; @c backed_options.hpp).
-    ///                          CSC files and dense matrices ignore it: they keep
-    ///                          two passes per normal product.
+    /// @param fuse_normal       On by default. Let a sparse operator on a CSR file
+    ///                          with cells >= genes compute @c normal_matmat in one
+    ///                          pass and report @c normal_matmat_is_fused(), which
+    ///                          makes @c svdHalko run its fused variant: half the
+    ///                          passes, and results that equal the unfused ones up
+    ///                          to rounding (@c backed_options.hpp).  A CSR file
+    ///                          with fewer cells than genes, a CSC file and a dense
+    ///                          matrix do not fuse, with or without the option.
+    ///                          @c false: nothing fuses, and every result is
+    ///                          bitwise that of the separate products.
     ///
     /// Auto-target math for sparse inputs (CSR and CSC alike):
     ///   bytes_per_nnz = raw plus decoded bytes of one nonzero

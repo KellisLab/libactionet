@@ -10,7 +10,8 @@ SVDResult svdHalko(const MatrixOperator& A, int dim, int iters, int seed, bool v
     opt.seed = static_cast<std::uint64_t>(seed);
     opt.verbose = verbose;
     // One pass per power iteration where the operator's normal product is one pass (a backed
-    // CSR file).  In-memory operators report false and keep the separate products.
+    // CSR file with rows >= cols, where both variants sketch A * Omega and agree up to
+    // rounding).  In-memory operators report false and keep the separate products.
     opt.fused_power = A.normal_matmat_is_fused();
     CpuOperatorBackend backend(A);
     return halko(backend, opt);

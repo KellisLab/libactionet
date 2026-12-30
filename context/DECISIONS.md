@@ -931,26 +931,36 @@ failing block, close and moves, every aligned allocation of a filling pass faili
 - **Two virtuals of `MatrixOperator`,** both `false` by default and forwarded by `RightFilteredOperator` and
   `SideProductOperator`:
   - `virtual bool normal_matmat_is_fused() const`: `normal_matmat` is a single pass over the data. An operator
-    decides it from what it is (its storage format and options), never from what it holds in memory, because
-    `svdHalko` chooses its variant by it.
+    decides it from what it is (its storage format, its shape and its options), never from what it holds in
+    memory, because `svdHalko` chooses its variant by it.
   - `virtual bool reads_storage_per_pass() const`: every product is a pass over storage outside memory. Together
     with `!products_use_blas()` it tells a caller that products may be merged into one block.
-- **`BackedSparseMatrixOperator::normal_matmat`** is one pass for a CSR file with `fuse_normal`. Per block it
+- **`BackedSparseMatrixOperator::normal_matmat`** is one pass for a CSR file with at least as many rows as
+  columns, unless `fuse_normal` is off. Per block it
   makes the two kernel calls that `matmat` and `rmatmat` make on that block: `spmm_block` in the same format,
   which writes the block's rows of `Y` by row (`BlockOutput{rows, k, 1}`), and `spmm_block` across formats,
   which reads those rows and adds `S_blk' Y_blk` to an output stored by row. Both outputs are transposed once at
   the end. `Y` and `Z` have the bits of `matmat(P, Y)` followed by `rmatmat(Y, Z)`, for every block size, thread
-  count and transform and with or without a resident store; `Y` and `Z` may be `P`. A CSC file (a row of `Y` is
-  complete only after its last block of columns) and an operator without the option use the default of the base
-  class. `normal_matmat_is_fused()` is `fuse_normal && isCSR()`, also after `close()`;
-  `reads_storage_per_pass()` is `true`.
+  count and transform and with or without a resident store; `Y` and `Z` may be `P`. `reads_storage_per_pass()` is
+  `true`.
+- **The rule** (2026-12-29): `normal_matmat_is_fused()` is `fuse_normal && isCSR() && rows() >= cols()`, also
+  after `close()`. Nothing else enters: not the resident store or its budget, the block size or the thread count.
+  - A CSC file cannot fuse: a row of `Y` is complete only after its last block of columns.
+  - A CSR file with fewer rows than columns does not fuse. It could compute the product in one pass with the
+    same bits, but Halko's fused variant would then be another approximation than the unfused one (below), and
+    what the operator reports is what it does: its `normal_matmat` is the default of the base class.
+  - rows == columns fuses: the unfused variant sketches `A * Omega` for rows >= columns
+    (`transposed = !fused_power && m < n` in `halko_driver.hpp`), as the fused one does.
 - **`fuse_normal`** is the last parameter of the constructor and of `createBackedOperator`. Its default is
-  `backed::kFuseNormalDefault` (`io/backed_h5ad/backed_options.hpp`), which is `false`. The dense operator
-  ignores it and reports `false` for both virtuals.
+  `backed::kFuseNormalDefault` (`io/backed_h5ad/backed_options.hpp`), which is `true` (it was `false` until the
+  decision of 2026-12-29). `false` turns the fused pass off for every file; `true` cannot force it for a wide or
+  a CSC file. The dense operator ignores the option and reports `false` for both virtuals.
 - **`svdHalko(const MatrixOperator&, ...)`** sets `HalkoOptions::fused_power` from
   `A.normal_matmat_is_fused()`: `iters + 1` normal products instead of `2 * (iters + 1)` products. In-memory
   operators report `false`, so the `arma::mat` and `arma::sp_mat` overloads do what they did. The fused variant
-  sketches `A * Omega` for every shape, the other one the smaller side; `n_matvec` counts the same products.
+  sketches `A * Omega` for every shape, the other one the smaller side; `n_matvec` counts the same products. The
+  driver does not look at the shape: an operator of another kind that reports a fused pass for rows < columns
+  gets the fused variant there.
 - **`SideProductOperator`** (`decomposition/side_product_operator.hpp`) wraps an operator `S` and side columns
   `R` (n x s):
   - the first `matmat(X, Y)` computes `S [X, R]` in one call of `S`, returns the first columns and keeps `S R`;
@@ -971,21 +981,38 @@ failing block, close and moves, every aligned allocation of a filling pass faili
 **Rationale:** a pass over a streamed file is limited by its serial read, and a solve makes 12 to 70 of them.
 The sparse kernels accumulate every output element on its own, so a column has the same bits whatever the width
 of the block: a setup product can ride on the first product of the solve, and the two products of a normal
-product can share a block while it is decoded. BLAS gives no such promise, hence the two conditions. The default
-of `fuse_normal` is `false` because the evidence gate of P8.10 did not pass as written: with fewer rows than
-columns the fused variant is another approximation (as accurate in the singular values, less accurate on the row
-side and more on the column side of the vectors). Measurements and the gate are in
-`../../../context/DECISIONS.md`, "Side products ride on the solve; the fused Halko pass is an option".
+product can share a block while it is decoded. BLAS gives no such promise, hence the two conditions.
 
-**Effect:** T0 at the default: every result is bitwise unchanged, and a kernel reduction and a correction on a
-backed sparse operator read the file once less (Halko: 13 passes instead of 14). With `fuse_normal`, Halko on a
-backed CSR file changes (T3): 6 passes for a solve, 7 for a kernel reduction. R is not affected: it builds
-without HDF5, in-memory operators make the same calls, and the field-returning functions are unchanged.
+The rule of the fused pass follows from the two variants of Halko. For rows >= columns both sketch the columns
+and apply the same polynomial of the matrix to the same sketch: fused and unfused results agree up to rounding
+(200,000 x 31,728: 1.6e-14 in the singular values, 1.7e-12 in the sines of the singular subspaces). For rows <
+columns the unfused variant sketches the rows, and each variant is more accurate on the side it does not sketch:
+on 25,000 x 31,728 the fused singular values are as accurate, the leading 20 row-side vectors 1.5 to 1.7 times
+less accurate and the column-side ones 0.56 to 0.67 times. The evidence gate of P8.10 therefore did not pass as
+written for that shape, and the first version of this entry left the option off. The user's reasoning (in
+practice there are more cells than genes; a dataset with fewer cells than genes is small and almost certainly in
+memory) then led to the rule: the fused pass is on by default where it changes only the last digits, and never
+runs elsewhere.
+Measurements, the gate and the decision are in `../../../context/DECISIONS.md`, "Side products ride on the solve;
+the fused Halko pass on CSR files with cells >= genes".
+
+**Effect:**
+
+- Side products: T0. A kernel reduction and a correction on a backed sparse operator read the file once less.
+- The fused pass (T3, approved): Halko on a backed CSR file with rows >= columns makes 6 passes for a solve and 7
+  for a kernel reduction or a correction with its setup pass (12 and 13 otherwise), and its results change in
+  their last digits (T1 against the unfused ones). CSR files with fewer rows than columns, CSC files, dense
+  files, every Lanczos result and every in-memory result are bitwise unchanged; with `fuse_normal = false`
+  everything is.
+- A CSR and a CSC file of one matrix with rows >= columns now give Halko results that differ by rounding.
+- R is not affected: it builds without HDF5, in-memory operators make the same calls, and the field-returning
+  functions are unchanged.
 
 **Related:** `tests/test_decomp_utils.cpp` (`SideProductOperator`; `svdHalko` follows the operator, also through
 the wrappers), `tests/test_kernel_correction.cpp` (kernel and corrections with side products: same bits, pass
 counts, the history check from inside the solve), `tests/test_backed_resident.cpp` (the fused product of the
-backed operator), `tests/probe_operator.hpp`; `docs/backed_io_chunking_api.md` ("Fused normal product and side
+backed operator; the rule by format, shape and option for tall, square and wide files, its independence of the
+store, the blocks and the threads, and `svdHalko` on them), `tests/probe_operator.hpp`; `docs/backed_io_chunking_api.md` ("Fused normal product and side
 products").
 
 ---
