@@ -1015,6 +1015,37 @@ backed operator; the rule by format, shape and option for tall, square and wide 
 store, the blocks and the threads, and `svdHalko` on them), `tests/probe_operator.hpp`; `docs/backed_io_chunking_api.md` ("Fused normal product and side
 products").
 
+### Read-ahead of the next block
+
+**Decision (2026-12-30):**
+
+- **`prefetch`** is the last parameter of `BackedSparseMatrixOperator` and `createBackedOperator`, on by default
+  (`backed::kPrefetchDefault`). `for_each_block_` then overlaps the read of block `i+1` with the decode and the
+  visitor of block `i`. Column takes and the dense operator do not read ahead.
+- **`ReadAhead`** (`src/io/backed_h5ad/read_ahead.hpp`, no HDF5) runs one job at a time on a thread of its own. It is a
+  local of the pass: the first job creates the thread and the destructor joins it, so `close()`, a move and the
+  destructor of the operator need no rule. One thread per pass instead of one per operator costs a thread start per
+  pass, which the 1 MiB minimum of a block makes negligible.
+- **Buffers change hands.** The read fills `BlockStream::ahead`, which changes places with the raw block of the pass
+  when its block is due. The calling thread allocates it, so a failed allocation never crosses threads: a block
+  whose buffer cannot be had is read when it is due. A read that fills the store uses buffers of exactly its size;
+  if the store is dropped, the read in flight is waited for and dropped first.
+- **The team** follows `prefetch_plan_()`: unchanged next to a spare CPU, one thread less in `execution_policy()` when
+  it would run on every CPU, and no read-ahead for a full team below `kPrefetchMinFullTeam` or with a store. A pass
+  of a reduced team goes on reading ahead only at a work share of `kPrefetchMinWorkShare`. That test uses the
+  clock: it decides when a block is read, never a result.
+- **`OMP_PROC_BIND`.** A new thread inherits the CPU of the thread that starts it, which is bound to one place then.
+  The I/O thread sets its affinity to all OpenMP places (Linux).
+
+**Rationale, measurements, known edges:** `../../../context/DECISIONS.md`, "Passes over a backed sparse file read the
+next block ahead".
+
+**Effect:** T0. R is not affected (it builds without HDF5).
+
+**Related:** `tests/test_read_ahead.cpp` (the hand-over; also under ThreadSanitizer), `tests/test_backed_resident.cpp`
+(every check of the store runs with and without prefetch; the plan and the team); `docs/backed_io_chunking_api.md`
+("Prefetch").
+
 ---
 
 ## Third-party code

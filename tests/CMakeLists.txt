@@ -110,6 +110,13 @@ if (LIBACTIONET_ENABLE_HDF5)
     target_include_directories(test_block_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
     add_test(NAME block_decode COMMAND test_block_decode)
 
+    # The thread that reads the next block of a pass. Includes a private header
+    # of src/io/backed_h5ad.
+    add_executable(test_read_ahead test_read_ahead.cpp)
+    target_link_libraries(test_read_ahead PRIVATE actionet)
+    target_include_directories(test_read_ahead PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
+    add_test(NAME read_ahead COMMAND test_read_ahead)
+
     # The resident store of the backed sparse operator. Replaces the aligned
     # operator new of its program, to make an allocation for the store fail.
     add_executable(test_backed_resident test_backed_resident.cpp)

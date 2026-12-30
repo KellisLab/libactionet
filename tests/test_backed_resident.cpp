@@ -7,6 +7,9 @@
 // Also the fused normal product ("Fused normal product"): its bits, and the
 // rule by which an operator fuses (CSR, rows >= columns, fuse_normal), which
 // must not depend on the store.
+//
+// All of it runs twice: without and with read-ahead ("Prefetch"), which must not change what a
+// pass hands out, reads, keeps or counts.
 
 #include "decomposition/svd_halko.hpp"
 #include "io/backed_h5ad/backed_dense_matrix_operator.hpp"
@@ -17,6 +20,7 @@
 #include "core/parallel.hpp"
 
 #include <hdf5.h>
+#include <omp.h>
 
 #include <algorithm>
 #include <atomic>
@@ -74,6 +78,9 @@ using actionet::backed::DecodedBlock;
 using Sparse = actionet::BackedSparseMatrixOperator;
 
 constexpr std::size_t kKeep = std::numeric_limits<std::size_t>::max();
+
+// The prefetch option of the operators that open() makes; they read every block ahead.
+bool g_prefetch = false;
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -338,8 +345,10 @@ Sparse open(const std::string& path, const char* group, arma::uword chunk, std::
     if (transform) {
         for (std::size_t r = 0; r < kRows; ++r) scale.push_back(0.5 + 0.125 * static_cast<double>(r % 7));
     }
-    return Sparse(path, group, chunk, scale, transform, transform ? 1.4426950408889634 : 1.0, 0, 0.5, n_threads, budget,
-                  fuse_normal);
+    Sparse op(path, group, chunk, scale, transform, transform ? 1.4426950408889634 : 1.0, 0, 0.5, n_threads, budget,
+              fuse_normal, g_prefetch);
+    op.setPrefetchMinBytes(0);
+    return op;
 }
 
 std::string label(const char* group, arma::uword chunk, bool transform = false) {
@@ -749,6 +758,13 @@ void check_close_and_move(const std::string& path) {
 
 // ---- an allocation for the store fails ---------------------------------------------------
 
+// Whether a pass of `op`, on one thread, reads blocks ahead.
+bool reads_ahead(const Sparse& op) {
+    std::uint64_t later_entries = 0;
+    for (std::size_t slot = 1; slot < op.blocks().size(); ++slot) later_entries += op.blocks()[slot].nnz();
+    return op.prefetch() && omp_get_num_procs() > 1 && later_entries > 0;
+}
+
 void check_allocation_failure(const std::string& path) {
     for (const Matrix& m : kMatrices) {
         for (const arma::uword chunk : {arma::uword{5}, arma::uword{1000}}) {
@@ -759,6 +775,7 @@ void check_allocation_failure(const std::string& path) {
 
             // Fail the n-th aligned allocation of a filling pass, for every n that the pass has.
             long covered = 0;
+            long ahead_faults = 0;
             for (long n = 0;; ++n) {
                 const Sparse op = open(path, m.group, chunk, kKeep, false, 1);
                 require(op.residentCapable(), what + ": not resident before the fault");
@@ -783,6 +800,14 @@ void check_allocation_failure(const std::string& path) {
                             what + ": a pass without a fault did not fill the store");
                     break;
                 }
+                if (g_prefetch && op.residentCapable()) {
+                    // The buffer of a read-ahead: the block was read when it was due, and kept.
+                    require(op.residentBytes() == op.residentDecodedBytes(),
+                            what + ": a failed read-ahead left the store incomplete");
+                    require_same(all_results(op), expected, what + ", after a failed read-ahead");
+                    ++ahead_faults;
+                    continue;
+                }
                 ++covered;
                 // The store is gone for good, and the operator streams.
                 auto profile = op.blockProfile();
@@ -800,6 +825,7 @@ void check_allocation_failure(const std::string& path) {
                 }
             }
             require(covered >= 2, what + ": the filling pass made fewer aligned allocations than expected");
+            require(!reads_ahead(streaming) || ahead_faults >= 2, what + ": no allocation of a read-ahead failed");
         }
     }
 
@@ -816,9 +842,57 @@ void check_allocation_failure(const std::string& path) {
             alloc_fault::countdown.store(-1);
             require(same_bits(got, reference), "a fault while values replace patterns changed the pass");
             if (alloc_fault::fired.load() == fired_before) break;
-            require(!op.residentCapable() && op.residentBytes() == 0, "patterns survived a failed allocation");
+            require(g_prefetch && op.residentCapable() ? op.residentBytes() == op.residentDecodedBytes()
+                                                       : !op.residentCapable() && op.residentBytes() == 0,
+                    "patterns survived a failed allocation");
         }
     }
+}
+
+// ---- the read-ahead ---------------------------------------------------------------------
+
+// The plan of the read-ahead, and that passes follow it: which blocks are read ahead, and the
+// team that gives up a CPU for it when it would run on all of them.
+void check_prefetch_plan(const std::string& path) {
+    const int procs = omp_get_num_procs();
+    const int all = actionet::ExecutionPolicy{}.resolved_threads();
+    const auto team = [](const Sparse& op) { return op.execution_policy().resolved_threads(); };
+    const auto prefetched = [](const Sparse& op) {
+        op.resetBlockProfile();
+        collect(op, BlockContent::Values);
+        const auto profile = op.blockProfile();
+        require(profile.blocks_prefetched == 0 ||
+                    (profile.prefetch_read_seconds > 0.0 && profile.prefetch_read_seconds <= profile.read_seconds),
+                "the seconds of the read-ahead");
+        return profile.blocks_prefetched;
+    };
+    for (const std::size_t budget : {std::size_t{0}, kKeep}) {
+        const std::string what = budget > 0 ? "with a store" : "streamed";
+        const Sparse serial = open(path, "/csr", 5, budget, false, 1);
+        std::uint64_t with_entries = 0;
+        for (const Block& block : serial.blocks()) with_entries += block.nnz() > 0 ? 1 : 0;
+        const bool expect = g_prefetch && procs > 1;
+        require(serial.prefetch() == g_prefetch && team(serial) == 1, what + ": the option or the team of one");
+        require(serial.blocks().front().nnz() > 0 && prefetched(serial) == (expect ? with_entries - 1 : 0),
+                what + ": every block but the first is read ahead");
+        if (budget > 0) require(prefetched(serial) == 0, "a pass over the store read ahead");
+
+        const Sparse full = open(path, "/csr", 5, budget, false, 0);
+        const bool gives_up = g_prefetch && budget == 0 && all >= procs && all >= actionet::backed::kPrefetchMinFullTeam;
+        require(team(full) == (gives_up ? procs - 1 : all), what + ": the team on every CPU");
+        const bool spare = all < procs;
+        require((prefetched(full) > 0) == (g_prefetch && (gives_up || spare)), what + ": the read-ahead next to a full team");
+
+        const Sparse one_block = open(path, "/csr", 1000, budget, false, 0);
+        require(prefetched(one_block) == 0 && team(one_block) == all, what + ": one block was read ahead");
+        Sparse small = open(path, "/csr", 5, budget, false, 0);
+        small.setPrefetchMinBytes(actionet::backed::kPrefetchMinBytes);
+        require(prefetched(small) == 0 && team(small) == all, what + ": small blocks were read ahead");
+    }
+    const Sparse by_default(path, "/csr", 5);
+    require(by_default.prefetch() == actionet::backed::kPrefetchDefault, "the default of the option");
+    const auto made = actionet::createBackedOperator(path, "/csr", 5, {}, false, 1.0, 0, 0.5, 1, 0, true, g_prefetch);
+    require(dynamic_cast<const Sparse&>(*made).prefetch() == g_prefetch, "createBackedOperator: prefetch");
 }
 
 // ---- the fused normal product -----------------------------------------------------------
@@ -1005,14 +1079,23 @@ int main() {
     // The failing cases would each print HDF5's error stack.
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
 
-    check_budget_boundary(path);
-    check_store_fill(path);
-    check_pattern_then_values(path);
-    check_partial_store(path);
-    check_close_and_move(path);
-    check_fused_normal(path);
-    check_fuse_rule(path);
-    check_allocation_failure(path);
+    for (const bool prefetch : {false, true}) {
+        g_prefetch = prefetch;
+        try {
+            check_budget_boundary(path);
+            check_store_fill(path);
+            check_pattern_then_values(path);
+            check_partial_store(path);
+            check_close_and_move(path);
+            check_prefetch_plan(path);
+            check_fused_normal(path);
+            check_fuse_rule(path);
+            check_allocation_failure(path);
+        } catch (const std::exception& e) {
+            std::cerr << (prefetch ? "with" : "without") << " prefetch: " << e.what() << "\n";
+            return 1;
+        }
+    }
 
     require(H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL) == 0, "identifiers are open at the end");
     std::filesystem::remove(path);

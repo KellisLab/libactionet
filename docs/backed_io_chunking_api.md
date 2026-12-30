@@ -193,6 +193,42 @@ What is kept, and when:
 The dense operator has no resident mode yet: `createBackedOperator` accepts
 the budget for a dense matrix and ignores it.
 
+## Prefetch
+
+`prefetch` (the last parameter of the constructor and of `createBackedOperator`;
+`_core.create_backed_operator(..., prefetch=...)`) is on by default
+(`backed::kPrefetchDefault`). A pass over all blocks then reads block `i+1` on
+an I/O thread while the calling thread decodes and visits block `i`. Every
+result is bitwise that of `prefetch = false`.
+
+- **Where.** `for_each_block` and everything built on it (products, indicator
+  products, `rowStats`, the backed specificity scans), streamed or filling a
+  resident store, with and without values. Not column takes.
+- **What the I/O thread does.** One `SparseChunkReader::read_block` per block,
+  in one guarded HDF5 section. The calling thread allocates the buffers. No
+  decode, OpenMP region or cancellation poll runs on the I/O thread.
+- **Its life.** Created by the first read-ahead of a pass, joined before the
+  pass returns or throws (`src/io/backed_h5ad/read_ahead.hpp`). A read in flight
+  is waited for.
+- **Errors** of a read are thrown when its block is due, after the blocks before
+  it were visited. Without memory for the second buffer, or without a thread,
+  the block is read when it is due.
+- **Which blocks.** Those of at least `backed::kPrefetchMinBytes` (1 MiB) raw
+  bytes that have to be read. A pass that reads nothing starts no thread.
+- **The team.** If the operator's team would take every CPU of the process,
+  `execution_policy()` is one thread smaller, for all regions of the operator
+  and of a solve on it. Such a pass reads ahead only while its own work is at
+  least `backed::kPrefetchMinWorkShare` (15%) of its read time. With fewer than
+  `backed::kPrefetchMinFullTeam` (6) threads, or with a resident store, a full
+  team keeps its size and does not read ahead.
+- **Memory.** One more raw block during a pass, kept with the other buffers
+  until `close()`. The block plan does not count it, so the blocks are the same
+  with and without `prefetch`.
+- **Callers** must not hold an `H5Guard`, or a host lock that the guard's outer
+  lock needs (the GIL), when they start a pass: they wait for the I/O thread.
+- `blockProfile()` reports `blocks_prefetched`, `prefetch_read_seconds` (part of
+  `read_seconds`) and `prefetch_wait_seconds`.
+
 ## Fused normal product and side products
 
 `MatrixOperator::normal_matmat(P, Y, Z)` computes `Y = S P` and `Z = S' Y`.

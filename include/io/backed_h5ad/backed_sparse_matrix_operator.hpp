@@ -7,6 +7,7 @@
 #include "io/backed_h5ad/decoded_block.hpp"
 #include "io/backed_h5ad/lazy_transform.hpp"
 #include "utils_internal/utils_parallel.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -23,6 +24,9 @@ namespace actionet {
         // The HDF5 side of the operator (src/io/backed_h5ad/chunk_reader.hpp).
         class SparseChunkReader;
     } // namespace detail::h5
+    namespace backed::detail {
+        struct RawBlock;  // src/io/backed_h5ad/block_decode.hpp
+    } // namespace backed::detail
 
     /// @brief MatrixOperator implementation backed by sparse AnnData h5ad storage.
     ///
@@ -109,6 +113,41 @@ namespace actionet {
     ///     blocks of a few entries.  Buffers of 4 MiB or more are marked for
     ///     transparent huge pages on Linux (@c block_decode.hpp).
     ///
+    /// @par Prefetch
+    /// With @c prefetch, a pass over all blocks (@c for_each_block and the
+    /// products and statistics built on it) overlaps its reads with its work:
+    /// while the calling thread decodes and uses block @c i, one I/O thread
+    /// reads the raw bytes of block @c i+1.  Same blocks, same order, same
+    /// arithmetic: every result is bitwise the same.
+    ///   - The I/O thread only reads: one guarded HDF5 section per block, into
+    ///     buffers that the calling thread allocated.  It decodes nothing,
+    ///     starts no OpenMP region and polls no cancellation.
+    ///   - The first read of a pass that is worth it creates the thread, and
+    ///     the pass joins it before it returns or throws; a read in flight is
+    ///     waited for.  So no thread is alive between calls, at @c close() or
+    ///     at a move.
+    ///   - An error of a read is thrown on the calling thread when that block
+    ///     is due, after the blocks before it were handed out.  If there is no
+    ///     memory for the second buffer, or no thread, the block is read when
+    ///     it is due.
+    ///   - Not read ahead: a block that is kept in the resident store, a
+    ///     block below @c backed::kPrefetchMinBytes raw bytes (the hand-over
+    ///     costs more than it saves), and requests outside a full pass.
+    ///   - The I/O thread needs a CPU.  A team that would run on every CPU of
+    ///     the process loses more to the thread it shares one with than the
+    ///     overlap gains, since each region waits for its slowest thread.
+    ///     Such an operator therefore works with one thread less, in every
+    ///     region and for the solver as well (@c execution_policy()), so the
+    ///     team size stays the same from region to region.  A pass of such an
+    ///     operator reads ahead only while its decode and its consumer take at
+    ///     least @c backed::kPrefetchMinWorkShare of the time of its reads:
+    ///     there is little to overlap otherwise.  With fewer than
+    ///     @c backed::kPrefetchMinFullTeam threads, or with a resident store
+    ///     (one filling pass, then passes that read nothing), it keeps its
+    ///     team and does not read ahead.
+    ///   - A pass holds one more block of raw bytes.  The block plan does not
+    ///     count it: the blocks are those without @c prefetch.
+    ///
     /// @par Fused normal product
     /// For a CSR file with at least as many rows as columns (cells >= genes),
     /// @c normal_matmat(P, Y, Z) is one pass instead of two: each block of
@@ -175,6 +214,10 @@ namespace actionet {
     /// - One operator object is not synchronized: its block buffers are
     ///   mutable, also in @c const methods.  Call its methods, @c close()
     ///   included, from one thread at a time.
+    /// - With @c prefetch, a pass has an I/O thread of its own ("Prefetch").
+    ///   The calling thread waits for it, so it must not hold an @c H5Guard,
+    ///   or a lock of the host that the guard's outer lock needs (Python's
+    ///   GIL), when it starts a pass.
     /// - OpenMP is used inside a call, on a block that is already in memory.
     ///   Every region uses the calling thread or the operator's whole team
     ///   (GNU OpenMP), never a team sized by a block width or a column count.
@@ -225,7 +268,10 @@ namespace actionet {
                                    // Compute normal_matmat in one pass for a CSR file
                                    // with rows >= columns ("Fused normal product").
                                    // false: never.
-                                   bool fuse_normal = backed::kFuseNormalDefault);
+                                   bool fuse_normal = backed::kFuseNormalDefault,
+                                   // Read the next block of a pass on a thread of its own
+                                   // ("Prefetch").
+                                   bool prefetch = backed::kPrefetchDefault);
         ~BackedSparseMatrixOperator() override;
 
         BackedSparseMatrixOperator(const BackedSparseMatrixOperator&) = delete;
@@ -251,6 +297,9 @@ namespace actionet {
         ExecutionPolicy execution_policy() const override {
             ExecutionPolicy pol;
             pol.n_threads = static_cast<int>(n_threads_);
+            if (prefetch_plan_() == PrefetchPlan::GiveUpCpu) {
+                pol.n_threads = std::min(pol.resolved_threads(), num_procs_) - 1;
+            }
             return pol;
         }
 
@@ -296,6 +345,12 @@ namespace actionet {
         bool reads_storage_per_pass() const override { return true; }
         /// @brief The @c fuse_normal option given at construction.
         bool fuseNormal() const noexcept { return fuse_normal_; }
+        /// @brief The @c prefetch option given at construction.
+        bool prefetch() const noexcept { return prefetch_; }
+        /// @brief Raw bytes from which a block is read ahead
+        /// (@c backed::kPrefetchMinBytes at construction).  For tests and
+        /// measurements; results do not depend on it.
+        void setPrefetchMinBytes(std::size_t bytes) noexcept { prefetch_min_bytes_ = bytes; }
         /// One pass over the file, whatever the number of factors and levels
         /// (@c kernels::group_sum_block).
         void rmatmat_indicator(const arma::imat& labels, const arma::uvec& n_levels, arma::mat& Y) const override;
@@ -384,6 +439,14 @@ namespace actionet {
             double read_seconds = 0.0;
             double decode_seconds = 0.0;
             double visit_seconds = 0.0;
+            /// Of @c blocks_read, the blocks that were read ahead on the I/O
+            /// thread ("Prefetch"); of @c read_seconds, the seconds of those
+            /// reads; and the seconds the calling thread waited for them.  The
+            /// reads overlapped the calling thread's work for the difference
+            /// of the two times.
+            std::uint64_t blocks_prefetched = 0;
+            double prefetch_read_seconds = 0.0;
+            double prefetch_wait_seconds = 0.0;
             /// The resident store when the profile was taken (not accumulated,
             /// and not changed by @c resetBlockProfile): @c residentCapable(),
             /// the blocks that are kept, of those the blocks with values,
@@ -434,7 +497,7 @@ namespace actionet {
         // the file is opened once.
         friend std::shared_ptr<MatrixOperator> createBackedOperator(
             const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
-            double, int, size_t, bool);
+            double, int, size_t, bool, bool);
         BackedSparseMatrixOperator(std::unique_ptr<detail::h5::SparseChunkReader> reader,
                                    const std::string& file_path,
                                    const std::string& group_path,
@@ -446,7 +509,8 @@ namespace actionet {
                                    double io_target_chunk_fraction_of_cap,
                                    int n_threads,
                                    size_t resident_budget_bytes,
-                                   bool fuse_normal);
+                                   bool fuse_normal,
+                                   bool prefetch);
 
         static constexpr std::size_t kNoSlot = static_cast<std::size_t>(-1);
         // The block source: the outer slices of `range`, decoded, from the
@@ -454,13 +518,25 @@ namespace actionet {
         // decoded (on the team).  `slot` is the position of `range` in
         // blocks_ when the caller knows it; kNoSlot: looked up.  The
         // reference is valid until the next call.
+        //
+        // `pass`: the read-ahead of a pass over all blocks (for_each_block_).
+        // The block is then taken from it if it was read ahead, and the read
+        // of the next planned block starts before this one is decoded.
+        struct BlockPass;
         const backed::DecodedBlock& load_block_(const backed::Block& range, backed::BlockContent content,
-                                                std::size_t slot = kNoSlot) const;
+                                                std::size_t slot = kNoSlot, BlockPass* pass = nullptr) const;
         // Position of `range` in blocks_, or kNoSlot if it is not a planned block.
         std::size_t plan_slot_(const backed::Block& range) const noexcept;
         // Read and decode planned block `slot` into a block of its own and
         // keep it; an index-only block in the slot is replaced.
-        const backed::DecodedBlock& keep_block_(std::size_t slot, backed::BlockContent content) const;
+        const backed::DecodedBlock& keep_block_(std::size_t slot, backed::BlockContent content, BlockPass* pass) const;
+        // Fill `raw` with the bytes of `range`: from the read-ahead of `pass`
+        // if it holds planned block `slot`, else with a read on this thread.
+        void read_raw_(backed::detail::RawBlock& raw, const backed::Block& range, backed::BlockContent content,
+                       std::size_t slot, BlockPass* pass) const;
+        // Start reading planned block `slot` on the I/O thread of `pass`,
+        // unless that has begun, the block needs no read, or it is small.
+        void read_ahead_(BlockPass* pass, std::size_t slot, backed::BlockContent content) const noexcept;
         // Free the store and stream from now on.
         void drop_store_() const noexcept;
         // The planned blocks in order, with a cancellation point before each.
@@ -469,6 +545,16 @@ namespace actionet {
         void for_each_block_(backed::BlockContent content, Visit&& visit) const;
         // Y = S X (transpose = false) or S' X.
         void product_(const arma::mat& X, arma::mat& Y, bool transpose) const;
+
+        // How a pass may read ahead, given the team and the CPUs of the process.
+        //   Off:       the option is off, no block is large enough, or the team runs on
+        //              every CPU and is too small to give one up, or fills a store.
+        //   SpareCpu:  at least one CPU is not used by the team.
+        //   GiveUpCpu: the team would run on every CPU; execution_policy() is one thread
+        //              smaller, for every region of the operator and of a solve on it, so
+        //              the team size does not change between regions.
+        enum class PrefetchPlan { Off, SpareCpu, GiveUpCpu };
+        PrefetchPlan prefetch_plan_() const noexcept;
 
         // The lazy transform of one stored value of row obs_index.
         inline double transform_value_(arma::uword obs_index, double value) const {
@@ -501,6 +587,12 @@ namespace actionet {
         std::string group_path_;
         bool is_csr_;
         bool fuse_normal_;
+        bool prefetch_;
+        std::size_t prefetch_min_bytes_ = backed::kPrefetchMinBytes;
+        // Raw bytes of the largest block that could be read ahead (not the first).
+        std::uint64_t prefetch_max_bytes_ = 0;
+        // CPUs the process may use.
+        int num_procs_ = 1;
         bool apply_log1p_;
         double log_scale_;
         bool has_row_scale_;

@@ -51,6 +51,11 @@ namespace actionet {
     ///                          matrix do not fuse, with or without the option.
     ///                          @c false: nothing fuses, and every result is
     ///                          bitwise that of the separate products.
+    /// @param prefetch          Let a pass of a sparse operator read the next block
+    ///                          on a thread of its own while the current one is
+    ///                          decoded and used ("Prefetch" of
+    ///                          @c BackedSparseMatrixOperator).  Results do not
+    ///                          depend on it.  Ignored for a dense matrix.
     ///
     /// Auto-target math for sparse inputs (CSR and CSC alike):
     ///   bytes_per_nnz = raw plus decoded bytes of one nonzero
@@ -77,7 +82,8 @@ namespace actionet {
         double io_target_chunk_fraction_of_cap = 0.5,
         int n_threads = 0,
         size_t resident_budget_bytes = 0,
-        bool fuse_normal = backed::kFuseNormalDefault);
+        bool fuse_normal = backed::kFuseNormalDefault,
+        bool prefetch = backed::kPrefetchDefault);
 
 } // namespace actionet
 

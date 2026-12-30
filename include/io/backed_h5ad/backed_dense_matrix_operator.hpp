@@ -176,7 +176,7 @@ namespace actionet {
         // the file is opened once.
         friend std::shared_ptr<MatrixOperator> createBackedOperator(
             const std::string&, const std::string&, arma::uword, const std::vector<double>&, bool, double, size_t,
-            double, int, size_t, bool);
+            double, int, size_t, bool, bool);
         BackedDenseMatrixOperator(std::unique_ptr<detail::h5::DenseSlabReader> reader,
                                   const std::string& file_path,
                                   const std::string& group_path,

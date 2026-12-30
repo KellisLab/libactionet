@@ -4,6 +4,7 @@
 #include "_h5_utils.hpp"
 #include "block_decode.hpp"
 #include "chunk_reader.hpp"
+#include "read_ahead.hpp"
 
 #include "core/parallel.hpp"
 #include "core/views_arma.hpp"
@@ -24,6 +25,11 @@
 #include <utility>
 
 #include <omp.h>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 // HDF5 access: every read goes through reader_ (chunk_reader.hpp), which takes
 // an H5Guard for the HDF5 calls of that read only.  No code in this file
@@ -116,7 +122,9 @@ namespace actionet {
     // freed when every block is kept with its values. Requests that are not planned blocks
     // use `raw` and `block`.
     //
-    // A read on another thread would fill a second RawBlock while this one is decoded.
+    // Prefetch: `ahead` is the raw block that the I/O thread of a pass fills while the calling
+    // thread decodes the one before. When its block is due it changes places with `raw` (or
+    // `fill`), whose buffers the next read then gets.
     struct BackedSparseMatrixOperator::BlockStream {
         RawBlock raw;
         DecodedBlock block;
@@ -132,6 +140,7 @@ namespace actionet {
         bool resident = false;
         std::vector<DecodedBlock> kept;
         RawBlock fill;
+        RawBlock ahead;
         std::uint64_t kept_blocks = 0;        // slots that hold a block
         std::uint64_t kept_value_blocks = 0;  // of those, with values
         std::uint64_t kept_bytes = 0;         // bytes of their buffers
@@ -148,7 +157,8 @@ namespace actionet {
         double io_target_chunk_fraction_of_cap,
         int n_threads,
         size_t resident_budget_bytes,
-        bool fuse_normal)
+        bool fuse_normal,
+        bool prefetch)
         : BackedSparseMatrixOperator(
               SparseChunkReader::open(file_path, group_path, "BackedSparseMatrixOperator"),
               file_path,
@@ -161,7 +171,8 @@ namespace actionet {
               io_target_chunk_fraction_of_cap,
               n_threads,
               resident_budget_bytes,
-              fuse_normal) {}
+              fuse_normal,
+              prefetch) {}
 
     // The reader is owned by a member before the body runs: whatever throws below, its
     // destructor closes the file, the group and the datasets.
@@ -177,11 +188,13 @@ namespace actionet {
         double io_target_chunk_fraction_of_cap,
         int n_threads,
         size_t resident_budget_bytes,
-        bool fuse_normal)
+        bool fuse_normal,
+        bool prefetch)
         : file_path_(file_path),
           group_path_(group_path),
           is_csr_(true),
           fuse_normal_(fuse_normal),
+          prefetch_(prefetch),
           apply_log1p_(apply_log1p),
           log_scale_(log_scale),
           has_row_scale_(!row_scale_factors.empty()),
@@ -261,8 +274,30 @@ namespace actionet {
                                                                          multiply_saturating(entries, index_bytes + value_bytes)));
         }
         resident_decoded_bytes_ = decoded_bytes;
+
+        // The read-ahead: what it could read, and where it could run.
+        const std::uint64_t raw_bytes =
+            backed::detail::raw_size(stream_->index_type) + backed::detail::raw_size(stream_->value_type);
+        for (std::size_t slot = 1; slot < blocks_.size(); ++slot) {
+            prefetch_max_bytes_ = std::max(prefetch_max_bytes_, multiply_saturating(blocks_[slot].nnz(), raw_bytes));
+        }
+        num_procs_ = std::max(1, omp_get_num_procs());
+
         // The caller's budget decides; this class has no policy of its own.
         stream_->resident = resident_budget_bytes > 0 && decoded_bytes <= static_cast<std::uint64_t>(resident_budget_bytes);
+    }
+
+    BackedSparseMatrixOperator::PrefetchPlan BackedSparseMatrixOperator::prefetch_plan_() const noexcept {
+        if (!prefetch_ || stream_ == nullptr || prefetch_max_bytes_ == 0 || prefetch_max_bytes_ < prefetch_min_bytes_) {
+            return PrefetchPlan::Off;
+        }
+        ExecutionPolicy requested;
+        requested.n_threads = static_cast<int>(n_threads_);
+        const int team = requested.resolved_threads();
+        if (team < num_procs_) return PrefetchPlan::SpareCpu;
+        // One thread less for good is too much for one filling pass.
+        if (stream_->resident || team < backed::kPrefetchMinFullTeam) return PrefetchPlan::Off;
+        return PrefetchPlan::GiveUpCpu;
     }
 
     void BackedSparseMatrixOperator::close() {
@@ -339,36 +374,166 @@ namespace actionet {
         s.resident = false;
         std::vector<DecodedBlock>().swap(s.kept);
         s.fill.release();
+        s.ahead.release();
         s.kept_blocks = s.kept_value_blocks = s.kept_bytes = 0;
     }
 
-    const DecodedBlock& BackedSparseMatrixOperator::keep_block_(std::size_t slot, BlockContent content) const {
+    // The read-ahead of one pass over the blocks. It lives on the stack of for_each_block_, so its
+    // thread has ended when the pass has, however it ends: before close(), a move or the
+    // destruction of the operator.
+    struct BackedSparseMatrixOperator::BlockPass {
+        // The planned block that `io` reads or has read into BlockStream::ahead; kNoSlot: none.
+        std::size_t slot = kNoSlot;
+        BlockContent content = BlockContent::Values;
+        // Of that read; written by the I/O thread.
+        double read_seconds = 0.0;
+        PrefetchPlan plan = PrefetchPlan::Off;
+        // Seconds of the pass so far: its reads, on either thread, and the decode and the consumer.
+        double read_total = 0.0;
+        double work_total = 0.0;
+        // The I/O thread may run on every CPU of the process; used by that thread only.
+        bool unbound = false;
+        // Last: destroyed first, which ends the job that writes the member above.
+        backed::detail::ReadAhead io;
+
+        void discard() noexcept {
+            io.discard();
+            slot = kNoSlot;
+        }
+
+        // Whether to read the next block ahead. Next to a team that gave up a CPU, only while
+        // the pass has enough work to overlap. The clock decides when a block is read, never
+        // what a pass computes.
+        bool worthwhile() const noexcept {
+            return plan == PrefetchPlan::SpareCpu ||
+                   (plan == PrefetchPlan::GiveUpCpu && work_total >= backed::kPrefetchMinWorkShare * read_total);
+        }
+    };
+
+    namespace {
+        // Describe the read of `range` in `raw` and make room for it. `exact`: the read fills the
+        // resident store, so an array that is decoded in place gets a buffer of exactly its size;
+        // else both buffers hold at least `reserve_nnz` entries.
+        void prepare_raw(RawBlock& raw, const Block& range, bool with_values, RawType index_type, RawType value_type,
+                         bool exact, std::uint64_t reserve_nnz, std::uint64_t n_inner, bool has_transform) {
+            raw.range = range;
+            raw.has_values = with_values;
+            raw.index_type = index_type;
+            raw.value_type = value_type;
+            const std::size_t index_width = backed::detail::raw_size(index_type);
+            const std::size_t value_width = backed::detail::raw_size(value_type);
+            const auto entries =
+                static_cast<std::size_t>(std::max<std::uint64_t>({range.nnz(), exact ? 0 : reserve_nnz, 1}));
+            const bool index_in_place =
+                index_width == dtype_size(backed::detail::decoded_index_dtype(n_inner, range.nnz()));
+            const bool value_in_place = value_width == dtype_size(backed::detail::decoded_value_dtype(value_type, has_transform));
+            fill_buffer(raw.indices, entries * index_width, exact && index_in_place);
+            if (with_values) fill_buffer(raw.values, entries * value_width, exact && value_in_place);
+        }
+
+        // Let the calling thread run on every CPU of the OpenMP places. A thread starts on the CPUs
+        // of its creator, and with OMP_PROC_BIND the runtime binds the calling thread of a pass to
+        // one place: its I/O thread would share that CPU with it. Nothing to do otherwise.
+        void unbind_this_thread() noexcept {
+#if defined(__linux__) && defined(_OPENMP) && _OPENMP >= 201511
+            if (omp_get_proc_bind() == omp_proc_bind_false) return;
+            cpu_set_t cpus;
+            CPU_ZERO(&cpus);
+            int found = 0;
+            int ids[CPU_SETSIZE];
+            for (int place = 0; place < omp_get_num_places(); ++place) {
+                const int n = omp_get_place_num_procs(place);
+                if (n <= 0 || n > CPU_SETSIZE) continue;
+                omp_get_place_proc_ids(place, ids);
+                for (int i = 0; i < n; ++i) {
+                    if (ids[i] < 0 || ids[i] >= CPU_SETSIZE) continue;
+                    CPU_SET(ids[i], &cpus);
+                    ++found;
+                }
+            }
+            // A failure leaves the thread where it is.
+            if (found > 0) (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpus), &cpus);
+#endif
+        }
+    } // namespace
+
+    void BackedSparseMatrixOperator::read_raw_(RawBlock& raw, const Block& range, BlockContent content, std::size_t slot,
+                                               BlockPass* pass) const {
+        BlockStream& s = *stream_;
+        const bool with_values = content == BlockContent::Values;
+        const auto t0 = Clock::now();
+        if (pass != nullptr && slot != kNoSlot && pass->slot == slot && pass->content == content) {
+            // Read ahead. An error of that read leaves here, where the block is due.
+            pass->slot = kNoSlot;
+            pass->io.wait();
+            std::swap(raw, s.ahead);
+            ++profile_.blocks_prefetched;
+            profile_.prefetch_wait_seconds += seconds_between(t0, Clock::now());
+            profile_.prefetch_read_seconds += pass->read_seconds;
+            profile_.read_seconds += pass->read_seconds;
+        } else {
+            // Buffers first, then one guarded section. No OpenMP, no cancellation point.
+            // Next to a resident store only requests that are not planned blocks use the
+            // streaming buffers (single slices of column takes): those grow with the requests.
+            prepare_raw(raw, range, with_values, s.index_type, s.value_type, &raw == &s.fill,
+                        s.resident ? 0 : s.reserve_nnz, static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_), !no_transform_);
+            reader_->read_block(range.nnz_begin, range.nnz(), raw.indices.data(), with_values ? raw.values.data() : nullptr,
+                                s.values_as_double);
+            profile_.read_seconds += seconds_between(t0, Clock::now());
+        }
+    }
+
+    void BackedSparseMatrixOperator::read_ahead_(BlockPass* pass, std::size_t slot, BlockContent content) const noexcept {
+        if (pass == nullptr || pass->plan == PrefetchPlan::Off) return;
+        if (pass->slot != kNoSlot) {
+            if (pass->slot == slot) return;
+            pass->discard();
+        }
+        // Nothing is measured yet when the first block asks for the second.
+        if (slot >= blocks_.size() || !pass->worthwhile()) return;
+        BlockStream& s = *stream_;
+        const Block& range = blocks_[slot];
+        const bool with_values = content == BlockContent::Values;
+        const std::uint64_t entry_bytes =
+            backed::detail::raw_size(s.index_type) + (with_values ? backed::detail::raw_size(s.value_type) : 0);
+        if (range.nnz() == 0 || range.nnz() < prefetch_min_bytes_ / entry_bytes) return;
+        // Kept already: the block will not be read.
+        if (s.resident && slot < s.kept.size() && s.kept[slot].valid() && (!with_values || s.kept[slot].has_values())) return;
+        try {
+            // The buffers are allocated here, not on the I/O thread: that thread only reads.
+            prepare_raw(s.ahead, range, with_values, s.index_type, s.value_type, s.resident, s.reserve_nnz,
+                        static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_), !no_transform_);
+            pass->content = content;
+            pass->io.start([reader = reader_.get(), begin = range.nnz_begin, count = range.nnz(),
+                            indices = s.ahead.indices.data(), values = with_values ? s.ahead.values.data() : nullptr,
+                            as_double = s.values_as_double, seconds = &pass->read_seconds, unbound = &pass->unbound] {
+                if (!std::exchange(*unbound, true)) unbind_this_thread();
+                const auto t0 = Clock::now();
+                reader->read_block(begin, count, indices, values, as_double);
+                *seconds = seconds_between(t0, Clock::now());
+            });
+            pass->slot = slot;
+        } catch (...) {
+            // No memory for the buffers or no thread: the block is read when it is due, and an
+            // error that persists is reported there.
+            s.ahead.release();
+        }
+    }
+
+    const DecodedBlock& BackedSparseMatrixOperator::keep_block_(std::size_t slot, BlockContent content, BlockPass* pass) const {
         BlockStream& s = *stream_;
         const Block& range = blocks_[slot];
         const bool with_values = content == BlockContent::Values;
         if (s.kept.empty()) s.kept.resize(blocks_.size());
 
-        // Read: as in load_block_, into buffers of this block's size.
-        const auto t0 = Clock::now();
+        // Read: into buffers of this block's size. Then the next block, while this one is decoded.
         RawBlock& raw = s.fill;
-        raw.range = range;
-        raw.has_values = with_values;
-        raw.index_type = s.index_type;
-        raw.value_type = s.value_type;
-        const std::size_t index_width = backed::detail::raw_size(raw.index_type);
-        const std::size_t value_width = backed::detail::raw_size(raw.value_type);
-        const auto entries = static_cast<std::size_t>(std::max<std::uint64_t>(range.nnz(), 1));
-        const std::uint64_t n_inner = static_cast<std::uint64_t>(is_csr_ ? n_var_ : n_obs_);
-        const bool index_in_place = index_width == dtype_size(backed::detail::decoded_index_dtype(n_inner, range.nnz()));
-        const bool value_in_place =
-            value_width == dtype_size(backed::detail::decoded_value_dtype(raw.value_type, !no_transform_));
-        void* indices = fill_buffer(raw.indices, entries * index_width, index_in_place);
-        void* values = with_values ? fill_buffer(raw.values, entries * value_width, value_in_place) : nullptr;
-        reader_->read_block(range.nnz_begin, range.nnz(), indices, values, s.values_as_double);
-        const auto t1 = Clock::now();
+        read_raw_(raw, range, content, slot, pass);
+        read_ahead_(pass, slot + 1, content);
 
         // Decode into a block of its own. If the read or the decode throws, the slot keeps
         // what it had: nothing, or the pattern.
+        const auto t1 = Clock::now();
         DecodedBlock fresh;
         backed::detail::decode_block(
             raw, decode_spec(is_csr_, n_obs_, n_var_, indptr_, row_scale_, has_row_scale_, apply_log1p_, log_scale_), content,
@@ -378,9 +543,9 @@ namespace actionet {
         ++profile_.blocks_read;
         profile_.value_reads += with_values ? 1 : 0;
         profile_.nnz_read += range.nnz();
-        profile_.bytes_read += range.nnz() * (index_width + (with_values ? value_width : 0));
+        profile_.bytes_read += range.nnz() * (backed::detail::raw_size(raw.index_type) +
+                                              (with_values ? backed::detail::raw_size(raw.value_type) : 0));
         profile_.blocks_canonicalized += fresh.canonicalized() ? 1 : 0;
-        profile_.read_seconds += seconds_between(t0, t1);
         profile_.decode_seconds += seconds_between(t1, t2);
 
         DecodedBlock& kept = s.kept[slot];
@@ -395,12 +560,15 @@ namespace actionet {
         ++s.kept_blocks;
         s.kept_value_blocks += with_values ? 1 : 0;
         // Complete: nothing is read any more, so the scratch of the reads can go.
-        if (s.kept_value_blocks == blocks_.size()) s.fill.release();
+        if (s.kept_value_blocks == blocks_.size()) {
+            s.fill.release();
+            s.ahead.release();
+        }
         return kept;
     }
 
     const DecodedBlock& BackedSparseMatrixOperator::load_block_(const Block& range, BlockContent content,
-                                                                std::size_t slot) const {
+                                                                std::size_t slot, BlockPass* pass) const {
         ensure_open_("load_block");
         BlockStream& s = *stream_;
         ++profile_.blocks_loaded;
@@ -418,11 +586,14 @@ namespace actionet {
                     }
                 }
                 try {
-                    return keep_block_(slot, content);
+                    return keep_block_(slot, content, pass);
                 } catch (const std::bad_alloc&) {
                     // No memory for the store: free it and stream from now on. The block
                     // that failed has not reached its consumer; it is read below, through
-                    // the streaming buffers, so the pass sees every block once.
+                    // the streaming buffers, so the pass sees every block once. The read of
+                    // the next block, if it has begun, is dropped first: it uses the store's
+                    // buffers, and its block is read again when it is due.
+                    if (pass != nullptr) pass->discard();
                     drop_store_();
                 }
             }
@@ -435,25 +606,10 @@ namespace actionet {
 
         // From here on the buffers hold nothing until the decode has finished: a read or a
         // decode that throws leaves no block behind.
-        const auto t0 = Clock::now();
         backed::detail::recycle_buffers(s.block, s.raw);
-
-        // Read: buffers first, then one guarded section. No OpenMP, no cancellation point.
         RawBlock& raw = s.raw;
-        raw.range = range;
-        raw.has_values = with_values;
-        raw.index_type = s.index_type;
-        raw.value_type = s.value_type;
-        // Sized once for the largest planned block. Next to a resident store only requests
-        // that are not planned blocks come here (single slices of column takes): the
-        // buffers then grow with the requests instead.
-        const std::uint64_t reserve_nnz = s.resident ? 0 : s.reserve_nnz;
-        const auto entries = static_cast<std::size_t>(std::max<std::uint64_t>({range.nnz(), reserve_nnz, 1}));
-        void* indices = backed::detail::reserve_buffer(raw.indices, entries * backed::detail::raw_size(raw.index_type));
-        void* values = with_values
-                           ? backed::detail::reserve_buffer(raw.values, entries * backed::detail::raw_size(raw.value_type))
-                           : nullptr;
-        reader_->read_block(range.nnz_begin, range.nnz(), indices, values, s.values_as_double);
+        read_raw_(raw, range, content, slot, pass);
+        read_ahead_(pass, slot + 1, content);
         const auto t1 = Clock::now();
 
         // Decode: on the calling thread or the team, outside the HDF5 lock.
@@ -468,22 +624,30 @@ namespace actionet {
         profile_.bytes_read += range.nnz() * (backed::detail::raw_size(raw.index_type) +
                                               (with_values ? backed::detail::raw_size(raw.value_type) : 0));
         profile_.blocks_canonicalized += s.block.canonicalized() ? 1 : 0;
-        profile_.read_seconds += seconds_between(t0, t1);
         profile_.decode_seconds += seconds_between(t1, t2);
         return s.block;
     }
 
     template <class Visit>
     void BackedSparseMatrixOperator::for_each_block_(BlockContent content, Visit&& visit) const {
+        BlockPass pass;
+        pass.plan = prefetch_plan_();
         for (std::size_t slot = 0; slot < blocks_.size(); ++slot) {
             // Outside every HDF5 section and OpenMP region: the poll may wait for a lock of
             // the host (the GIL), which a thread that holds the HDF5 mutex must never do.
             // Once per block also when the blocks come from the resident store.
             cancellation_point();
-            const DecodedBlock& block = load_block_(blocks_[slot], content, slot);
+            const double read_before = profile_.read_seconds;
+            const double decode_before = profile_.decode_seconds;
+            const DecodedBlock& block = load_block_(blocks_[slot], content, slot, &pass);
+            // Begun by the load, unless this block came from the store or the buffers.
+            read_ahead_(&pass, slot + 1, content);
             const auto t0 = Clock::now();
             visit(block);
-            profile_.visit_seconds += seconds_between(t0, Clock::now());
+            const double visit_seconds = seconds_between(t0, Clock::now());
+            profile_.visit_seconds += visit_seconds;
+            pass.read_total += profile_.read_seconds - read_before;
+            pass.work_total += profile_.decode_seconds - decode_before + visit_seconds;
         }
     }
 
