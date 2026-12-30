@@ -122,4 +122,8 @@ if (LIBACTIONET_ENABLE_HDF5)
     add_executable(test_backed_resident test_backed_resident.cpp)
     target_link_libraries(test_backed_resident PRIVATE actionet)
     add_test(NAME backed_resident COMMAND test_backed_resident)
+
+    # Benchmark, not a test: ./bench_lanczos_block_size --help
+    add_executable(bench_lanczos_block_size bench_lanczos_block_size.cpp)
+    target_link_libraries(bench_lanczos_block_size PRIVATE actionet)
 endif ()
