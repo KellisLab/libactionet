@@ -190,8 +190,9 @@ What is kept, and when:
   (`madvise(MADV_HUGEPAGE)`): a store is all new memory, and reading into
   4 KiB pages costs a page fault per page.
 
-The dense operator has no resident mode yet: `createBackedOperator` accepts
-the budget for a dense matrix and ignores it.
+The dense operator has no resident mode: `createBackedOperator` accepts the
+budget for a dense matrix and ignores it, as it does `fuse_normal` and
+`prefetch`. This is a known limitation, not work in progress.
 
 ## Prefetch
 

@@ -38,6 +38,15 @@ namespace actionet {
     /// transform.  The log pass runs on the operator's thread team and its
     /// result does not depend on the thread count.
     ///
+    /// @par Performance
+    /// This operator is correct but slow, and that is a known limitation:
+    /// dense backed matrices are rare.  Every pass reads the whole matrix,
+    /// converted to double by HDF5 and then transposed, serially with the
+    /// products; a column take reads full rows.  One pass over 25,000 x
+    /// 31,728 float32 values takes about 8 s.  Prefer a CSR file, or a matrix
+    /// in memory.  The @c prefetch option of @c createBackedOperator is
+    /// ignored.
+    ///
     /// @par No resident mode
     /// Every pass reads the file: the operator keeps no slab.  The resident
     /// budget of @c createBackedOperator applies to sparse matrices only and

@@ -896,7 +896,9 @@ section per block, the block in the buffers, closed operators), `tests/test_bloc
   `resident_blocks`, `resident_value_blocks`, `resident_bytes`, `resident_decoded_bytes`).
 - **Huge pages for large buffers.** `reserve_buffer` (`src/io/backed_h5ad/block_decode.hpp`) marks a block buffer
   of 4 MiB or more with `madvise(MADV_HUGEPAGE)` on Linux. The decode and both read paths allocate through it.
-- **The dense operator has no store.** `createBackedOperator` ignores the budget for a dense matrix (P8.13).
+- **The dense operator has no store.** `createBackedOperator` ignores the budget for a dense matrix. Its rework
+  (P8.13) was left out on 2026-12-30: dense backed input is rare (`../../../context/DECISIONS.md`, "Dense backed
+  matrices stay slow").
 
 **Rationale:**
 
