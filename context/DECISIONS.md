@@ -1127,6 +1127,43 @@ failed writes".
 
 ---
 
+### Transfers of H5AD matrices: one loop, stored bytes where possible (P9, 2026-12-31)
+
+**Decision:**
+
+- **One loop for every subset** (`matrix_subset.cpp`), for CSR, CSC and every selector. Per batch: read the selected
+  slices once, in file order, with gaps of at most `gap_merge_bytes`; count what each block of values keeps; pack the
+  blocks on the team in the order of the selection; write whole chunks. Half of `max_buffer_bytes` holds what is
+  read, half what is packed.
+- **`indices` keep their stored width in memory.** They are converted only where the output has another type.
+- **Unfiltered datasets bypass HDF5's chunk cache.** Filtered ones keep room for at least one chunk, and slices in one
+  chunk are read together, so that a batch decompresses it once.
+- **`copy_matrix` moves stored chunks** without the filters if dtype, chunks and filters stay the same, and ranges of a
+  contiguous dataset. Anything else is converted as before (64-bit indices that fit 32 bits, chunks above 32 MB, chunks that
+  were never written). `structure_path` shares the `indices` of a matrix that is already in the destination.
+- **Pacing:** `WritebackPacer` everywhere; no `fsync` every 512 MB in the transfers. The final `fsync` stays.
+- **Cancellation:** every transfer has a cancellation point before each read.
+- **`filterStats`** of the sparse operator gives the row sums and the stored entries per row and column of a masked submatrix in
+  one pass. It reports files with duplicate indices instead of counting merged entries.
+
+**Rationale:**
+
+- Column subsets spent their time on per-value buffer checks on one thread, and shuffled rows on the chunk cache, which loads a
+  whole chunk for each row. At 200k cells (macOS, 14 threads): columns 6.1 -> 0.9 s, shuffled rows 5.4 -> 1.8 s, ordered rows
+  1.5 -> 0.8 s, a copy 2.6 -> 1.0 s; a copy of a gzip matrix takes no time for compression. All stored values, dtypes, chunks and
+  filters are unchanged.
+- Reading the whole selection in file order would need random writes or the whole output in memory. Shuffled rows therefore stay about
+  twice as slow as ordered ones.
+
+**Limits:** a negative index in a slice that is not selected is no longer an error. A filter without a decoder is still rejected for raw
+copies.
+
+**Files:** `src/io/backed_h5ad/`: `h5ad_matrix_io.cpp` (public functions), `matrix_open.cpp`, `transfer_parts.cpp`, `matrix_subset.cpp`,
+`matrix_copy.cpp`, `matrix_transform.cpp`, and the private header `matrix_io_parts.hpp`. Tests: `test_h5ad_matrix_io.cpp`; stored bits:
+`tests/backed/reference_rewrites.py` in actionet-python.
+
+---
+
 ## Third-party code
 
 ### Vendored files equal upstream plus listed patches (2026-12-28)
