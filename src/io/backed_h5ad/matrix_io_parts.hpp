@@ -32,6 +32,9 @@
 // for_value_blocks).  Everything else runs on the calling thread.
 //
 // Cancellation: the transfers have a cancellation point before every read.
+//
+// Files that are not in the page cache: before a transfer reads a batch it asks the system for
+// the next one (read_hints.hpp), so the disk works while the batch is read, packed and written.
 
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
 
@@ -39,6 +42,7 @@
 #include "block_decode.hpp"
 #include "chunk_reader.hpp"
 #include "persist_blocks.hpp"
+#include "read_hints.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -68,6 +72,7 @@ using actionet::detail::h5::read_1d_slice_raw;
 using actionet::detail::h5::read_2d_rows_raw;
 using actionet::detail::h5::read_indices_slice;
 using actionet::detail::h5::read_integer_1d;
+using actionet::detail::h5::ReadHints;
 using actionet::detail::h5::WritebackPacer;
 using actionet::backed::BlockBuffer;
 using actionet::backed::detail::reserve_buffer;
@@ -304,14 +309,17 @@ void copy_indices(Out* to, const Index* from, std::uint64_t count) {
 // ---------------------------------------------------------------------------
 
 // Copy `count` values or rows in batches: read(start, n), then write(start, n, pack(n)),
-// where pack returns the values to write.
+// where pack returns the values to write. `hints` are those of the dataset that is read.
 template <class Read, class Pack, class Write>
 void copy_ranges(std::uint64_t count, std::uint64_t batch, std::size_t source_width, std::size_t output_width,
-                 WritebackPacer& writeback, actionet::h5ad::TransferStats& stats, Read&& read, Pack&& pack, Write&& write) {
+                 ReadHints hints, WritebackPacer& writeback, actionet::h5ad::TransferStats& stats,
+                 Read&& read, Pack&& pack, Write&& write) {
     for (std::uint64_t start = 0; start < count; start += batch) {
         actionet::cancellation_point();
         const std::uint64_t n = std::min(batch, count - start);
         const auto read_started = Clock::now();
+        if (start == 0) hints.will_read(0, n);
+        hints.will_read(start + n, batch);
         read(start, n);
         const auto pack_started = Clock::now();
         const void* values = pack(n);
@@ -346,7 +354,8 @@ void copy_all_indices(OpenMatrix& source, hid_t destination, bool check, const s
     void* indices = reserve_buffer(buffer, static_cast<std::size_t>(checked_bytes(reserved, width)));
     auto* output = static_cast<Out*>(
         converted ? reserve_buffer(output_buffer, static_cast<std::size_t>(checked_bytes(reserved, sizeof(Out)))) : indices);
-    copy_ranges(source.info.nnz, batch, source.info.indices_item_size, sizeof(Out), writeback, stats,
+    copy_ranges(source.info.nnz, batch, source.info.indices_item_size, sizeof(Out),
+        ReadHints(source.indices.get()), writeback, stats,
         [&](std::uint64_t start, std::uint64_t n) {
             read_index_batch(source.indices.get(), stored, start, n, indices);
         },

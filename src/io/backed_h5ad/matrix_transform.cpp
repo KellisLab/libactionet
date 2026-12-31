@@ -86,6 +86,7 @@ actionet::h5ad::TransferStats transform_dense(
     WritebackPacer writeback(destination_file);
     BlockBuffer value_buffer;
     BlockBuffer narrow_buffer;
+    ReadHints hints(source.object.get());
 
     for (std::uint64_t row_start = 0;
          row_start < source.info.rows;
@@ -97,6 +98,8 @@ actionet::h5ad::TransferStats transform_dense(
         auto* values = static_cast<double*>(reserve_buffer(
             value_buffer, static_cast<std::size_t>(checked_bytes(element_count, sizeof(double)))));
         const auto read_started = Clock::now();
+        if (row_start == 0) hints.will_read(0, row_count);
+        hints.will_read(row_start + row_count, row_batch);
         read_2d_rows_raw(
             source.object.get(), H5T_NATIVE_DOUBLE, row_start, row_count,
             cols, values, "Failed to read dense source rows");
@@ -228,12 +231,17 @@ actionet::h5ad::TransferStats transform_compressed(
         transform_batch(destination.data.get(), options.transfer.max_buffer_bytes, bytes_per_value);
     BlockBuffer value_buffer;
     BlockBuffer narrow_buffer;
+    ReadHints hints[] = {ReadHints(source.data.get()), is_csr ? ReadHints() : ReadHints(source.indices.get())};
     for (std::uint64_t start = 0; start < source.info.nnz; start += batch) {
         actionet::cancellation_point();
         const std::uint64_t count = std::min(batch, source.info.nnz - start);
         auto* values = static_cast<double*>(reserve_buffer(
             value_buffer, static_cast<std::size_t>(checked_bytes(count, sizeof(double)))));
         const auto read_started = Clock::now();
+        for (ReadHints& each : hints) {
+            if (start == 0) each.will_read(0, count);
+            each.will_read(start + count, batch);
+        }
         read_1d_slice_raw(
             source.data.get(), H5T_NATIVE_DOUBLE, start, count, values,
             "Failed to read HDF5 dataset span");

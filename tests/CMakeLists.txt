@@ -117,6 +117,13 @@ if (LIBACTIONET_ENABLE_HDF5)
     target_include_directories(test_read_ahead PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
     add_test(NAME read_ahead COMMAND test_read_ahead)
 
+    # What the readers ask the disk for ahead of their reads. Includes private headers
+    # of src/io/backed_h5ad; replaces posix_fadvise and pread on Linux.
+    add_executable(test_read_hints test_read_hints.cpp)
+    target_link_libraries(test_read_hints PRIVATE actionet)
+    target_include_directories(test_read_hints PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
+    add_test(NAME read_hints COMMAND test_read_hints)
+
     # The resident store of the backed sparse operator. Replaces the aligned
     # operator new of its program, to make an allocation for the store fail.
     add_executable(test_backed_resident test_backed_resident.cpp)

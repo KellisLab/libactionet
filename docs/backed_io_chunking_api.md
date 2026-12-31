@@ -264,6 +264,15 @@ result is bitwise that of `prefetch = false`.
 - `blockProfile()` reports `blocks_prefetched`, `prefetch_read_seconds` (part of
   `read_seconds`) and `prefetch_wait_seconds`.
 
+## Files that are not in the page cache
+
+On Linux every block read first asks the system for all bytes of the block
+(`src/io/backed_h5ad/read_hints.hpp`), so that the disk works on many requests at
+once. HDF5 alone waits for each chunk. This is independent of `prefetch`, has no
+option, and changes no result. It needs HDF5 1.10.10, 1.12.3, 1.14 or later for
+chunked files. `actionet::h5ad::MatrixReadAhead` does the same for a matrix that
+other code loads.
+
 ## Fused normal product and side products
 
 `MatrixOperator::normal_matmat(P, Y, Z)` computes `Y = S P` and `Z = S' Y`.

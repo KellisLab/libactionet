@@ -68,15 +68,29 @@ void copy_chunks(hid_t source, hid_t destination, std::size_t width, WritebackPa
     const auto dims = dataset_shape(source);
     const auto chunks = inspect_layout(source).chunks;
     const std::uint64_t count = chunk_count(dims, chunks);
+    if (count == 0) {
+        return;
+    }
     std::uint64_t chunk_bytes = width;
     for (const auto length : chunks) {
         chunk_bytes = checked_bytes(chunk_bytes, static_cast<std::size_t>(length));
     }
     const std::uint64_t per_section = std::max<std::uint64_t>(1, kCopySectionBytes / std::max<std::uint64_t>(1, chunk_bytes));
+    // Of a dense matrix, sections begin and end within a row of chunks.
+    const std::uint64_t per_row = count / (dims[0] / chunks[0] + (dims[0] % chunks[0] != 0));
+    auto ask = [&, hints = ReadHints(source)](std::uint64_t first) mutable {
+        const std::uint64_t begin = first / per_row;
+        const std::uint64_t end = (first + per_section - 1) / per_row + 1;
+        hints.will_read(begin * chunks[0], (end - begin) * chunks[0]);
+    };
     std::vector<hsize_t> offset(dims.size(), 0);
     BlockBuffer buffer;
     for (std::uint64_t next = 0; next < count;) {
         actionet::cancellation_point();
+        const auto ask_started = Clock::now();
+        if (next == 0) ask(0);
+        ask(next + per_section);
+        stats.source_read_seconds += elapsed_seconds(ask_started);
         std::uint64_t copied = 0;
         {
             const H5Guard guard;
@@ -134,7 +148,7 @@ void copy_values(hid_t source, hid_t destination, std::uint64_t cols, std::size_
     const std::uint64_t count = dataset_shape(source)[0];
     BlockBuffer buffer;
     void* values = reserve_buffer(buffer, static_cast<std::size_t>(checked_bytes(std::min(batch, count), width)));
-    copy_ranges(count, batch, width, width, writeback, stats,
+    copy_ranges(count, batch, width, width, ReadHints(source), writeback, stats,
         [&](std::uint64_t start, std::uint64_t n) {
             if (cols > 0) {
                 read_2d_rows_raw(source, type.get(), start, n, cols, values, "Failed to read dense source rows");
@@ -194,9 +208,14 @@ std::string checked_structure_path(OpenMatrix& source, hid_t destination_file, c
     const std::uint64_t batch = std::max<std::uint64_t>(1, std::min(max_bytes, kTransformBatchBytes) / (2 * width));
     const actionet::ExecutionPolicy team;
     BlockBuffer buffers[2];
+    ReadHints hints[] = {ReadHints(source.indices.get()), ReadHints(structure.indices.get())};
     for (std::uint64_t start = 0; start < source.info.nnz; start += batch) {
         actionet::cancellation_point();
         const std::uint64_t count = std::min(batch, source.info.nnz - start);
+        for (ReadHints& each : hints) {
+            if (start == 0) each.will_read(0, count);
+            each.will_read(start + count, batch);
+        }
         const auto bytes = static_cast<std::size_t>(checked_bytes(count, width));
         auto* expected = static_cast<unsigned char*>(reserve_buffer(buffers[0], bytes));
         auto* found = static_cast<unsigned char*>(reserve_buffer(buffers[1], bytes));

@@ -9,9 +9,9 @@
 //
 // Threading: every method takes an ``actionet::h5::H5Guard`` for its HDF5
 // calls and for nothing else (io/h5_guard.hpp).  Buffers are allocated before
-// the guard and values are converted and checked after it.  A reader has no
-// mutable state, but it belongs to one operator, and an operator is used from
-// one thread at a time.
+// the guard and values are converted and checked after it.  A reader belongs to
+// one operator, and an operator is used from one thread at a time.  The read of a
+// block may run on another thread, but no two reads at once: they change the hints.
 //
 // One file open per reader: ``open`` calls ``H5Fopen`` once, and the
 // constructors take over a file that is open already.
@@ -19,6 +19,7 @@
 #pragma once
 
 #include "_h5_utils.hpp"
+#include "read_hints.hpp"
 
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
 
@@ -127,7 +128,8 @@ namespace actionet::detail::h5 {
         /// destination leaves that dataset out. One section instead of two matters
         /// with an outer lock: each costs two round trips through the host's
         /// interpreter lock. No HDF5 call for ``count == 0``. Uses no OpenMP, so it
-        /// can run on a thread of its own.
+        /// can run on a thread of its own. Asks the system for all bytes of the range first
+        /// (read_hints.hpp).
         void read_block(unsigned long long start, unsigned long long count, void* indices_destination,
                         void* data_destination, bool data_as_double) const;
 
@@ -149,6 +151,8 @@ namespace actionet::detail::h5 {
         std::size_t data_item_size_ = 0;
         H5D_layout_t data_layout_ = H5D_LAYOUT_ERROR;
         hsize_t data_io_block_elements_ = 1;
+        mutable ReadHints data_hints_;
+        mutable ReadHints indices_hints_;
     };
 
     /// Reads of one dense (two-dimensional) H5AD matrix.
@@ -174,6 +178,7 @@ namespace actionet::detail::h5 {
 
         /// Rows ``[row_start, row_start + row_count)`` as double in row-major
         /// order: ``destination`` has room for ``row_count * cols()`` values.
+        /// Asks the system for all bytes of the range first (read_hints.hpp).
         void read_rows_double(std::uint64_t row_start, std::uint64_t row_count, double* destination) const;
 
     private:
@@ -181,6 +186,7 @@ namespace actionet::detail::h5 {
         Dataset dataset_;
 
         actionet::h5ad::MatrixInfo info_;
+        mutable ReadHints hints_;
     };
 
 } // namespace actionet::detail::h5

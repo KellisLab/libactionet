@@ -82,6 +82,8 @@ namespace actionet::detail::h5 {
         data_native_ = native_type_of(data_.get(), data_type_, "Failed to resolve the native type of sparse data");
         indices_native_ =
             native_type_of(indices_.get(), indices_type_, "Failed to resolve the native type of sparse indices");
+        data_hints_ = ReadHints(data_.get());
+        indices_hints_ = ReadHints(indices_.get());
     }
 
     SparseChunkReader::~SparseChunkReader() {
@@ -119,6 +121,8 @@ namespace actionet::detail::h5 {
         if (count == 0) {
             return;
         }
+        if (data_destination != nullptr) data_hints_.will_read(start, count);
+        if (indices_destination != nullptr) indices_hints_.will_read(start, count);
         // The reads below nest in this guard: one section.
         const H5Guard guard;
         if (data_destination != nullptr) {
@@ -149,6 +153,7 @@ namespace actionet::detail::h5 {
                  "BackedDenseMatrixOperator requires a dense H5AD matrix");
         dataset_ = std::move(matrix.object);
         info_ = std::move(matrix.info);
+        hints_ = ReadHints(dataset_.get());
     }
 
     DenseSlabReader::~DenseSlabReader() {
@@ -159,6 +164,7 @@ namespace actionet::detail::h5 {
 
     void DenseSlabReader::read_rows_double(std::uint64_t row_start, std::uint64_t row_count,
                                            double* destination) const {
+        hints_.will_read(row_start, row_count);
         read_2d_rows_raw(dataset_.get(), H5T_NATIVE_DOUBLE, row_start, row_count, info_.cols, destination,
                          "Failed to read dense slab");
     }

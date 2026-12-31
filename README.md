@@ -112,6 +112,7 @@ Only with `LIBACTIONET_ENABLE_HDF5=ON`:
 - `block_decode`: decode of one block: stored types, transforms, non-canonical rows and invalid indices.
 - `read_ahead`: the thread that reads the next block of a pass.
 - `backed_resident`: blocks kept in memory, the fused normal product, and read-ahead by the operator.
+- `read_hints`: the byte ranges that readers ask the disk for ahead of HDF5, against the stored bytes, and that every reader asks before it reads (Linux).
 - `persist_blocks`: the writers of persisted matrices, and failed writes (the failures are simulated on Linux only).
 
 ## R Package Build Notes

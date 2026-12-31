@@ -415,30 +415,22 @@ namespace actionet::detail::h5 {
 #endif
     }
 
-    /// Probe the HDF5 object type at ``group_path`` inside an open file.
+    /// The type of the HDF5 object at ``path`` inside an open file:
+    /// ``H5I_GROUP`` for sparse encodings (data/indices/indptr group layout),
+    /// ``H5I_DATASET`` for dense 2D arrays, ``H5I_BADID`` if nothing is there.
     ///
-    /// Returns ``H5O_TYPE_GROUP`` for sparse encodings (data/indices/indptr
-    /// group layout) and ``H5O_TYPE_DATASET`` for dense 2D arrays.  The caller
-    /// is responsible for closing ``file_id``.
+    /// Not H5Oget_info_by_name: its arguments depend on the HDF5 version, and
+    /// before 1.12 it goes through all chunks of a dataset to measure their index.
     ///
-    /// @throws std::runtime_error when the path does not exist.
-    inline H5O_type_t probe_object_type(hid_t file_id,
-                                        const std::string& group_path,
-                                        const char* err_context) {
+    /// @throws std::runtime_error when the object exists but cannot be opened.
+    inline H5I_type_t probe_object_type(hid_t file_id, const std::string& path) {
         const H5Guard guard;
-        H5O_info_t info;
-#if H5_VERSION_GE(1, 12, 0)
-        herr_t status = H5Oget_info_by_name(file_id, group_path.c_str(), &info,
-                                            H5O_INFO_BASIC, H5P_DEFAULT);
-#else
-        herr_t status = H5Oget_info_by_name(file_id, group_path.c_str(), &info,
-                                            H5P_DEFAULT);
-#endif
-        if (status < 0) {
-            throw std::runtime_error(
-                std::string(err_context) + ": path not found: " + group_path);
+        const Handle<H5Oclose> object(H5Oopen(file_id, path.c_str(), H5P_DEFAULT));
+        if (object) return H5Iget_type(object.get());
+        if (H5Oexists_by_name(file_id, path.c_str(), H5P_DEFAULT) > 0) {
+            throw std::runtime_error("Failed to open the HDF5 object at '" + path + "'");
         }
-        return info.type;
+        return H5I_BADID;
     }
 
     // ------------------------------------------------------------------

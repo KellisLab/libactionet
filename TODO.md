@@ -95,6 +95,12 @@
   * **Output change (T3):** feature specificity of sparse input with negative values. `C_archetypeFeatureSpecificitySparse` and `C_computeFeatureSpecificitySparse` give the scores of the matrix with its stored values shifted by the minimum, as in the first version. Before, the counts ignored the shift and the scores were meaningless. Dense input with a nonzero minimum changes slightly.
   * `<hdf5.h>` is no longer included by the public backed headers. Code that relied on that must include it.
   * If the R package shares one libhdf5 with another package that calls it from other threads (`rhdf5`, `hdf5r`), install the outer lock of `io/h5_guard.hpp`. R itself is single-threaded, so nothing is needed by default.
+* `actionet-r` after bumping past P9 (transfers of H5AD matrices, 2026-12-31; see `context/DECISIONS.md` "Transfers of H5AD matrices"). The package at `bfaf1e8` builds against it without changes and passes its tests (94 of 94, Linux, 2026-12-31). It builds without HDF5, so these notes matter only once R reads or writes `.h5ad` files natively:
+  * `src/io/backed_h5ad/h5ad_matrix_io.cpp` is six files now, and `read_hints.cpp` is new. A build that lists sources by name must add them.
+  * `h5ad::copy_matrix` has two new last parameters with defaults: a copy can share the `indices` and `indptr` of a matrix that is in the destination already. It copies stored bytes without decompression where it can.
+  * `h5ad::TransferStats` has two new fields, `bytes_copied_raw` and `bytes_decoded`. Transfers can be cancelled.
+  * `BackedSparseMatrixOperator::filterStats` gives the sums and counts of a masked submatrix in one pass (for the cell and gene filter).
+  * `h5ad::MatrixReadAhead` asks the disk for a whole matrix while other code loads it. The transfers and the operators do this for their own reads (Linux only, no option).
 
 ## Secondary
 * Compile to Windows x86

@@ -134,6 +134,10 @@ void write_fixture(const std::string& path) {
     write_dense(file, "/dense", H5T_IEEE_F32LE, true);
     write_dense(file, "/dense_f64", H5T_IEEE_F64LE, false);
     write_dense(file, "/dense_i32", H5T_STD_I32LE, false);
+    const hid_t named_type = H5Tcopy(H5T_IEEE_F64LE);
+    require(H5Tcommit2(file, "/named_type", named_type, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT) >= 0,
+            "failed to write a named type");
+    H5Tclose(named_type);
     H5Fclose(file);
 }
 
@@ -633,6 +637,8 @@ void check_throwing_constructors_leak_nothing(const std::string& path) {
          [&] { Sparse op(path, "/csr", 2, good_scale, false, 1.0, 0, 0.0); }},
         {"dense: a sparse matrix", "requires a dense H5AD matrix", [&] { Dense op(path, "/csr", 2); }},
         {"dense: missing path", "H5AD matrix path does not exist", [&] { Dense op(path, "/nowhere", 2); }},
+        {"dense: neither a dataset nor a group", "must be a dataset or sparse group",
+         [&] { Dense op(path, "/named_type", 2); }},
         {"dense: log_scale negative", "log_scale must be finite and > 0",
          [&] { Dense op(path, "/dense", 2, {}, true, -1.0); }},
         {"dense: row_scale_factors length", "row_scale_factors length must equal n_obs",
@@ -643,6 +649,8 @@ void check_throwing_constructors_leak_nothing(const std::string& path) {
          [&] { actionet::createBackedOperator(path, "/wrong_encoding", 2); }},
         {"factory: missing path", "createBackedOperator: path not found: /nowhere",
          [&] { actionet::createBackedOperator(path, "/nowhere", 2); }},
+        {"factory: neither a dataset nor a group", "is neither a group (sparse) nor a dataset (dense)",
+         [&] { actionet::createBackedOperator(path, "/named_type", 2); }},
         {"factory: sparse log_scale", "log_scale must be finite and > 0",
          [&] { actionet::createBackedOperator(path, "/csr", 2, {}, true, 0.0); }},
         {"factory: dense log_scale", "log_scale must be finite and > 0",

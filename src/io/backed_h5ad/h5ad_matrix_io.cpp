@@ -1,7 +1,9 @@
 #include "matrix_io_parts.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <numeric>
+#include <thread>
 
 namespace actionet::h5ad {
 
@@ -113,6 +115,57 @@ ValidationReport validate_matrix(const std::string& file_path,
     }
     return report;
 }
+
+struct MatrixReadAhead::State {
+    H5File file;
+    OpenMatrix matrix;
+    std::vector<ReadHints> hints;
+    std::vector<std::uint64_t> pieces;  // rows or values of about 16 MB, for each of the hints
+    std::uint64_t rows = 0;
+    std::atomic<std::uint64_t> asked{0};
+    std::atomic<bool> stop{false};
+    std::thread thread;
+
+    void ask_for_all() noexcept {
+        for (std::size_t i = 0; i < hints.size(); ++i) {
+            for (std::uint64_t start = 0; start < rows && !stop; start += pieces[i]) {
+                asked += hints[i].will_read(start, pieces[i]);
+            }
+        }
+    }
+};
+
+MatrixReadAhead::MatrixReadAhead(const std::string& file_path, const std::string& group_path)
+    : state_(std::make_unique<State>()) {
+    State& state = *state_;
+    state.file = open_readonly(file_path, "read_ahead");
+    state.matrix = open_matrix(state.file.get(), group_path, false);
+    const MatrixInfo& info = state.matrix.info;
+    const auto add = [&](hid_t dataset, std::uint64_t row_bytes) {
+        ReadHints hints(dataset, 0);
+        // Finds the chunks now: the thread must not wait for the lock of the read it is to help.
+        (void)hints.byte_ranges(0, 1);
+        if (!hints.active()) return;
+        state.hints.push_back(std::move(hints));
+        state.pieces.push_back(std::max<std::uint64_t>(1, (std::uint64_t{16} << 20) / std::max<std::uint64_t>(1, row_bytes)));
+    };
+    if (info.encoding == MatrixEncoding::Dense) {
+        state.rows = info.rows;
+        add(state.matrix.object.get(), checked_bytes(info.cols, info.data_item_size));
+    } else {
+        state.rows = info.nnz;
+        add(state.matrix.data.get(), info.data_item_size);
+        add(state.matrix.indices.get(), info.indices_item_size);
+    }
+    if (!state.hints.empty()) state.thread = std::thread(&State::ask_for_all, &state);
+}
+
+MatrixReadAhead::~MatrixReadAhead() {
+    state_->stop = true;
+    if (state_->thread.joinable()) state_->thread.join();
+}
+
+std::uint64_t MatrixReadAhead::bytes_asked() const noexcept { return state_->asked; }
 
 TransferStats subset_matrix(const std::string& source_file_path,
                             const std::string& source_group_path,

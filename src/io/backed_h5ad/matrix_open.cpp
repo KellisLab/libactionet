@@ -179,10 +179,8 @@ std::string layout_name(H5D_layout_t layout) {
             return "contiguous";
         case H5D_CHUNKED:
             return "chunked";
-#if H5_VERSION_GE(1, 10, 0)
         case H5D_VIRTUAL:
             return "virtual";
-#endif
         default:
             return "unknown";
     }
@@ -438,18 +436,10 @@ OpenMatrix open_matrix_handles(hid_t file, const std::string& raw_path) {
     // far are closed after the guard is gone, each under its own.
     OpenMatrix out;
     const H5Guard guard;
-    H5O_info_t object_info;
-#if H5_VERSION_GE(1, 12, 0)
-    check_h5(H5Oget_info_by_name(file, path.c_str(), &object_info,
-                                 H5O_INFO_BASIC, H5P_DEFAULT) >= 0,
-             "H5AD matrix path does not exist");
-#else
-    check_h5(H5Oget_info_by_name(file, path.c_str(), &object_info,
-                                 H5P_DEFAULT) >= 0,
-             "H5AD matrix path does not exist");
-#endif
+    const H5I_type_t object_type = actionet::detail::h5::probe_object_type(file, path);
+    check_h5(object_type != H5I_BADID, "H5AD matrix path does not exist");
 
-    if (object_info.type == H5O_TYPE_DATASET) {
+    if (object_type == H5I_DATASET) {
         out.object.reset(H5Dopen2(file, path.c_str(), H5P_DEFAULT));
         check_h5(static_cast<bool>(out.object), "Failed to open dense H5AD matrix");
         const auto dims = dataset_shape(out.object.get());
@@ -477,7 +467,7 @@ OpenMatrix open_matrix_handles(hid_t file, const std::string& raw_path) {
         return out;
     }
 
-    if (object_info.type != H5O_TYPE_GROUP) {
+    if (object_type != H5I_GROUP) {
         throw std::runtime_error("H5AD matrix must be a dataset or sparse group");
     }
     out.group.reset(H5Gopen2(file, path.c_str(), H5P_DEFAULT));

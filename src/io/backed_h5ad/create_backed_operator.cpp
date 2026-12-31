@@ -32,10 +32,12 @@ namespace actionet {
         // If a step throws, the RAII owners close what is open.
         detail::h5::File file(detail::h5::open_h5_readonly(
             file_path, "createBackedOperator", detail::h5::kOperatorSieveBytes));
-        const H5O_type_t obj_type = detail::h5::probe_object_type(
-            file.get(), group_path, "createBackedOperator");
+        const H5I_type_t obj_type = detail::h5::probe_object_type(file.get(), group_path);
+        if (obj_type == H5I_BADID) {
+            throw std::runtime_error("createBackedOperator: path not found: " + group_path);
+        }
 
-        if (obj_type == H5O_TYPE_GROUP) {
+        if (obj_type == H5I_GROUP) {
             auto reader = std::make_unique<detail::h5::SparseChunkReader>(std::move(file), group_path);
             // Not make_shared: the constructor that takes a reader is private.
             return std::shared_ptr<BackedSparseMatrixOperator>(new BackedSparseMatrixOperator(
@@ -52,7 +54,7 @@ namespace actionet {
                 resident_budget_bytes,
                 fuse_normal,
                 prefetch));
-        } else if (obj_type == H5O_TYPE_DATASET) {
+        } else if (obj_type == H5I_DATASET) {
             // A dense matrix is always streamed, with separate products and without
             // read-ahead: resident_budget_bytes, fuse_normal and prefetch are not used.
             const size_t slab_budget = io_target_chunk_bytes > 0

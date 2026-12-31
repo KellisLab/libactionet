@@ -775,7 +775,8 @@ inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of 
   reader; `open_matrix` is `inspect_matrix` on an open file. The public constructors open once themselves. Both
   operators open with a 4 KiB data sieve buffer.
 - The read helpers exist once, in `src/io/backed_h5ad/_h5_utils.hpp`: `read_1d_slice_raw`, `read_indices_slice`,
-  `read_integer_1d`, `read_double_points`, `read_2d_rows_raw`, `dataset_shape`. The transfer
+  `read_integer_1d`, `read_double_points`, `read_2d_rows_raw`, `dataset_shape`, and `probe_object_type` (dense or sparse; by opening
+  the object, because the arguments of `H5Oget_info_by_name` depend on the HDF5 version). The transfer
   engine and the readers call them. `SparseChunkReader` reads at the stored width into a caller's buffer (`read_block`,
   `read_data_native`, `read_indices_native`). `DenseSlabReader` has one read, rows converted to double
   (`read_rows_double`): the rework of the dense operator that needed more was left out (P8.13), and its readers were
@@ -1126,6 +1127,37 @@ failed writes".
 **Related:** `tests/test_persist_blocks.cpp`, which makes `fsync`, `sync_file_range` and single `pwrite` calls fail (Linux only).
 
 ---
+
+### Readers tell the disk what they will read next (user, 2026-12-31)
+
+**Decision:**
+
+- **`ReadHints`** (`src/io/backed_h5ad/read_hints.hpp`) finds the byte ranges of rows or values in the file and asks the system for
+  them with `posix_fadvise(WILLNEED)`, before HDF5 reads them. HDF5 still makes every read. No value, error or buffer changes.
+- **Transfers** (subsets, copies, transforms) ask for the next batch before they read the current one. For subsets a window of
+  `max_buffer_bytes` moves with the reads (`SpanHints`): a batch of scattered rows can touch most of a chunked file.
+- **Compute operators** ask for each block right before it is read, on the thread that reads it. The dense operator does so per slab.
+- **`MatrixReadAhead`** does it for a whole matrix, on a thread of its own, while other code (AnnData) loads it. The caller checks that the
+  page cache has room.
+- **The ranges are those that HDF5 reads:** whole chunks if they have filters or fit the chunk cache, and at least a sieve buffer of
+  contiguous data (since HDF5 2.1 also of uncached chunks). A hint for less leaves the rest to a read that waits.
+- **Requests of 128 kB.** Linux reads at most max(`read_ahead_kb`, `max_sectors_kb`) per call and drops the rest without an error.
+- **Cached data costs almost nothing:** one `preadv2(RWF_NOWAIT)` of a byte per MB, and no request if it is in the page cache.
+- **Chunk addresses** come from one `H5Dchunk_iter` per dataset, about 1 us per chunk, after 8 MB of it have been asked for.
+  `H5Dget_chunk_info` walks through all chunks before the one it looks for.
+- **No hints:** outside Linux; for chunked data with HDF5 before 1.10.10, 1.12.0 to 1.12.2; with a user block, another file driver, or more than
+  4M chunks; where the file system refuses. The reads are then as before.
+
+**Rationale:** HDF5 waits for every chunk. On a network disk that needs 0.8 ms per request, files that are not in the page cache were read at
+0.1-0.3 of 1.3 GB/s. Reading the chunks without HDF5 would be faster still for uncompressed files, but it would be a second reader to
+maintain, with filters and type conversions of its own.
+
+**Limits:** point reads of `data` in column takes, and single columns or rows of a take below 8 MB in total, wait as before.
+
+**Effect:** T0. Times: `plans/core_cleanup/linux_mkl/P9_LINUX_RESULTS.md` in actionet-python, Finding 1.
+
+**Tests:** `tests/test_read_hints.cpp` compares the ranges with the stored bytes, and watches `posix_fadvise` and `pread`: every
+transfer and reader asks for each byte before it is read.
 
 ### Transfers of H5AD matrices: one loop, stored bytes where possible (P9, 2026-12-31)
 

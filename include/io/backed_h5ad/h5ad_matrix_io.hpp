@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -183,6 +184,32 @@ MatrixInfo inspect_matrix(const std::string& file_path,
 ValidationReport validate_matrix(const std::string& file_path,
                                  const std::string& group_path,
                                  ValidationLevel level = ValidationLevel::Structural);
+
+/// Lets the disk read a matrix ahead while other code loads all of it into memory. HDF5, and
+/// so h5py, waits for one chunk after the other, which takes several times as long if the file
+/// is not in the page cache. The functions of this library do this for their own reads.
+///
+/// The constructor opens the file and starts a thread, which asks the system for all bytes of
+/// the matrix at the speed of the disk and makes no HDF5 call. It throws like
+/// ``inspect_matrix``. The destructor ends the thread. No result depends on it.
+///
+/// The page cache holds what is asked for and not loaded yet, in the worst case the stored
+/// matrix, so the caller makes sure that there is room for it. Where the platform or HDF5
+/// gives no way to ask (see read_hints.hpp), nothing happens.
+class MatrixReadAhead {
+public:
+    MatrixReadAhead(const std::string& file_path, const std::string& group_path);
+    ~MatrixReadAhead();
+    MatrixReadAhead(const MatrixReadAhead&) = delete;
+    MatrixReadAhead& operator=(const MatrixReadAhead&) = delete;
+
+    /// Bytes of the file that were asked for so far.
+    std::uint64_t bytes_asked() const noexcept;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 /// Write a row/column subset from one H5AD matrix into another HDF5 file.
 ///

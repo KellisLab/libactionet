@@ -162,6 +162,57 @@ struct ReadPlanner {
     }
 };
 
+// The hints of a transfer: asks the system for the spans of a batch and then for those of the
+// batch after it, at most about `window` bytes ahead of the reads. A batch of scattered rows can
+// touch most of a chunked file, which must not fill the page cache.
+class SpanHints {
+public:
+    SpanHints(std::vector<ReadHints> hints, std::uint64_t window) : hints_(std::move(hints)), window_(window) {}
+
+    // Call when `batch` is planned. `most` is the largest limit of a batch (ReadPlanner::plan):
+    // the next one can turn out shorter than it is planned here.
+    void start(const ReadPlanner& planner, const SliceBatch& batch, std::uint64_t most) {
+        active_ = std::any_of(hints_.begin(), hints_.end(), [](const ReadHints& each) { return each.active(); });
+        if (!active_) return;
+        const bool as_planned = batch.begin > 0 && batch.begin == next_.begin && batch.end == next_.end;
+        const bool all_asked = as_planned && asked_.size() == batch_spans_ + next_.spans.size();
+        batch_spans_ = batch.spans.size();
+        asked_.assign(all_asked ? batch_spans_ : 0, 0);
+        ahead_ = 0;
+        reading_ = 0;
+        if (batch.end < planner.selection.size()) {
+            planner.plan(batch.end, most, next_);
+        } else {
+            next_.spans.clear();
+        }
+    }
+
+    // Call before each span of the batch is read, in their order.
+    void before_read(const SliceBatch& batch) {
+        if (!active_) return;
+        if (reading_ > 0) ahead_ -= asked_[reading_ - 1];
+        ++reading_;
+        while (asked_.size() < batch_spans_ + next_.spans.size() && (ahead_ < window_ || asked_.size() < reading_)) {
+            const std::size_t i = asked_.size();
+            const ReadSpan& span = i < batch_spans_ ? batch.spans[i] : next_.spans[i - batch_spans_];
+            std::uint64_t bytes = 0;
+            for (ReadHints& each : hints_) bytes += each.will_read(span.start, span.stop - span.start);
+            asked_.push_back(bytes);
+            ahead_ += bytes;
+        }
+    }
+
+private:
+    std::vector<ReadHints> hints_;  // of the datasets that are read
+    std::uint64_t window_;
+    bool active_ = false;
+    SliceBatch next_;
+    std::size_t batch_spans_ = 0;
+    std::vector<std::uint64_t> asked_;  // bytes of each span that was asked for: of the batch, then of the next
+    std::uint64_t ahead_ = 0;           // of them, not read yet
+    std::size_t reading_ = 0;           // spans of the batch that are read, with the current one
+};
+
 // f(slice, skip, length) for the parts of the slices that hold the values [begin, end) of a
 // batch: `length` values of its slice number `slice`, after the first `skip`.
 template <class F>
@@ -469,6 +520,7 @@ actionet::h5ad::TransferStats transfer_compressed(
     BlockBuffer value_buffer;
     BlockBuffer index_buffer;
     SliceBatch batch;
+    SpanHints hints({ReadHints(source.data.get()), ReadHints(source.indices.get())}, options.max_buffer_bytes);
     std::vector<std::uint64_t> placed;  // values that the blocks before a block give
     std::vector<std::uint64_t> kept;    // values that a slice gives in the block of its last value, up to that
     std::vector<long long> offsets(1, 0);
@@ -478,6 +530,7 @@ actionet::h5ad::TransferStats transfer_compressed(
         const auto plan_started = Clock::now();
         planner.plan(batch.end, whole_slices ? std::min(values.room(), indices.room())
                                              : std::numeric_limits<std::uint64_t>::max(), batch);
+        hints.start(planner, batch, whole_slices ? pack_capacity : std::numeric_limits<std::uint64_t>::max());
         stats.planning_seconds += elapsed_seconds(plan_started);
 
         const std::uint64_t reserved = std::max(batch.read, std::min(read_capacity, source.info.nnz));
@@ -487,6 +540,7 @@ actionet::h5ad::TransferStats transfer_compressed(
             index_buffer, static_cast<std::size_t>(checked_bytes(reserved, index_width))));
         for (const ReadSpan& span : batch.spans) {
             read_span(span, 1, source_width, 2, options.collect_span_stats, stats, [&] {
+                hints.before_read(batch);
                 read_1d_slice_raw(source.data.get(), value_type.get(), span.start, span.stop - span.start,
                                   source_values + span.at * value_width, "Failed to read HDF5 dataset span");
                 read_index_batch(source.indices.get(), stored_index, span.start, span.stop - span.start,
@@ -670,10 +724,12 @@ actionet::h5ad::TransferStats subset_dense(
         WritebackPacer writeback(destination_file);
         BlockBuffer row_buffer;
         SliceBatch batch;
+        SpanHints hints({ReadHints(source.object.get())}, options.max_buffer_bytes);
         stats.planning_seconds = elapsed_seconds(planning_started);
         while (batch.end < rows.size()) {
             const auto plan_started = Clock::now();
             planner.plan(batch.end, packed.room(), batch);
+            hints.start(planner, batch, pack_capacity);
             stats.planning_seconds += elapsed_seconds(plan_started);
 
             auto* source_rows = static_cast<unsigned char*>(reserve_buffer(
@@ -681,6 +737,7 @@ actionet::h5ad::TransferStats subset_dense(
             auto* output = packed.next();
             for (const ReadSpan& span : batch.spans) {
                 read_span(span, source.info.cols, value_width, 1, options.collect_span_stats, stats, [&] {
+                    hints.before_read(batch);
                     read_2d_rows_raw(source.object.get(), value_type.get(), span.start, span.stop - span.start,
                                      source.info.cols, source_rows, "Failed to read dense source rows");
                 });
