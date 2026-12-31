@@ -123,6 +123,14 @@ if (LIBACTIONET_ENABLE_HDF5)
     target_link_libraries(test_backed_resident PRIVATE actionet)
     add_test(NAME backed_resident COMMAND test_backed_resident)
 
+    # The writers of persisted matrices: float32 conversion, value loops, pacing of
+    # the writeback, failed writes. Includes a private header of
+    # src/io/backed_h5ad; replaces fsync and sync_file_range on Linux.
+    add_executable(test_persist_blocks test_persist_blocks.cpp)
+    target_link_libraries(test_persist_blocks PRIVATE actionet)
+    target_include_directories(test_persist_blocks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)
+    add_test(NAME persist_blocks COMMAND test_persist_blocks)
+
     # Benchmark, not a test: ./bench_lanczos_block_size --help
     add_executable(bench_lanczos_block_size bench_lanczos_block_size.cpp)
     target_link_libraries(bench_lanczos_block_size PRIVATE actionet)

@@ -2,9 +2,12 @@
 #include "io/backed_h5ad/lazy_transform.hpp"
 
 #include "_h5_utils.hpp"
+#include "block_decode.hpp"
 #include "chunk_reader.hpp"
+#include "persist_blocks.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -12,6 +15,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -24,7 +28,11 @@
 //   one per read and per write (inside the helpers), one for the flush, and
 //   one for the inventory of the result.  Planning, packing, the transform and
 //   every conversion of values run between guards, never inside one;
-// - fsync runs outside (flush_and_fsync_file).
+// - fsync and the pacing of the writeback run outside (flush_and_fsync_file,
+//   WritebackPacer).
+//
+// Threads: the value loops of the transforms run on the team of the process
+// (for_value_blocks).  Everything else runs on the calling thread.
 //
 // No function here has a cancellation point.
 
@@ -33,23 +41,24 @@ namespace {
 using actionet::detail::h5::check_h5;
 using actionet::detail::h5::dataset_shape;
 using actionet::detail::h5::flush_and_fsync_file;
+using actionet::detail::h5::for_value_blocks;
+using actionet::detail::h5::kIncrementalFsyncBytes;
+using actionet::detail::h5::kTransformBatchBytes;
+using actionet::detail::h5::narrow_like_hdf5;
 using actionet::detail::h5::OpenMatrix;
 using actionet::detail::h5::read_1d_slice_raw;
 using actionet::detail::h5::read_2d_rows_raw;
 using actionet::detail::h5::read_indices_slice;
 using actionet::detail::h5::read_integer_1d;
+using actionet::detail::h5::WritebackPacer;
+using actionet::backed::BlockBuffer;
+using actionet::backed::detail::reserve_buffer;
 using actionet::h5::H5Guard;
 using Clock = std::chrono::steady_clock;
 
 double elapsed_seconds(Clock::time_point started) {
     return std::chrono::duration<double>(Clock::now() - started).count();
 }
-
-// Drain accumulated dirty output pages to disk roughly every this many bytes
-// written, instead of leaving the whole multi-GB output dirty for a single
-// trailing fsync. 512 MiB overlaps writeback with ongoing packing/reads while
-// keeping the periodic-flush count small on atlas-scale transfers.
-constexpr std::uint64_t kIncrementalFsyncBytes = 512ULL * 1024ULL * 1024ULL;
 
 using H5File = actionet::detail::h5::File;
 using H5Group = actionet::detail::h5::Group;
@@ -951,7 +960,8 @@ H5Dataset create_1d_dataset(
     hid_t source_dataset,
     std::uint64_t initial_size,
     bool extendable,
-    actionet::h5ad::LayoutPolicy policy) {
+    actionet::h5ad::LayoutPolicy policy,
+    bool written_in_chunks = false) {
     const hsize_t dims[1] = {static_cast<hsize_t>(initial_size)};
     const hsize_t maxdims[1] = {extendable ? H5S_UNLIMITED :
                                 static_cast<hsize_t>(initial_size)};
@@ -959,10 +969,133 @@ H5Dataset create_1d_dataset(
     H5Space space(H5Screate_simple(1, dims, extendable ? maxdims : nullptr));
     check_h5(static_cast<bool>(space), "Failed to create destination HDF5 dataspace");
     H5Property dcpl = dataset_dcpl(source_dataset, {dims[0]}, extendable, policy);
+    H5Property dapl(H5Pcreate(H5P_DATASET_ACCESS));
+    check_h5(static_cast<bool>(dapl), "Failed to create destination HDF5 access properties");
+    if (written_in_chunks && H5Pget_layout(dcpl.get()) == H5D_CHUNKED &&
+        H5Pget_nfilters(dcpl.get()) == 0) {
+        // The caller writes every value once, whole chunks at a time.  Without
+        // a chunk cache they go from its buffer to the file.  For a new chunk
+        // HDF5 does that only if it need not fill the chunk first.
+        check_h5(H5Pset_chunk_cache(dapl.get(), 1, 0, 1.0) >= 0,
+                 "Failed to configure the destination HDF5 chunk cache");
+        check_h5(H5Pset_fill_time(dcpl.get(), H5D_FILL_TIME_NEVER) >= 0,
+                 "Failed to configure the destination HDF5 fill time");
+    }
     H5Dataset dataset(H5Dcreate2(parent, name, file_type, space.get(), H5P_DEFAULT,
-                                 dcpl.get(), H5P_DEFAULT));
+                                 dcpl.get(), dapl.get()));
     check_h5(static_cast<bool>(dataset), "Failed to create destination HDF5 dataset");
     return dataset;
+}
+
+// Reopen a 1-D dataset of the source without a chunk cache, for reads of whole
+// chunks, if it is chunked and not filtered.  It has to be closed first: HDF5
+// keeps the cache of an open dataset, whatever a second open asks for.
+void reopen_for_chunk_reads(const OpenMatrix& source, const char* name, H5Dataset& dataset) {
+    const H5Guard guard;
+    const DatasetLayout layout = inspect_layout(dataset.get());
+    if (!layout.chunked || layout.filtered) {
+        return;
+    }
+    H5Property dapl(H5Pcreate(H5P_DATASET_ACCESS));
+    check_h5(static_cast<bool>(dapl) && H5Pset_chunk_cache(dapl.get(), 1, 0, 1.0) >= 0,
+             "Failed to configure the source HDF5 chunk cache");
+    dataset.reset();
+    dataset.reset(H5Dopen2(source.group.get(), name, dapl.get()));
+    check_h5(static_cast<bool>(dataset), "Failed to reopen a source HDF5 dataset");
+}
+
+// Elements (rows of a dense matrix) of one batch of a transform that writes
+// `dataset`: as many as fit kTransformBatchBytes, in whole chunks if at least one
+// fits.  A larger chunk that is filtered gets a batch of its own if it fits
+// `max_bytes`: every batch that touches a part of it would decompress and
+// compress all of it.
+std::uint64_t transform_batch(hid_t dataset, std::size_t max_bytes, std::size_t bytes_per_element) {
+    const std::size_t width = std::max<std::size_t>(1, bytes_per_element);
+    const std::uint64_t batch =
+        std::max<std::uint64_t>(1, std::min(kTransformBatchBytes, max_bytes) / width);
+    const DatasetLayout layout = inspect_layout(dataset);
+    if (!layout.chunked || layout.chunks[0] == 0) {
+        return batch;
+    }
+    const std::uint64_t chunk = layout.chunks[0];
+    if (chunk <= batch) {
+        return batch - batch % chunk;
+    }
+    return layout.filtered && chunk <= max_bytes / width ? chunk : batch;
+}
+
+// The memory type for stored indices that needs no conversion for int32, and
+// otherwise holds every value of the stored type.
+enum class IndexMemory { Int32, Int64, UInt64 };
+
+IndexMemory index_memory(hid_t dataset) {
+    const H5Guard guard;
+    H5Type type(H5Dget_type(dataset));
+    check_h5(static_cast<bool>(type), "Failed to inspect sparse indices dtype");
+    if (H5Tget_sign(type.get()) == H5T_SGN_NONE) {
+        return IndexMemory::UInt64;
+    }
+    return H5Tget_size(type.get()) <= sizeof(std::int32_t) ? IndexMemory::Int32 : IndexMemory::Int64;
+}
+
+std::size_t index_memory_size(IndexMemory memory) {
+    return memory == IndexMemory::Int32 ? sizeof(std::int32_t) : sizeof(std::int64_t);
+}
+
+// Read indices as they are, into `buffer`.
+void read_index_batch(hid_t dataset, IndexMemory memory, std::uint64_t start, std::uint64_t count, void* buffer) {
+    if (memory == IndexMemory::UInt64) {
+        read_1d_slice_raw(dataset, H5T_NATIVE_ULLONG, start, count, buffer,
+                          "Failed to read unsigned sparse indices slice");
+    } else {
+        read_1d_slice_raw(dataset, memory == IndexMemory::Int32 ? H5T_NATIVE_INT32 : H5T_NATIVE_LLONG,
+                          start, count, buffer, "Failed to read signed sparse indices slice");
+    }
+}
+
+// f(const T*) with the indices of a batch.
+template <class F>
+void visit_index_batch(IndexMemory memory, const void* buffer, F&& f) {
+    switch (memory) {
+        case IndexMemory::Int32: f(static_cast<const std::int32_t*>(buffer)); return;
+        case IndexMemory::Int64: f(static_cast<const std::int64_t*>(buffer)); return;
+        case IndexMemory::UInt64: f(static_cast<const std::uint64_t*>(buffer)); return;
+    }
+}
+
+// Throws if an index of the batch is negative; if `extent` is given, also if one
+// is not below it.  A negative index is reported first, whatever the order.
+void check_index_batch(IndexMemory memory, const void* buffer, std::uint64_t count,
+                       const std::uint64_t* extent, const actionet::ExecutionPolicy& pol) {
+    if (memory == IndexMemory::UInt64 && extent == nullptr) {
+        return;
+    }
+    std::atomic<bool> negative{false};
+    std::atomic<bool> outside{false};
+    visit_index_batch(memory, buffer, [&](const auto* indices) {
+        using Index = std::remove_const_t<std::remove_pointer_t<decltype(indices)>>;
+        for_value_blocks(count, pol, [&](std::uint64_t begin, std::uint64_t end) {
+            Index lowest = indices[begin];
+            Index highest = indices[begin];
+            for (std::uint64_t i = begin; i < end; ++i) {
+                lowest = std::min(lowest, indices[i]);
+                highest = std::max(highest, indices[i]);
+            }
+            if constexpr (std::is_signed_v<Index>) {
+                if (lowest < 0) negative.store(true, std::memory_order_relaxed);
+                if (highest < 0) return;
+            }
+            if (extent != nullptr && static_cast<std::uint64_t>(highest) >= *extent) {
+                outside.store(true, std::memory_order_relaxed);
+            }
+        });
+    });
+    if (negative.load()) {
+        throw std::runtime_error("Sparse indices contain a negative value");
+    }
+    if (outside.load()) {
+        throw std::runtime_error("CSC transform encountered an out-of-bounds row index");
+    }
 }
 
 void write_1d(hid_t dataset, hid_t mem_type,
@@ -1505,8 +1638,8 @@ actionet::h5ad::TransferStats transfer_compressed(
     }
     // Drain any remaining dirty output pages to disk now, while the transfer
     // still owns the file, instead of deferring the whole tail to the Python
-    // commit fsync. Best-effort; final durability is still enforced by the
-    // caller before atomic publication.
+    // commit fsync. Final durability is still enforced by the caller before
+    // atomic publication; a write that fails here is thrown here.
     const auto final_fsync_started = Clock::now();
     flush_and_fsync_file(destination_file, false);
     stats.destination_fsync_seconds += elapsed_seconds(final_fsync_started);
@@ -1985,6 +2118,19 @@ double transform_value(
     return std::log(output + options.pseudocount) * options.log_scale;
 }
 
+// A transformed value in the type of the output.  float32 gets the value that
+// HDF5 would store for the double; this is the one place where a persisted
+// transform narrows.
+template <class Out>
+Out transformed(double value, double scale, const actionet::h5ad::TransformOptions& options) {
+    const double output = transform_value(value, scale, options);
+    if constexpr (std::is_same_v<Out, float>) {
+        return narrow_like_hdf5(output);
+    } else {
+        return output;
+    }
+}
+
 actionet::h5ad::TransferStats transform_dense(
     const OpenMatrix& source,
     hid_t destination_file,
@@ -2023,73 +2169,74 @@ actionet::h5ad::TransferStats transform_dense(
     stats.source = source.info;
     stats.selected_source_bytes = checked_bytes(
         source.info.rows * source.info.cols, source.info.data_item_size);
-    const std::size_t bytes_per_row =
-        static_cast<std::size_t>(checked_bytes(
-            source.info.cols, sizeof(double) * 2));
-    const std::size_t rows_by_memory = std::max<std::size_t>(
-        1, options.transfer.max_buffer_bytes /
-               std::max<std::size_t>(1, bytes_per_row));
-    const std::size_t row_batch = std::max<std::size_t>(
-        1, std::min(rows_by_memory, options.transfer.max_rows_per_batch));
-
-    const std::size_t transform_dense_output_item_size =
-        options.output_dtype == actionet::h5ad::TransformDType::Float32 ? 4 : 8;
-    const std::size_t transform_dense_row_bytes = static_cast<std::size_t>(
-        checked_bytes(source.info.cols, transform_dense_output_item_size));
-    std::uint64_t transform_dense_bytes_since_fsync = 0;
+    const bool narrow = options.output_dtype == actionet::h5ad::TransformDType::Float32;
+    const std::size_t output_width = narrow ? sizeof(float) : sizeof(double);
+    const std::uint64_t cols = source.info.cols;
+    // A row takes its doubles and, for float32 output, the narrowed copy.
+    const std::size_t bytes_per_row = static_cast<std::size_t>(checked_bytes(
+        cols, sizeof(double) + (narrow ? sizeof(float) : 0)));
+    const std::uint64_t row_batch = std::min<std::uint64_t>(
+        transform_batch(destination.get(), options.transfer.max_buffer_bytes, bytes_per_row),
+        options.transfer.max_rows_per_batch);
+    const actionet::ExecutionPolicy team;
+    WritebackPacer writeback(destination_file);
+    BlockBuffer value_buffer;
+    BlockBuffer narrow_buffer;
 
     for (std::uint64_t row_start = 0;
          row_start < source.info.rows;
          row_start += row_batch) {
         const std::uint64_t row_count = std::min<std::uint64_t>(
             row_batch, source.info.rows - row_start);
-        const std::uint64_t element_count = row_count * source.info.cols;
-        std::vector<double> values(static_cast<std::size_t>(element_count), 0.0);
+        const std::uint64_t element_count = row_count * cols;
+        auto* values = static_cast<double*>(reserve_buffer(
+            value_buffer, static_cast<std::size_t>(checked_bytes(element_count, sizeof(double)))));
         const auto read_started = Clock::now();
         read_2d_rows_raw(
             source.object.get(), H5T_NATIVE_DOUBLE, row_start, row_count,
-            source.info.cols, values.data(),
-            "Failed to read dense source rows");
+            cols, values, "Failed to read dense source rows");
         stats.source_read_seconds += elapsed_seconds(read_started);
         ++stats.hdf5_read_calls;
         stats.source_bytes_read += checked_bytes(
             element_count, source.info.data_item_size);
 
         const auto packing_started = Clock::now();
-        for (std::uint64_t local_row = 0; local_row < row_count; ++local_row) {
-            const double scale =
-                options.row_scale[static_cast<std::size_t>(row_start + local_row)];
-            const std::uint64_t offset = local_row * source.info.cols;
-            for (std::uint64_t col = 0; col < source.info.cols; ++col) {
-                values[static_cast<std::size_t>(offset + col)] = transform_value(
-                    values[static_cast<std::size_t>(offset + col)], scale, options);
-            }
+        const auto transform_into = [&](auto* output) {
+            using Out = std::remove_pointer_t<decltype(output)>;
+            for_value_blocks(element_count, team, [&](std::uint64_t begin, std::uint64_t end) {
+                for (std::uint64_t i = begin; i < end;) {
+                    const std::uint64_t local_row = i / cols;
+                    const std::uint64_t row_end = std::min(end, (local_row + 1) * cols);
+                    const double scale = options.row_scale[static_cast<std::size_t>(row_start + local_row)];
+                    for (; i < row_end; ++i) {
+                        output[i] = transformed<Out>(values[i], scale, options);
+                    }
+                }
+            });
+        };
+        const void* output = values;
+        if (narrow) {
+            auto* narrowed = static_cast<float*>(reserve_buffer(
+                narrow_buffer, static_cast<std::size_t>(checked_bytes(element_count, sizeof(float)))));
+            transform_into(narrowed);
+            output = narrowed;
+        } else {
+            transform_into(values);
         }
         stats.packing_seconds += elapsed_seconds(packing_started);
         stats.peak_buffer_bytes = std::max<std::uint64_t>(
-            stats.peak_buffer_bytes,
-            checked_bytes(values.size(), sizeof(double)));
+            stats.peak_buffer_bytes, value_buffer.capacity() + narrow_buffer.capacity());
 
         const auto write_started = Clock::now();
-        // The in-memory transform buffer is always double, but the destination
-        // dataset dtype is authoritative (H5T_IEEE_F32LE under Float32). Passing
-        // H5T_NATIVE_DOUBLE as the memory type lets HDF5 narrow double->float32
-        // per element at write time. This single narrowing point is intentional;
-        // do not "fix" it by widening the on-disk dtype.
         write_dense_rows(
-            destination.get(), H5T_NATIVE_DOUBLE, row_start, row_count,
-            source.info.cols, values.data());
+            destination.get(), narrow ? H5T_NATIVE_FLOAT : H5T_NATIVE_DOUBLE,
+            row_start, row_count, cols, output);
         stats.destination_write_seconds += elapsed_seconds(write_started);
         ++stats.hdf5_write_calls;
         ++stats.span_count;
-        transform_dense_bytes_since_fsync +=
-            checked_bytes(row_count, transform_dense_row_bytes);
-        if (transform_dense_bytes_since_fsync >= kIncrementalFsyncBytes) {
-            const auto fsync_started = Clock::now();
-            flush_and_fsync_file(destination_file, true);
-            stats.destination_fsync_seconds += elapsed_seconds(fsync_started);
-            transform_dense_bytes_since_fsync = 0;
-        }
+        const auto writeback_started = Clock::now();
+        writeback.wrote(checked_bytes(element_count, output_width));
+        stats.destination_fsync_seconds += elapsed_seconds(writeback_started);
     }
 
     const auto flush_started = Clock::now();
@@ -2109,8 +2256,7 @@ actionet::h5ad::TransferStats transform_dense(
     stats.destination = source.info;
     stats.destination.data_item_size = output_item_size;
     // Verify the dtype we actually created on disk (H5T_IEEE_F32LE / F64LE)
-    // matches the recorded width, independent of the double working buffer
-    // that HDF5 narrows at write time. This check and the inventory of the
+    // matches the recorded width. This check and the inventory of the
     // destination are one guarded section.
     const H5Guard inventory_guard;
     {
@@ -2129,7 +2275,7 @@ actionet::h5ad::TransferStats transform_dense(
 }
 
 actionet::h5ad::TransferStats transform_compressed(
-    const OpenMatrix& source,
+    OpenMatrix& source,
     hid_t destination_file,
     const std::string& destination_path,
     const actionet::h5ad::TransformOptions& options) {
@@ -2204,10 +2350,20 @@ actionet::h5ad::TransferStats transform_compressed(
             ? H5T_IEEE_F32LE : H5T_IEEE_F64LE;
         destination_data = create_1d_dataset(
             destination_group.get(), "data", output_data_type, source.data.get(),
-            source.info.nnz, false, options.transfer.layout_policy);
+            source.info.nnz, false, options.transfer.layout_policy, true);
     }
 
     TransferStats stats;
+    const actionet::ExecutionPolicy team;
+    WritebackPacer writeback(destination_file);
+    const auto paced = [&](std::uint64_t bytes) {
+        const auto started = Clock::now();
+        writeback.wrote(bytes);
+        stats.destination_fsync_seconds += elapsed_seconds(started);
+    };
+    const IndexMemory stored_index = index_memory(source.indices.get());
+    const std::size_t stored_index_size = index_memory_size(stored_index);
+    BlockBuffer index_buffer;
     stats.source = source.info;
     stats.selected_source_bytes =
         checked_bytes(source.info.nnz, source.info.data_item_size);
@@ -2228,29 +2384,33 @@ actionet::h5ad::TransferStats transform_compressed(
             destination_group.get(), "indices",
             indices_int32 ? H5T_STD_I32LE : H5T_STD_I64LE,
             source.indices.get(), source.info.nnz, false,
-            options.transfer.layout_policy);
-        const std::size_t index_batch = std::max<std::size_t>(
-            1, options.transfer.max_buffer_bytes / (sizeof(std::uint64_t) * 2));
-        for (std::uint64_t start = 0; start < source.info.nnz;
-             start += index_batch) {
-            const std::uint64_t count = std::min<std::uint64_t>(
-                index_batch, source.info.nnz - start);
+            options.transfer.layout_policy, true);
+        reopen_for_chunk_reads(source, "indices", source.indices);
+        const std::uint64_t batch =
+            transform_batch(destination_indices.get(), options.transfer.max_buffer_bytes, stored_index_size);
+        for (std::uint64_t start = 0; start < source.info.nnz; start += batch) {
+            const std::uint64_t count = std::min(batch, source.info.nnz - start);
+            void* indices = reserve_buffer(
+                index_buffer, static_cast<std::size_t>(checked_bytes(count, stored_index_size)));
             const auto read_started = Clock::now();
-            const auto indices =
-                read_indices_slice(source.indices.get(), start, count);
+            read_index_batch(source.indices.get(), stored_index, start, count, indices);
             stats.source_read_seconds += elapsed_seconds(read_started);
             ++stats.hdf5_read_calls;
             stats.source_bytes_read += checked_bytes(
                 count, source.info.indices_item_size);
-            std::vector<long long> signed_indices(indices.begin(), indices.end());
+            const auto check_started = Clock::now();
+            check_index_batch(stored_index, indices, count, nullptr, team);
+            stats.packing_seconds += elapsed_seconds(check_started);
             const auto write_started = Clock::now();
+            // Unsigned values are written as signed ones of the same bits.
             write_1d(
-                destination_indices.get(), H5T_NATIVE_LLONG,
-                start, count, signed_indices.data(), false);
+                destination_indices.get(),
+                stored_index == IndexMemory::Int32 ? H5T_NATIVE_INT32 : H5T_NATIVE_LLONG,
+                start, count, indices, false);
             stats.destination_write_seconds += elapsed_seconds(write_started);
             ++stats.hdf5_write_calls;
+            paced(checked_bytes(count, indices_int32 ? sizeof(std::int32_t) : sizeof(std::int64_t)));
         }
-
     }
 
     // Keep indptr independent even when indices are hard-linked. Structural
@@ -2287,30 +2447,39 @@ actionet::h5ad::TransferStats transform_compressed(
     stats.source_bytes_read += checked_bytes(
         indptr.size(), source.info.indptr_item_size);
 
-    const std::size_t working_bytes_per_element =
-        sizeof(double) + (is_csr ? 0 : sizeof(std::uint64_t));
-    const std::size_t batch_elements = std::max<std::size_t>(
-        1, options.transfer.max_buffer_bytes /
-               std::max<std::size_t>(1, working_bytes_per_element));
-    std::uint64_t csr_row = 0;
-    const std::size_t transform_sparse_output_item_size =
-        options.output_dtype == actionet::h5ad::TransformDType::Float32 ? 4 : 8;
-    std::uint64_t transform_sparse_bytes_since_fsync = 0;
-    for (std::uint64_t start = 0; start < source.info.nnz;
-         start += batch_elements) {
-        const std::uint64_t count = std::min<std::uint64_t>(
-            batch_elements, source.info.nnz - start);
-        std::vector<double> values(static_cast<std::size_t>(count), 0.0);
-        std::vector<std::uint64_t> row_indices;
+    const bool narrow = options.output_dtype == actionet::h5ad::TransformDType::Float32;
+    const std::size_t output_width = narrow ? sizeof(float) : sizeof(double);
+    // A batch holds the values as double, the rows of a CSC matrix, and for
+    // float32 output the narrowed copy.
+    const std::size_t bytes_per_value =
+        sizeof(double) + (is_csr ? 0 : stored_index_size) + (narrow ? sizeof(float) : 0);
+    reopen_for_chunk_reads(source, "data", source.data);
+    if (!is_csr) {
+        reopen_for_chunk_reads(source, "indices", source.indices);
+    }
+    const std::uint64_t batch =
+        transform_batch(destination_data.get(), options.transfer.max_buffer_bytes, bytes_per_value);
+    // The copy of the indices used the whole budget for this buffer.
+    index_buffer.release();
+    BlockBuffer value_buffer;
+    BlockBuffer narrow_buffer;
+    for (std::uint64_t start = 0; start < source.info.nnz; start += batch) {
+        const std::uint64_t count = std::min(batch, source.info.nnz - start);
+        auto* values = static_cast<double*>(reserve_buffer(
+            value_buffer, static_cast<std::size_t>(checked_bytes(count, sizeof(double)))));
         const auto read_started = Clock::now();
         read_1d_slice_raw(
-            source.data.get(), H5T_NATIVE_DOUBLE, start, count, values.data(),
+            source.data.get(), H5T_NATIVE_DOUBLE, start, count, values,
             "Failed to read HDF5 dataset span");
         ++stats.hdf5_read_calls;
         stats.source_bytes_read += checked_bytes(
             count, source.info.data_item_size);
+        const void* rows = nullptr;
         if (!is_csr) {
-            row_indices = read_indices_slice(source.indices.get(), start, count);
+            void* buffer = reserve_buffer(
+                index_buffer, static_cast<std::size_t>(checked_bytes(count, stored_index_size)));
+            read_index_batch(source.indices.get(), stored_index, start, count, buffer);
+            rows = buffer;
             ++stats.hdf5_read_calls;
             stats.source_bytes_read += checked_bytes(
                 count, source.info.indices_item_size);
@@ -2318,52 +2487,57 @@ actionet::h5ad::TransferStats transform_compressed(
         stats.source_read_seconds += elapsed_seconds(read_started);
 
         const auto packing_started = Clock::now();
-        for (std::uint64_t local = 0; local < count; ++local) {
-            std::uint64_t row = 0;
+        if (!is_csr) {
+            check_index_batch(stored_index, rows, count, &source.info.rows, team);
+        }
+        const auto transform_into = [&](auto* output) {
+            using Out = std::remove_pointer_t<decltype(output)>;
             if (is_csr) {
-                const std::uint64_t position = start + local;
-                while (csr_row + 1 < indptr.size() &&
-                       position >= indptr[static_cast<std::size_t>(csr_row + 1)]) {
-                    ++csr_row;
-                }
-                row = csr_row;
-            } else {
-                row = row_indices[static_cast<std::size_t>(local)];
-                if (row >= source.info.rows) {
-                    throw std::runtime_error(
-                        "CSC transform encountered an out-of-bounds row index");
-                }
+                for_value_blocks(count, team, [&](std::uint64_t begin, std::uint64_t end) {
+                    // The row of the first value, then row by row.
+                    std::size_t row = static_cast<std::size_t>(
+                        std::upper_bound(indptr.begin(), indptr.end(), start + begin) - indptr.begin()) - 1;
+                    for (std::uint64_t i = begin; i < end; ++row) {
+                        const std::uint64_t row_end = std::min(end, indptr[row + 1] - start);
+                        const double scale = options.row_scale[row];
+                        for (; i < row_end; ++i) {
+                            output[i] = transformed<Out>(values[i], scale, options);
+                        }
+                    }
+                });
+                return;
             }
-            values[static_cast<std::size_t>(local)] = transform_value(
-                values[static_cast<std::size_t>(local)],
-                options.row_scale[static_cast<std::size_t>(row)],
-                options);
+            visit_index_batch(stored_index, rows, [&](const auto* row_of) {
+                for_value_blocks(count, team, [&](std::uint64_t begin, std::uint64_t end) {
+                    for (std::uint64_t i = begin; i < end; ++i) {
+                        output[i] = transformed<Out>(
+                            values[i], options.row_scale[static_cast<std::size_t>(row_of[i])], options);
+                    }
+                });
+            });
+        };
+        const void* output = values;
+        if (narrow) {
+            auto* narrowed = static_cast<float*>(reserve_buffer(
+                narrow_buffer, static_cast<std::size_t>(checked_bytes(count, sizeof(float)))));
+            transform_into(narrowed);
+            output = narrowed;
+        } else {
+            transform_into(values);
         }
         stats.packing_seconds += elapsed_seconds(packing_started);
         stats.peak_buffer_bytes = std::max<std::uint64_t>(
             stats.peak_buffer_bytes,
-            checked_bytes(values.size(), sizeof(double)) +
-                checked_bytes(row_indices.size(), sizeof(std::uint64_t)));
+            value_buffer.capacity() + index_buffer.capacity() + narrow_buffer.capacity());
 
         const auto write_started = Clock::now();
-        // As in transform_dense: the working buffer is double, the destination
-        // "data" dataset dtype is authoritative (F32LE under Float32), and HDF5
-        // narrows double->float32 per element here. Intentional single point of
-        // narrowing; do not widen the on-disk dtype.
         write_1d(
-            destination_data.get(), H5T_NATIVE_DOUBLE,
-            start, count, values.data(), false);
+            destination_data.get(), narrow ? H5T_NATIVE_FLOAT : H5T_NATIVE_DOUBLE,
+            start, count, output, false);
         stats.destination_write_seconds += elapsed_seconds(write_started);
         ++stats.hdf5_write_calls;
         ++stats.span_count;
-        transform_sparse_bytes_since_fsync +=
-            checked_bytes(count, transform_sparse_output_item_size);
-        if (transform_sparse_bytes_since_fsync >= kIncrementalFsyncBytes) {
-            const auto fsync_started = Clock::now();
-            flush_and_fsync_file(destination_file, true);
-            stats.destination_fsync_seconds += elapsed_seconds(fsync_started);
-            transform_sparse_bytes_since_fsync = 0;
-        }
+        paced(checked_bytes(count, output_width));
     }
 
     const auto flush_started = Clock::now();
@@ -2383,8 +2557,7 @@ actionet::h5ad::TransferStats transform_compressed(
     stats.destination = source.info;
     stats.destination.data_item_size = output_item_size;
     // Verify the dtype we actually created on disk (H5T_IEEE_F32LE / F64LE)
-    // matches the recorded width, independent of the double working buffer
-    // that HDF5 narrows at write time. This check and the inventory of the
+    // matches the recorded width. This check and the inventory of the
     // destination are one guarded section.
     const H5Guard inventory_guard;
     {

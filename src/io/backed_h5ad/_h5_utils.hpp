@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -288,25 +289,43 @@ namespace actionet::detail::h5 {
         return file_id;
     }
 
-    /// Flush an HDF5 file's cache to the OS and durably persist it to disk.
+    /// True for the errors with which a file system says that it does not support ``fsync`` or
+    /// ``sync_file_range``, as opposed to a write that failed.
+    inline bool sync_is_unsupported(int error) noexcept {
+        return error == EINVAL || error == ENOSYS || error == ENOTSUP ||
+               error == EOPNOTSUPP || error == ESPIPE || error == EROFS;
+    }
+
+    [[noreturn]] inline void throw_sync_error(int error) {
+        throw std::runtime_error(
+            std::string("Failed to write the destination HDF5 file to disk: ") +
+            std::strerror(error));
+    }
+
+    /// The POSIX descriptor of an open HDF5 file, or -1 if the platform or the file driver has
+    /// none. One guarded section.
+    inline int posix_descriptor(hid_t file_id) {
+#if defined(__unix__) || defined(__APPLE__)
+        const H5Guard guard;
+        void* vfd_handle = nullptr;
+        if (H5Fget_vfd_handle(file_id, H5P_DEFAULT, &vfd_handle) < 0 ||
+            vfd_handle == nullptr) {
+            return -1;
+        }
+        return *static_cast<int*>(vfd_handle);
+#else
+        (void)file_id;
+        return -1;
+#endif
+    }
+
+    /// Flush the HDF5 library cache, then ``fsync`` the file.
     ///
-    /// The default HDF5 flush (``H5Fflush``) only pushes the library's own
-    /// cache into the OS page cache; it does not force writeback to the
-    /// storage device. Large native transfers therefore leave the entire
-    /// multi-GB output dirty in the page cache, and a single trailing
-    /// ``fsync`` in the Python commit path must drain all of it at once
-    /// (observed as a minutes-long "post-write" tail on atlas-scale files).
-    ///
-    /// This helper pushes the HDF5 cache to the virtual file driver, obtains
-    /// the backing POSIX file descriptor via ``H5Fget_vfd_handle`` (valid for
-    /// the default sec2/stdio drivers), and issues ``fsync``. When
-    /// ``drop_cache`` is set it additionally advises the kernel to drop the
-    /// now-clean pages (``POSIX_FADV_DONTNEED``) so repeated periodic calls do
-    /// not keep the whole output resident. All steps are best-effort: an
-    /// unsupported driver or platform simply falls back to ``H5Fflush``
-    /// semantics without raising, because durability of the final published
-    /// file is still guaranteed by the caller's own ``fsync`` before
-    /// ``os.replace``.
+    /// ``H5Fflush`` only hands the library's cache to the operating system. Without this, a
+    /// long transfer leaves its whole output in the page cache, and the one ``fsync`` before
+    /// the file is published has to wait for all of it (minutes on atlas-scale files). With
+    /// ``drop_cache`` the written pages also leave the page cache. That last ``fsync`` stays
+    /// with the caller, also where this function returns false.
     ///
     /// Only the HDF5 calls are a guarded section. ``fsync`` can take seconds
     /// and runs after it, on the descriptor of a file that only the calling
@@ -315,30 +334,33 @@ namespace actionet::detail::h5 {
     /// @param file_id     Open, writable HDF5 file identifier.
     /// @param drop_cache  When true, hint the kernel to evict clean pages.
     /// @returns           true if a POSIX ``fsync`` was issued; false when the
-    ///                    platform/driver did not expose a usable descriptor.
+    ///                    platform, the driver or the file system does not support it.
+    /// @throws            std::runtime_error if the flush or a write to disk failed. Do not
+    ///                    ignore it: Linux reports a failed write once, so a later ``fsync``
+    ///                    of the same file can succeed although data was lost.
     inline bool flush_and_fsync_file(hid_t file_id, bool drop_cache) {
-#if defined(__unix__) || defined(__APPLE__)
-        int fd = -1;
         {
             const H5Guard guard;
             // Push the HDF5 library cache to the VFD (OS) first so the
             // descriptor sees every buffered byte. This is cheap and never
             // itself durable.
-            if (H5Fflush(file_id, H5F_SCOPE_LOCAL) < 0) {
-                return false;
-            }
-            void* vfd_handle = nullptr;
-            if (H5Fget_vfd_handle(file_id, H5P_DEFAULT, &vfd_handle) < 0 ||
-                vfd_handle == nullptr) {
-                return false;
-            }
-            fd = *static_cast<int*>(vfd_handle);
+            check_h5(H5Fflush(file_id, H5F_SCOPE_LOCAL) >= 0,
+                     "Failed to flush destination HDF5 file");
         }
+#if defined(__unix__) || defined(__APPLE__)
+        const int fd = posix_descriptor(file_id);
         if (fd < 0) {
             return false;
         }
-        if (fsync(fd) != 0) {
-            return false;
+        int status = 0;
+        do {
+            status = fsync(fd);
+        } while (status != 0 && errno == EINTR);
+        if (status != 0) {
+            if (sync_is_unsupported(errno)) {
+                return false;
+            }
+            throw_sync_error(errno);
         }
         if (drop_cache) {
 #if defined(POSIX_FADV_DONTNEED)
@@ -351,8 +373,6 @@ namespace actionet::detail::h5 {
         return true;
 #else
         (void)drop_cache;
-        const H5Guard guard;
-        (void)H5Fflush(file_id, H5F_SCOPE_LOCAL);
         return false;
 #endif
     }

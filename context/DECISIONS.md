@@ -1073,6 +1073,30 @@ values they need".
 **Related:** `tests/test_backed_h5_layer.cpp`, `tests/test_backed_resident.cpp`; `docs/backed_io_chunking_api.md` ("Column
 takes").
 
+### Persisted transforms run on the team; writers report failed writes
+
+**Decision (2026-12-31):** the building blocks are in the private header `src/io/backed_h5ad/persist_blocks.hpp`.
+
+- **Value loops** of `h5ad::transform_matrix` go through `for_value_blocks`: one thread below 65,536 values, else the whole team
+  (GNU OpenMP). No HDF5 call and no guard inside. Errors of the data set a flag and are thrown after the loop, so the message
+  does not depend on the threads; a negative index is reported before one out of bounds.
+- **Narrowing** to float32 happens there (`narrow_like_hdf5`), not in HDF5. It has HDF5's bits, which differ from a C cast just above
+  `FLT_MAX`.
+- **Batches** take 64 MB with all their buffers (less if the caller's limit is lower), in whole chunks. A compressed chunk larger than
+  that gets a batch of its own up to the caller's limit: a batch that touches a part of it would decompress all of it.
+- **Chunk cache.** Unfiltered datasets of a transform are read and written without one. A source dataset must be closed and reopened for
+  that, since HDF5 keeps the cache of a dataset that is open. The output needs `H5D_FILL_TIME_NEVER`.
+- **`WritebackPacer`** starts the writeback early on Linux and falls back to `fsync` where that is not supported. It limits dirty pages;
+  it is not a durability guarantee.
+- **`flush_and_fsync_file` throws when a write failed** and returns false only where `fsync` is not supported. All transfers use it.
+
+**Rationale, measurements:** `../../../context/DECISIONS.md`, "Backed normalization uses the thread team, reads each value once and reports
+failed writes".
+
+**Effect:** T0. R is not affected (it builds without HDF5).
+
+**Related:** `tests/test_persist_blocks.cpp`, which makes `fsync` and `sync_file_range` fail.
+
 ---
 
 ## Third-party code
