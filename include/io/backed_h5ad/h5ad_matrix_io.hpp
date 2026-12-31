@@ -17,14 +17,23 @@
 //   flush and close runs in a guarded section (io/h5_guard.hpp); planning,
 //   packing and the transform of the values run between the sections, on the
 //   thread team. A transfer therefore blocks other HDF5 users for one read or
-//   one write at a time, not for its whole duration. fsync runs outside the
-//   sections.
+//   one write at a time, not for its whole duration. The exception is a copy
+//   of stored chunks (copy_matrix): one section moves at most 64 chunks of at
+//   most 32 MB in all, or one larger chunk, and makes no other call. fsync
+//   runs outside the sections.
 // - Files are not protected from each other's writers: two transfers must not
 //   write the same destination file at the same time. Python gives each
 //   rewrite a private temporary destination.
 // - subset_matrix, copy_matrix and transform_matrix have a cancellation point
 //   (core/parallel.hpp) before every read. A cancelled transfer closes its
 //   files and leaves an incomplete destination.
+//
+// Outputs can grow where their sources can. Each dataset of an output (data,
+// indices, indptr, or a dense matrix) has no limit on the axes on which its
+// source has none: AnnData creates the arrays of sparse matrices so, to append
+// to them. Subsets of the minor axis (columns of a CSR matrix, rows of a CSC
+// one) write data and indices without a limit in any case, since their length
+// is known only at the end. Chunks, filters and dtypes do not depend on it.
 
 namespace actionet::h5ad {
 
@@ -190,8 +199,10 @@ ValidationReport validate_matrix(const std::string& file_path,
 /// is not in the page cache. The functions of this library do this for their own reads.
 ///
 /// The constructor opens the file and starts a thread, which asks the system for all bytes of
-/// the matrix at the speed of the disk and makes no HDF5 call. It throws like
-/// ``inspect_matrix``. The destructor ends the thread. No result depends on it.
+/// the matrix at the speed of the disk and makes no HDF5 call. It throws if the file cannot
+/// be opened or the path is not a supported matrix, with the errors of ``inspect_matrix``.
+/// It does not read ``indptr``, so a matrix with a bad one is read ahead like any other.
+/// ``close()``, or the destructor, ends the thread and closes the file. No result depends on it.
 ///
 /// The page cache holds what is asked for and not loaded yet, in the worst case the stored
 /// matrix, so the caller makes sure that there is room for it. Where the platform or HDF5
@@ -203,7 +214,12 @@ public:
     MatrixReadAhead(const MatrixReadAhead&) = delete;
     MatrixReadAhead& operator=(const MatrixReadAhead&) = delete;
 
-    /// Bytes of the file that were asked for so far.
+    /// Ends the thread, which waits for the request in flight, and closes the file: guarded
+    /// sections (io/h5_guard.hpp), so a host releases its interpreter lock around this call.
+    /// Does nothing the second time.
+    void close() noexcept;
+
+    /// Bytes of the file that were asked for so far; after close(), in all.
     std::uint64_t bytes_asked() const noexcept;
 
 private:

@@ -754,7 +754,8 @@ inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of 
 - `actionet::h5::H5Guard` (`io/h5_guard.hpp`) is an RAII *guarded section*. It holds a process-wide recursive mutex,
   so one thread of the process makes HDF5 calls at a time. Every sequence of HDF5 calls of the library runs in one:
   the read-only and read-write openers, the closing of every `Handle`, the read helpers, the readers of the
-  operators, `createBackedOperator`, and the transfer engine (`h5ad_matrix_io.cpp`), readers and writers.
+  operators, `createBackedOperator`, and the transfers (`matrix_open.cpp`, `transfer_parts.cpp`, `matrix_subset.cpp`,
+  `matrix_copy.cpp`, `matrix_transform.cpp`, `h5ad_matrix_io.cpp`), readers and writers.
 - An optional *outer lock* (`OuterLock`: `acquire`, `release`, `context`; `set_outer_lock`, `clear_outer_lock`) is
   taken before the mutex and released after it, once per outermost guard of a thread. The library knows nothing
   about the host. Python installs h5py's lock when h5py shares the libhdf5. A section that is open keeps the lock
@@ -765,6 +766,10 @@ inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of 
   - no OpenMP region that calls HDF5, and no HDF5 call from an OpenMP worker;
   - no decode, transform or product. Buffers are allocated before the guard and values are converted and checked
     after it. A loop takes one guard per read and per write.
+  - One exception: a copy of stored chunks (`copy_chunks`) takes one guard for at most 64 chunks of at most 32 MB
+    in all, or for one larger chunk. It makes HDF5 calls only; a chunk that does not fit the buffer ends the
+    section, and the buffer grows between two sections. With 8 KB chunks a section of 32 MB held about 4,000
+    chunks (2026-12-31).
   - A failed `H5Fopen` and `H5Ewalk2` on its error stack are one section.
   - `fsync` of a destination file runs after the section that flushed it.
 - The operators hold their HDF5 identifiers in a private reader (`SparseChunkReader`, `DenseSlabReader`;
@@ -774,10 +779,11 @@ inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of 
 - One `H5Fopen` per operator: `createBackedOperator` opens the file, probes the path and hands the open file to the
   reader; `open_matrix` is `inspect_matrix` on an open file. The public constructors open once themselves. Both
   operators open with a 4 KiB data sieve buffer.
-- The read helpers exist once, in `src/io/backed_h5ad/_h5_utils.hpp`: `read_1d_slice_raw`, `read_indices_slice`,
+- The read helpers exist once, in `src/io/backed_h5ad/_h5_utils.hpp`: `read_1d_slice_raw`,
   `read_integer_1d`, `read_double_points`, `read_2d_rows_raw`, `dataset_shape`, and `probe_object_type` (dense or sparse; by opening
-  the object, because the arguments of `H5Oget_info_by_name` depend on the HDF5 version). The transfer
-  engine and the readers call them. `SparseChunkReader` reads at the stored width into a caller's buffer (`read_block`,
+  the object, because the arguments of `H5Oget_info_by_name` depend on the HDF5 version). The transfers
+  and the readers call them. The transfers read indices at their stored width (`read_index_batch`).
+  `SparseChunkReader` reads at the stored width into a caller's buffer (`read_block`,
   `read_data_native`, `read_indices_native`). `DenseSlabReader` has one read, rows converted to double
   (`read_rows_double`): the rework of the dense operator that needed more was left out (P8.13), and its readers were
   removed on 2026-12-31.
@@ -1167,12 +1173,20 @@ transfer and reader asks for each byte before it is read.
   slices once, in file order, with gaps of at most `gap_merge_bytes`; count what each block of values keeps; pack the
   blocks on the team in the order of the selection; write whole chunks. Half of `max_buffer_bytes` holds what is
   read, half what is packed.
-- **`indices` keep their stored width in memory.** They are converted only where the output has another type.
+- **`indices` keep their stored width in memory.** They are converted only where the output has another width or sign, and
+  every converted index is checked: one that the output's type cannot hold is an error. Before 2026-12-31, unsigned indices
+  above the output's largest value were stored as that value without one where the width stayed (`uint32` to `int32`).
 - **Unfiltered datasets bypass HDF5's chunk cache.** Filtered ones keep room for at least one chunk, and slices in one
   chunk are read together, so that a batch decompresses it once.
 - **`copy_matrix` moves stored chunks** without the filters if dtype, chunks and filters stay the same, and ranges of a
   contiguous dataset. Anything else is converted as before (64-bit indices that fit 32 bits, chunks above 32 MB, chunks that
-  were never written). `structure_path` shares the `indices` of a matrix that is already in the destination.
+  were never written, scale-offset filters: `H5Dcreate2` sets their parameters from the copy's fill value, which is not the
+  source's). `structure_path` shares the `indices` of a matrix that is already in the destination.
+- **Outputs keep the extendability of their sources** (user, 2026-12-31). Every dataset of a subset, copy or transform
+  (`data`, `indices`, `indptr`, a dense matrix) has no limit on the axes on which its source has none, as AnnData writes the
+  arrays of sparse matrices (`maxshape=(None,)`), so `sparse_dataset(...).append` works on native outputs. Subsets of the
+  minor axis write `data` and `indices` without a limit in any case. Values, dtypes, chunks, filters and the raw copies are
+  unchanged; shared `indices` stay a hard link.
 - **Pacing:** `WritebackPacer` everywhere; no `fsync` every 512 MB in the transfers. The final `fsync` stays.
 - **Cancellation:** every transfer has a cancellation point before each read.
 - **`filterStats`** of the sparse operator gives the row sums and the stored entries per row and column of a masked submatrix in

@@ -144,12 +144,12 @@ H5Dataset create_1d_dataset(
     actionet::h5ad::LayoutPolicy policy,
     bool written_in_chunks) {
     const hsize_t dims[1] = {static_cast<hsize_t>(initial_size)};
-    const hsize_t maxdims[1] = {extendable ? H5S_UNLIMITED :
-                                static_cast<hsize_t>(initial_size)};
     const H5Guard guard;
-    H5Space space(H5Screate_simple(1, dims, extendable ? maxdims : nullptr));
+    std::vector<hsize_t> maxdims = max_dims_like(source_dataset, {dims[0]});
+    if (extendable) maxdims[0] = H5S_UNLIMITED;
+    H5Space space(H5Screate_simple(1, dims, maxdims.data()));
     check_h5(static_cast<bool>(space), "Failed to create destination HDF5 dataspace");
-    H5Property dcpl = dataset_dcpl(source_dataset, {dims[0]}, extendable, policy);
+    H5Property dcpl = dataset_dcpl(source_dataset, {dims[0]}, maxdims[0] == H5S_UNLIMITED, policy);
     H5Property dapl;
     if (written_in_chunks && H5Pget_layout(dcpl.get()) == H5D_CHUNKED) {
         // The caller writes every value once, whole chunks at a time.
@@ -324,8 +324,10 @@ H5Dataset create_dense_destination(hid_t file, const std::string& path, hid_t ty
     const auto [parent_path, name] = split_parent_name(path);
     const H5Group parent = ensure_group(file, parent_path);
     delete_if_exists(parent.get(), name);
-    H5Space space(H5Screate_simple(2, dims, nullptr));
-    H5Property dcpl = dataset_dcpl(source_dataset, {dims[0], dims[1]}, false, policy);
+    const std::vector<hsize_t> maxdims = max_dims_like(source_dataset, {dims[0], dims[1]});
+    H5Space space(H5Screate_simple(2, dims, maxdims.data()));
+    H5Property dcpl = dataset_dcpl(source_dataset, {dims[0], dims[1]},
+                                   maxdims[0] != dims[0] || maxdims[1] != dims[1], policy);
     out.reset(H5Dcreate2(parent.get(), name.c_str(), type, space.get(), H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
     check_h5(static_cast<bool>(out), "Failed to create dense destination H5AD matrix");
     write_string_attr(out.get(), "encoding-type", "array");
@@ -339,8 +341,9 @@ void write_indptr(const OpenMatrix& source, const std::vector<long long>& offset
     const auto started = Clock::now();
     const hsize_t dims[1] = {static_cast<hsize_t>(offsets.size())};
     const H5Guard guard;
-    H5Space space(H5Screate_simple(1, dims, nullptr));
-    H5Property dcpl = dataset_dcpl(source.indptr.get(), {dims[0]}, false, policy);
+    const std::vector<hsize_t> maxdims = max_dims_like(source.indptr.get(), {dims[0]});
+    H5Space space(H5Screate_simple(1, dims, maxdims.data()));
+    H5Property dcpl = dataset_dcpl(source.indptr.get(), {dims[0]}, maxdims[0] == H5S_UNLIMITED, policy);
     destination.indptr.reset(H5Dcreate2(
         destination.group.get(), "indptr",
         fits_int32(static_cast<std::uint64_t>(offsets.back())) ? H5T_STD_I32LE : H5T_STD_I64LE,

@@ -437,11 +437,11 @@ namespace actionet::detail::h5 {
     // Shared read helpers.
     //
     // The one set of readers of the backed_h5ad code: the compute operators
-    // (through chunk_reader.hpp) and the transfer engine (h5ad_matrix_io.cpp)
-    // both use them. All of them use RAII ``Space`` handles so they cannot
-    // leak an HDF5 identifier when a read throws. Each HDF5 read is one
-    // guarded section; buffers are allocated before it and values are
-    // converted and checked after it.
+    // (through chunk_reader.hpp) and the transfers (the files listed in
+    // matrix_io_parts.hpp) both use them. All of them use RAII ``Space``
+    // handles so they cannot leak an HDF5 identifier when a read throws. Each
+    // HDF5 read is one guarded section; buffers are allocated before it and
+    // values are converted and checked after it.
     // ------------------------------------------------------------------
 
     /// Dimensions of a dataset (empty for a scalar).
@@ -487,65 +487,6 @@ namespace actionet::detail::h5 {
         check_h5(H5Dread(dataset, memory_type, mem_space.get(),
                          file_space.get(), H5P_DEFAULT, destination) >= 0,
                  err_context);
-    }
-
-    /// True if the integer dataset stores an unsigned type.
-    inline bool indices_are_unsigned(hid_t dataset) {
-        const H5Guard guard;
-        Type type(H5Dget_type(dataset));
-        check_h5(static_cast<bool>(type),
-                 "Failed to inspect sparse indices dtype");
-        return H5Tget_sign(type.get()) == H5T_SGN_NONE;
-    }
-
-    /// Read a contiguous slice of sparse indices into ``std::uint64_t`` values.
-    /// ``is_unsigned`` is the stored sign (``indices_are_unsigned``), so
-    /// int32/int64/uint32/uint64 sources are all handled. Signed sources are
-    /// checked for negativity; a negative value throws.
-    inline std::vector<std::uint64_t> read_indices_slice(
-        hid_t dataset,
-        bool is_unsigned,
-        unsigned long long start,
-        unsigned long long count) {
-        std::vector<std::uint64_t> out(static_cast<std::size_t>(count), 0);
-        if (count == 0) {
-            return out;
-        }
-        if (is_unsigned) {
-            std::vector<unsigned long long> values(
-                static_cast<std::size_t>(count), 0);
-            read_1d_slice_raw(dataset, H5T_NATIVE_ULLONG, start, count,
-                              values.data(),
-                              "Failed to read unsigned sparse indices slice");
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                out[i] = static_cast<std::uint64_t>(values[i]);
-            }
-        } else {
-            std::vector<long long> values(
-                static_cast<std::size_t>(count), 0);
-            read_1d_slice_raw(dataset, H5T_NATIVE_LLONG, start, count,
-                              values.data(),
-                              "Failed to read signed sparse indices slice");
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                if (values[i] < 0) {
-                    throw std::runtime_error(
-                        "Sparse indices contain a negative value");
-                }
-                out[i] = static_cast<std::uint64_t>(values[i]);
-            }
-        }
-        return out;
-    }
-
-    /// ``read_indices_slice`` for a caller that has not looked up the sign.
-    inline std::vector<std::uint64_t> read_indices_slice(
-        hid_t dataset,
-        unsigned long long start,
-        unsigned long long count) {
-        if (count == 0) {
-            return {};
-        }
-        return read_indices_slice(dataset, indices_are_unsigned(dataset), start, count);
     }
 
     /// Read a whole 1-D integer dataset (``indptr``, or ``indices`` for a full

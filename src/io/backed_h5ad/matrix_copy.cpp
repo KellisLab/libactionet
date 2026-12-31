@@ -8,7 +8,12 @@ namespace {
 // Copies of whole matrices
 // ---------------------------------------------------------------------------
 
-// Chunks that one guarded section copies hold about this many bytes.
+// One guarded section copies at most this many chunks, of at most kCopySectionBytes in all,
+// or one larger chunk.
+// With small chunks a section of 32 MB would hold thousands of calls, and keep other HDF5
+// users and Ctrl-C waiting for as long as a cold disk needs for them.
+constexpr std::uint64_t kCopySectionChunks = 64;
+// Chunks of about this many bytes are asked for at once, and handed to the pacer at once.
 constexpr std::uint64_t kCopySectionBytes = std::uint64_t{32} << 20;
 
 std::uint64_t chunk_count(const std::vector<hsize_t>& dims, const std::vector<hsize_t>& chunks) {
@@ -36,7 +41,8 @@ bool keeps_stored_bytes(hid_t dataset, hid_t file_type, actionet::h5ad::LayoutPo
     const auto rank = static_cast<int>(dims.size());
     H5Property source(H5Dget_create_plist(dataset));
     H5Space space(H5Dget_space(dataset));
-    const H5Property copy = dataset_dcpl(dataset, dims, false, policy);
+    // As the copy is created: unlimited where the source is.
+    const H5Property copy = dataset_dcpl(dataset, dims, max_dims_like(dataset, dims) != dims, policy);
     check_h5(static_cast<bool>(source) && static_cast<bool>(space), "Failed to inspect HDF5 dataset properties");
     std::vector<hsize_t> chunks(dims.size(), 0);
     unsigned int source_edges = 0;
@@ -52,7 +58,9 @@ bool keeps_stored_bytes(hid_t dataset, hid_t file_type, actionet::h5ad::LayoutPo
     for (int index = 0; index < filters; ++index) {
         const auto a = inspect_filter(source.get(), static_cast<unsigned int>(index));
         const auto b = inspect_filter(copy.get(), static_cast<unsigned int>(index));
-        if (a.id != b.id || a.client_data != b.client_data) {
+        // Scale-offset is never copied as stored. H5Dcreate2 sets its parameters from the fill
+        // value of the copy, which is not that of the source, and its chunks decode with them.
+        if (a.id != b.id || a.client_data != b.client_data || a.id == H5Z_FILTER_SCALEOFFSET) {
             return false;
         }
     }
@@ -63,6 +71,10 @@ bool keeps_stored_bytes(hid_t dataset, hid_t file_type, actionet::h5ad::LayoutPo
 }
 
 // Copy every chunk as it is stored, with its filter mask. All of them must be allocated.
+//
+// A guarded section copies at most kCopySectionChunks chunks and makes HDF5 calls only. The
+// buffer has room for one chunk before the first section. A chunk whose stored bytes do not
+// fit it ends its section, and the buffer grows between two sections.
 void copy_chunks(hid_t source, hid_t destination, std::size_t width, WritebackPacer& writeback,
                  actionet::h5ad::TransferStats& stats) {
     const auto dims = dataset_shape(source);
@@ -75,23 +87,29 @@ void copy_chunks(hid_t source, hid_t destination, std::size_t width, WritebackPa
     for (const auto length : chunks) {
         chunk_bytes = checked_bytes(chunk_bytes, static_cast<std::size_t>(length));
     }
-    const std::uint64_t per_section = std::max<std::uint64_t>(1, kCopySectionBytes / std::max<std::uint64_t>(1, chunk_bytes));
-    // Of a dense matrix, sections begin and end within a row of chunks.
+    // Chunks of about kCopySectionBytes, and those of one section.
+    const std::uint64_t window = std::max<std::uint64_t>(1, kCopySectionBytes / std::max<std::uint64_t>(1, chunk_bytes));
+    const std::uint64_t per_section = std::min(window, kCopySectionChunks);
+    // Of a dense matrix, windows begin and end within a row of chunks.
     const std::uint64_t per_row = count / (dims[0] / chunks[0] + (dims[0] % chunks[0] != 0));
     auto ask = [&, hints = ReadHints(source)](std::uint64_t first) mutable {
         const std::uint64_t begin = first / per_row;
-        const std::uint64_t end = (first + per_section - 1) / per_row + 1;
+        const std::uint64_t end = (first + window - 1) / per_row + 1;
         hints.will_read(begin * chunks[0], (end - begin) * chunks[0]);
     };
     std::vector<hsize_t> offset(dims.size(), 0);
     BlockBuffer buffer;
+    reserve_buffer(buffer, static_cast<std::size_t>(chunk_bytes));
+    std::uint64_t asked = 0;    // the chunks before it are asked for
+    std::uint64_t unpaced = 0;  // bytes written that the pacer has not seen
     for (std::uint64_t next = 0; next < count;) {
         actionet::cancellation_point();
+        // The window after the current one is asked for when the copy enters the current one.
         const auto ask_started = Clock::now();
-        if (next == 0) ask(0);
-        ask(next + per_section);
+        for (; asked < count && asked <= next + window; asked += window) ask(asked);
         stats.source_read_seconds += elapsed_seconds(ask_started);
         std::uint64_t copied = 0;
+        hsize_t larger = 0;  // the stored bytes of a chunk that does not fit the buffer
         {
             const H5Guard guard;
             for (const std::uint64_t end = std::min(count, next + per_section); next < end; ++next) {
@@ -99,20 +117,25 @@ void copy_chunks(hid_t source, hid_t destination, std::size_t width, WritebackPa
                 hsize_t bytes = 0;
                 check_h5(H5Dget_chunk_storage_size(source, offset.data(), &bytes) >= 0 && bytes > 0,
                          "Failed to find a source HDF5 chunk");
-                void* stored = reserve_buffer(buffer, static_cast<std::size_t>(std::max<std::uint64_t>(bytes, chunk_bytes)));
+                if (bytes > buffer.capacity()) {
+                    larger = bytes;
+                    break;
+                }
                 std::uint32_t filter_mask = 0;
                 const auto read_started = Clock::now();
 #if H5_VERSION_GE(2, 0, 0)
+                // Set to the stored size of the chunk, which was read only if it fits.
                 std::size_t room = buffer.capacity();
-                const herr_t status = H5Dread_chunk2(source, H5P_DEFAULT, offset.data(), &filter_mask, stored, &room);
+                const herr_t status = H5Dread_chunk2(source, H5P_DEFAULT, offset.data(), &filter_mask, buffer.data(), &room);
+                check_h5(status >= 0 && room == bytes, "Failed to read a source HDF5 chunk");
 #else
-                const herr_t status = H5Dread_chunk(source, H5P_DEFAULT, offset.data(), &filter_mask, stored);
-#endif
+                const herr_t status = H5Dread_chunk(source, H5P_DEFAULT, offset.data(), &filter_mask, buffer.data());
                 check_h5(status >= 0, "Failed to read a source HDF5 chunk");
+#endif
                 const auto write_started = Clock::now();
                 stats.source_read_seconds += std::chrono::duration<double>(write_started - read_started).count();
                 check_h5(H5Dwrite_chunk(destination, H5P_DEFAULT, filter_mask, offset.data(),
-                                        static_cast<std::size_t>(bytes), stored) >= 0,
+                                        static_cast<std::size_t>(bytes), buffer.data()) >= 0,
                          "Failed to write a destination HDF5 chunk");
                 stats.destination_write_seconds += elapsed_seconds(write_started);
                 ++stats.hdf5_read_calls;
@@ -125,10 +148,17 @@ void copy_chunks(hid_t source, hid_t destination, std::size_t width, WritebackPa
                 }
             }
         }
+        if (larger > 0) {
+            reserve_buffer(buffer, static_cast<std::size_t>(larger));
+        }
         stats.bytes_copied_raw += copied;
-        const auto writeback_started = Clock::now();
-        writeback.wrote(copied);
-        stats.destination_fsync_seconds += elapsed_seconds(writeback_started);
+        unpaced += copied;
+        if (unpaced >= kCopySectionBytes || next == count) {
+            const auto writeback_started = Clock::now();
+            writeback.wrote(unpaced);
+            unpaced = 0;
+            stats.destination_fsync_seconds += elapsed_seconds(writeback_started);
+        }
     }
     stats.peak_buffer_bytes = std::max<std::uint64_t>(stats.peak_buffer_bytes, buffer.capacity());
 }
@@ -293,7 +323,8 @@ actionet::h5ad::TransferStats copy_compressed(
         if (stored_indices) {
             copy_stored(source.indices.get(), destination.indices.get(), 0, options.max_buffer_bytes, writeback, stats);
         } else {
-            // As in transfer_compressed, indices that keep their width are not checked.
+            // As in transfer_compressed, indices that keep their width and sign are not checked.
+            // Those of another sign are converted, which checks them.
             const bool check = source.info.indices_item_size != stored_width(destination.indices.get());
             const auto copy = narrow ? copy_all_indices<std::int32_t> : copy_all_indices<std::int64_t>;
             copy(source, destination.indices.get(), check, &minor_size, options.max_buffer_bytes, writeback, stats);

@@ -19,8 +19,9 @@
 //   one for the inventory of the result.  Planning, packing, the transform,
 //   every conversion of values and the cancellation points are between guards,
 //   never inside one;
-// - copy_chunks, which moves stored bytes and nothing else, takes one guard for
-//   about 32 MB of chunks;
+// - copy_chunks, which moves stored chunks and nothing else, takes one guard for
+//   at most 64 chunks of at most 32 MB in all, or for one larger chunk: HDF5
+//   calls only, and no allocation;
 // - fsync and the pacing of the writeback run outside (flush_and_fsync_file,
 //   WritebackPacer).
 //
@@ -70,7 +71,6 @@ using actionet::detail::h5::narrow_like_hdf5;
 using actionet::detail::h5::OpenMatrix;
 using actionet::detail::h5::read_1d_slice_raw;
 using actionet::detail::h5::read_2d_rows_raw;
-using actionet::detail::h5::read_indices_slice;
 using actionet::detail::h5::read_integer_1d;
 using actionet::detail::h5::ReadHints;
 using actionet::detail::h5::WritebackPacer;
@@ -130,6 +130,11 @@ H5Property dataset_dcpl(hid_t source_dataset,
                         bool extendable,
                         actionet::h5ad::LayoutPolicy policy);
 
+// The largest dimensions of an output of `dims` that can grow where `source_dataset` can:
+// H5S_UNLIMITED on the axes on which the source has no limit, else `dims`. AnnData creates
+// the arrays of sparse matrices so, and appends to them; their outputs keep that.
+std::vector<hsize_t> max_dims_like(hid_t source_dataset, const std::vector<hsize_t>& dims);
+
 H5Dataset open_dataset(hid_t parent, const char* name);
 
 // ---------------------------------------------------------------------------
@@ -151,6 +156,8 @@ struct SparseDestination {
 
 std::uint64_t checked_bytes(std::uint64_t count, std::size_t item_size);
 
+// A dataset of `initial_size` values with the layout of `source_dataset`. Unlimited if it is
+// `extendable` (it grows as it is written) or if the source is (max_dims_like).
 H5Dataset create_1d_dataset(
     hid_t parent,
     const char* name,
@@ -206,11 +213,13 @@ std::size_t stored_width(hid_t dataset);
 
 bool fits_int32(std::uint64_t value);
 
-// A dense matrix of `type`, in place of what is at `path`: one guarded section.
+// A dense matrix of `type`, in place of what is at `path`: one guarded section. Unlimited on
+// the axes on which `source_dataset` is.
 H5Dataset create_dense_destination(hid_t file, const std::string& path, hid_t type, hid_t source_dataset,
                                    std::uint64_t rows, std::uint64_t cols, actionet::h5ad::LayoutPolicy policy);
 
 // Create and write the offsets of the slices, with 32 bits if they fit: one guarded section.
+// Unlimited if the source's are.
 void write_indptr(const OpenMatrix& source, const std::vector<long long>& offsets,
                   actionet::h5ad::LayoutPolicy policy, SparseDestination& destination,
                   actionet::h5ad::TransferStats& stats);
@@ -232,6 +241,11 @@ hid_t native_index_type() {
 template <class Out>
 hid_t stored_index_type() {
     return sizeof(Out) == sizeof(std::int32_t) ? H5T_STD_I32LE : H5T_STD_I64LE;
+}
+
+template <class Out>
+constexpr IndexMemory index_memory_of() {
+    return sizeof(Out) == sizeof(std::int32_t) ? IndexMemory::Int32 : IndexMemory::Int64;
 }
 
 // f(const T*) with the indices of a batch.
@@ -291,7 +305,7 @@ struct IndexFaults {
 };
 
 // Copy indices as `Out`. One beyond that type becomes its largest value, as in a conversion
-// by HDF5; the callers check for it where an error is wanted.
+// by HDF5. The callers check every index of a conversion first, and throw for such a one.
 template <class Out, class Index>
 void copy_indices(Out* to, const Index* from, std::uint64_t count) {
     constexpr auto kMax = static_cast<std::uint64_t>(std::numeric_limits<Out>::max());
@@ -338,13 +352,17 @@ void copy_ranges(std::uint64_t count, std::uint64_t batch, std::size_t source_wi
 }
 
 // Copy all indices of a matrix as `Out`. With `check` a negative one is an error, and with
-// `extent` also one that is not below it.
+// `extent` also one that is not below it. Indices of another width or sign are converted, and
+// always checked: without `extent`, one that `Out` cannot hold is an error too. `extent`, if
+// given, fits `Out`.
 template <class Out>
 void copy_all_indices(OpenMatrix& source, hid_t destination, bool check, const std::uint64_t* extent,
                       std::size_t max_bytes, WritebackPacer& writeback, actionet::h5ad::TransferStats& stats) {
     const IndexMemory stored = index_memory(source.indices.get());
     const std::size_t width = index_memory_size(stored);
-    const bool converted = stored != (sizeof(Out) == sizeof(std::int32_t) ? IndexMemory::Int32 : IndexMemory::Int64);
+    const bool converted = stored != index_memory_of<Out>();
+    const std::uint64_t beyond = static_cast<std::uint64_t>(std::numeric_limits<Out>::max()) + 1;
+    const std::uint64_t* limit = extent != nullptr || !converted ? extent : &beyond;
     reopen_for_chunk_reads(source, "indices", source.indices);
     const std::uint64_t batch = transform_batch(destination, max_bytes, width + (converted ? sizeof(Out) : 0));
     const std::uint64_t reserved = std::min(batch, source.info.nnz);
@@ -364,7 +382,7 @@ void copy_all_indices(OpenMatrix& source, hid_t destination, bool check, const s
             if (check || converted) {
                 visit_index_batch(stored, indices, [&](const auto* from) {
                     for_value_blocks(n, team, [&](std::uint64_t begin, std::uint64_t end) {
-                        if (check && !faults.check(from + begin, end - begin, extent)) return;
+                        if (!faults.check(from + begin, end - begin, limit)) return;
                         if (converted) copy_indices(output + begin, from + begin, end - begin);
                     });
                 });

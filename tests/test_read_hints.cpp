@@ -427,7 +427,7 @@ void check_transfers() {
                 require(seen.waiting <= kBuffer, what + ": " + std::to_string(seen.waiting) +
                                                      " bytes were asked for and never read");
                 require(seen.most_waiting > kBuffer / 8, what + ": nothing was asked for ahead");
-                // Stored chunks are copied in sections of 32 MB, which hold these datasets.
+                // Stored chunks are asked for in windows of 32 MB, which hold these datasets.
                 const bool sections = chunked && (operation == "copy" || operation == "shared");
                 require(sections || seen.most_waiting <= 3 * kBuffer, what + ": too much was asked for: " + std::to_string(seen.most_waiting));
             }
@@ -506,6 +506,13 @@ void check_matrix_read_ahead() {
         }
         // Dropped at once: nothing hangs.
         for (int i = 0; i < 20; ++i) actionet::h5ad::MatrixReadAhead(source.path, matrix);
+        // close() ends the thread and closes the file; a second call and the destructor do nothing.
+        actionet::h5ad::MatrixReadAhead ahead(source.path, matrix);
+        ahead.close();
+        const std::uint64_t asked = ahead.bytes_asked();
+        ahead.close();
+        require(H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_ALL) == 0 && ahead.bytes_asked() == asked,
+                matrix + ": close() left an identifier open");
     }
     bool failed = false;
     try {

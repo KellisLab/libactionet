@@ -416,6 +416,28 @@ H5Property dataset_dcpl(hid_t source_dataset,
     return dcpl;
 }
 
+std::vector<hsize_t> max_dims_like(hid_t source_dataset, const std::vector<hsize_t>& dims) {
+    std::vector<hsize_t> out = dims;
+    std::vector<hsize_t> current(dims.size(), 0);
+    std::vector<hsize_t> most(dims.size(), 0);
+    {
+        const H5Guard guard;
+        H5Space space(H5Dget_space(source_dataset));
+        check_h5(static_cast<bool>(space), "Failed to inspect a source HDF5 dataspace");
+        const int rank = H5Sget_simple_extent_ndims(space.get());
+        check_h5(rank >= 0, "Failed to inspect a source HDF5 dataspace");
+        if (static_cast<std::size_t>(rank) != dims.size()) {
+            return out;
+        }
+        check_h5(rank == 0 || H5Sget_simple_extent_dims(space.get(), current.data(), most.data()) == rank,
+                 "Failed to inspect a source HDF5 dataspace");
+    }
+    for (std::size_t axis = 0; axis < dims.size(); ++axis) {
+        if (most[axis] == H5S_UNLIMITED) out[axis] = H5S_UNLIMITED;
+    }
+    return out;
+}
+
 H5Dataset open_dataset(hid_t parent, const char* name) {
     const H5Guard guard;
     H5Dataset dataset(H5Dopen2(parent, name, H5P_DEFAULT));

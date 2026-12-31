@@ -271,7 +271,8 @@ On Linux every block read first asks the system for all bytes of the block
 once. HDF5 alone waits for each chunk. This is independent of `prefetch`, has no
 option, and changes no result. It needs HDF5 1.10.10, 1.12.3, 1.14 or later for
 chunked files. `actionet::h5ad::MatrixReadAhead` does the same for a matrix that
-other code loads.
+other code loads. Its `close()` ends its thread and closes the file; Python calls
+it with the GIL released, so that the destructor finds nothing left to do.
 
 ## Fused normal product and side products
 

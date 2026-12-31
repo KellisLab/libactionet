@@ -25,9 +25,12 @@
 //      collector, for example);
 //   2. no OpenMP region that calls HDF5, and no HDF5 call from an OpenMP
 //      worker thread at all: the guard counts its nesting per thread;
-//   3. no decoding, transform or product.  Guard the HDF5 calls of a read or
-//      a write, and work on the buffers after the guard is gone.  A transfer
-//      loop takes one guard per read and per write, never one around the loop.
+//   3. no decoding, transform or product, and no allocation of a buffer.
+//      Guard the HDF5 calls of a read or a write, and work on the buffers after
+//      the guard is gone.  A transfer loop takes one guard per read and per
+//      write, never one around the loop.  One exception: a copy of stored
+//      chunks, which makes HDF5 calls and nothing else, takes one guard for at
+//      most 64 chunks of at most 32 MB in all, or for one larger chunk.
 //
 // A sequence that reads HDF5's error stack (a failed `H5Fopen` followed by
 // `H5Ewalk2`) stays in one guarded section: the next HDF5 call of any thread

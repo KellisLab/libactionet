@@ -54,7 +54,7 @@ namespace actionet::detail::h5 {
     /// ``h5ad::inspect_matrix`` on an open file: the same checks and errors,
     /// and the identifiers stay open. ``structural_check`` also reads
     /// ``indptr`` and checks its end points and monotonicity. Defined in
-    /// h5ad_matrix_io.cpp.
+    /// matrix_open.cpp.
     OpenMatrix open_matrix(hid_t file, const std::string& path, bool structural_check);
 
     /// In-memory element type of a native-width read.

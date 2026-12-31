@@ -160,9 +160,16 @@ MatrixReadAhead::MatrixReadAhead(const std::string& file_path, const std::string
     if (!state.hints.empty()) state.thread = std::thread(&State::ask_for_all, &state);
 }
 
-MatrixReadAhead::~MatrixReadAhead() {
-    state_->stop = true;
-    if (state_->thread.joinable()) state_->thread.join();
+MatrixReadAhead::~MatrixReadAhead() { close(); }
+
+void MatrixReadAhead::close() noexcept {
+    State& state = *state_;
+    state.stop = true;
+    if (state.thread.joinable()) state.thread.join();
+    // The hints use the datasets, and the datasets the file.
+    state.hints.clear();
+    state.matrix = OpenMatrix{};
+    state.file.reset();
 }
 
 std::uint64_t MatrixReadAhead::bytes_asked() const noexcept { return state_->asked; }

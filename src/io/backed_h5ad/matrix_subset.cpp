@@ -468,9 +468,10 @@ actionet::h5ad::TransferStats transfer_compressed(
     const std::size_t value_width = source.info.data_item_size;
     const std::size_t index_width = index_memory_size(stored_index);
     const std::size_t source_width = value_width + source.info.indices_item_size;
-    // The checks of the indices are left out where they are copied as they are.
+    // The checks of the indices are left out where they are copied as they are: whole slices in
+    // order, of the width and sign of the output.
     const bool check_indices = !whole_slices || !strictly_increasing(majors) ||
-                               source.info.indices_item_size != sizeof(Out);
+                               source.info.indices_item_size != sizeof(Out) || stored_index != index_memory_of<Out>();
     const std::optional<MinorMap<Out>> minor_map =
         whole_slices ? std::nullopt : std::make_optional<MinorMap<Out>>(minors, source_minor);
 
