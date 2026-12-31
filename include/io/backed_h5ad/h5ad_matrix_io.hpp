@@ -21,9 +21,9 @@
 // - Files are not protected from each other's writers: two transfers must not
 //   write the same destination file at the same time. Python gives each
 //   rewrite a private temporary destination.
-// - subset_matrix and copy_matrix have a cancellation point
+// - subset_matrix, copy_matrix and transform_matrix have a cancellation point
 //   (core/parallel.hpp) before every read. A cancelled transfer closes its
-//   files and leaves an incomplete destination. The other functions have none.
+//   files and leaves an incomplete destination.
 
 namespace actionet::h5ad {
 
@@ -134,6 +134,11 @@ struct TransferStats {
     std::uint64_t source_bytes_read = 0;
     std::uint64_t gap_bytes_read = 0;
     std::uint64_t destination_bytes_written = 0;
+    // Of copy_matrix, without indptr, which is always read and checked: bytes
+    // copied as they are stored, compressed or not, and bytes of values that
+    // were read and written again because their type, chunks or filters change.
+    std::uint64_t bytes_copied_raw = 0;
+    std::uint64_t bytes_decoded = 0;
     std::uint64_t hdf5_read_calls = 0;
     std::uint64_t hdf5_write_calls = 0;
     std::uint64_t span_count = 0;
@@ -144,6 +149,7 @@ struct TransferStats {
     double destination_write_seconds = 0.0;
     double flush_seconds = 0.0;
     double destination_fsync_seconds = 0.0;
+    // Of subset_matrix, with TransferOptions::collect_span_stats.
     std::vector<SpanStats> spans;
 };
 
@@ -197,11 +203,23 @@ TransferStats subset_matrix(const std::string& source_file_path,
                             const TransferOptions& options = {});
 
 /// Copy a complete matrix, optionally changing only its storage layout.
+///
+/// The result is that of ``subset_matrix`` with complete axes. A dataset that
+/// keeps its type, chunks and filters is copied as it is stored, without
+/// decompression: chunk by chunk, or in ranges if it is contiguous. Others,
+/// and datasets with chunks that were never written, are read and written.
+///
+/// ``destination_structure_path`` names a sparse matrix that is already in the
+/// destination file. The copy gets a hard link to its ``indices`` instead of
+/// its own. The structure must equal that of the source, which is checked by
+/// reading both unless ``destination_structure_is_exact_copy``.
 TransferStats copy_matrix(const std::string& source_file_path,
                           const std::string& source_group_path,
                           const std::string& destination_file_path,
                           const std::string& destination_group_path,
-                          const TransferOptions& options = {});
+                          const TransferOptions& options = {},
+                          const std::optional<std::string>& destination_structure_path = std::nullopt,
+                          bool destination_structure_is_exact_copy = false);
 
 /// Apply row scaling and an optional logarithm while preserving matrix
 /// orientation and sparse structure.

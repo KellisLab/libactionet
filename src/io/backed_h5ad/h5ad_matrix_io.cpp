@@ -31,6 +31,8 @@
 //   one for the inventory of the result.  Planning, packing, the transform,
 //   every conversion of values and the cancellation points are between guards,
 //   never inside one;
+// - copy_chunks, which moves stored bytes and nothing else, takes one guard for
+//   about 32 MB of chunks;
 // - fsync and the pacing of the writeback run outside (flush_and_fsync_file,
 //   WritebackPacer).
 //
@@ -1160,6 +1162,17 @@ void read_index_batch(hid_t dataset, IndexMemory memory, std::uint64_t start, st
     read_1d_slice_raw(dataset, index_memory_type(memory), start, count, buffer, "Failed to read sparse indices slice");
 }
 
+// The types of indices that are written: in memory, and in the file.
+template <class Out>
+hid_t native_index_type() {
+    return sizeof(Out) == sizeof(std::int32_t) ? H5T_NATIVE_INT32 : H5T_NATIVE_INT64;
+}
+
+template <class Out>
+hid_t stored_index_type() {
+    return sizeof(Out) == sizeof(std::int32_t) ? H5T_STD_I32LE : H5T_STD_I64LE;
+}
+
 // f(const T*) with the indices of a batch.
 template <class F>
 void visit_index_batch(IndexMemory memory, const void* buffer, F&& f) {
@@ -1170,6 +1183,8 @@ void visit_index_batch(IndexMemory memory, const void* buffer, F&& f) {
         case IndexMemory::UInt64: f(static_cast<const std::uint64_t*>(buffer)); return;
     }
 }
+
+constexpr char kIndexOutside[] = "H5AD sparse index exceeds minor-axis bounds";
 
 // What is wrong with some indices, found on the team and thrown after the loop.
 struct IndexFaults {
@@ -1314,6 +1329,24 @@ std::size_t stored_width(hid_t dataset) {
 
 bool fits_int32(std::uint64_t value) {
     return value <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+}
+
+// A dense matrix of `type`, in place of what is at `path`: one guarded section.
+H5Dataset create_dense_destination(hid_t file, const std::string& path, hid_t type, hid_t source_dataset,
+                                   std::uint64_t rows, std::uint64_t cols, actionet::h5ad::LayoutPolicy policy) {
+    const hsize_t dims[2] = {static_cast<hsize_t>(rows), static_cast<hsize_t>(cols)};
+    H5Dataset out;
+    const H5Guard guard;
+    delete_if_exists(file, path);
+    const auto [parent_path, name] = split_parent_name(path);
+    const H5Group parent = ensure_group(file, parent_path);
+    H5Space space(H5Screate_simple(2, dims, nullptr));
+    H5Property dcpl = dataset_dcpl(source_dataset, {dims[0], dims[1]}, false, policy);
+    out.reset(H5Dcreate2(parent.get(), name.c_str(), type, space.get(), H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
+    check_h5(static_cast<bool>(out), "Failed to create dense destination H5AD matrix");
+    write_string_attr(out.get(), "encoding-type", "array");
+    write_string_attr(out.get(), "encoding-version", "0.2.0");
+    return out;
 }
 
 // Create and write the offsets of the slices, with 32 bits if they fit: one guarded section.
@@ -1540,15 +1573,15 @@ private:
     std::uint64_t most_ = 1;
 };
 
-// Copy indices that are in range, or unsigned ones of the width of the output. Of those,
-// one beyond the output's type becomes its largest value, as in a conversion by HDF5.
+// Copy indices as `Out`. One beyond that type becomes its largest value, as in a conversion
+// by HDF5; the callers check for it where an error is wanted.
 template <class Out, class Index>
 void copy_indices(Out* to, const Index* from, std::uint64_t count) {
+    constexpr auto kMax = static_cast<std::uint64_t>(std::numeric_limits<Out>::max());
     if constexpr (std::is_same_v<Out, Index>) {
         std::memcpy(to, from, static_cast<std::size_t>(count) * sizeof(Out));
-    } else if constexpr (std::is_unsigned_v<Index> && sizeof(Index) == sizeof(Out)) {
-        constexpr auto kMax = static_cast<Index>(std::numeric_limits<Out>::max());
-        for (std::uint64_t i = 0; i < count; ++i) to[i] = static_cast<Out>(std::min(from[i], kMax));
+    } else if constexpr (static_cast<std::uint64_t>(std::numeric_limits<Index>::max()) > kMax) {
+        for (std::uint64_t i = 0; i < count; ++i) to[i] = static_cast<Out>(std::min(from[i], static_cast<Index>(kMax)));
     } else {
         for (std::uint64_t i = 0; i < count; ++i) to[i] = static_cast<Out>(from[i]);
     }
@@ -1613,7 +1646,7 @@ actionet::h5ad::TransferStats transfer_compressed(
             destination.group.get(), "data", value_type.get(), source.data.get(),
             size, !whole_slices, options.layout_policy, true);
         destination.indices = create_1d_dataset(
-            destination.group.get(), "indices", sizeof(Out) == sizeof(std::int32_t) ? H5T_STD_I32LE : H5T_STD_I64LE,
+            destination.group.get(), "indices", stored_index_type<Out>(),
             source.indices.get(), size, !whole_slices, options.layout_policy, true);
         reopen_for_chunk_reads(source, "data", source.data);
         reopen_for_chunk_reads(source, "indices", source.indices);
@@ -1625,8 +1658,8 @@ actionet::h5ad::TransferStats transfer_compressed(
     const std::uint64_t repeats = minor_map ? minor_map->most() : 1;
     const std::uint64_t most = selected > pack_capacity / repeats ? pack_capacity : selected * repeats;
     PayloadWriter values(destination.data.get(), value_type.get(), value_width, 0, !whole_slices, pack_capacity, most);
-    PayloadWriter indices(destination.indices.get(), sizeof(Out) == sizeof(std::int32_t) ? H5T_NATIVE_INT32 : H5T_NATIVE_INT64,
-                          sizeof(Out), 0, !whole_slices, pack_capacity, most);
+    PayloadWriter indices(destination.indices.get(), native_index_type<Out>(), sizeof(Out), 0, !whole_slices,
+                          pack_capacity, most);
     // Blocks of source values: what one gives fits the buffers of the writers.
     const std::uint64_t block_size = std::clamp<std::uint64_t>(pack_capacity / repeats, 1, kValueBlock);
 
@@ -1691,7 +1724,7 @@ actionet::h5ad::TransferStats transfer_compressed(
             });
         };
         for_blocks(n_blocks, check_indices ? n : 0, team, examine);
-        faults.raise("H5AD sparse index exceeds minor-axis bounds");
+        faults.raise(kIndexOutside);
         std::partial_sum(placed.begin(), placed.end(), placed.begin());
 
         const long long before = offsets.back();
@@ -1806,27 +1839,14 @@ actionet::h5ad::TransferStats transfer_dense(
         throw std::runtime_error("One dense H5AD row exceeds the configured transfer buffer");
     }
 
-    const hsize_t dims[2] = {static_cast<hsize_t>(rows.size()), static_cast<hsize_t>(cols.size())};
-    // The destination dataset: one guarded section.
-    H5Group parent;
     H5Type value_type;
-    H5Dataset destination;
     {
         const H5Guard guard;
-        delete_if_exists(destination_file, destination_path);
-        const auto [parent_path, object_name] = split_parent_name(destination_path);
-        parent = ensure_group(destination_file, parent_path);
         value_type.reset(H5Dget_type(source.object.get()));
-        H5Space output_space(H5Screate_simple(2, dims, nullptr));
-        H5Property dcpl = dataset_dcpl(
-            source.object.get(), {dims[0], dims[1]}, false, options.layout_policy);
-        destination.reset(H5Dcreate2(
-            parent.get(), object_name.c_str(), value_type.get(), output_space.get(),
-            H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
-        check_h5(static_cast<bool>(destination), "Failed to create dense destination H5AD matrix");
-        write_string_attr(destination.get(), "encoding-type", "array");
-        write_string_attr(destination.get(), "encoding-version", "0.2.0");
     }
+    const H5Dataset destination = create_dense_destination(
+        destination_file, destination_path, value_type.get(), source.object.get(),
+        rows.size(), cols.size(), options.layout_policy);
 
     actionet::h5ad::TransferStats stats;
     stats.source = source.info;
@@ -1898,12 +1918,397 @@ actionet::h5ad::TransferStats transfer_dense(
     }
 
     finish_destination(destination_file, stats);
-    const std::uint64_t output_elements = checked_product(dims[0], dims[1], "Dense destination element count");
+    const std::uint64_t output_elements = checked_product(rows.size(), cols.size(), "Dense destination element count");
     stats.destination_bytes_written = checked_bytes(output_elements, value_width);
     stats.gap_bytes_read = stats.source_bytes_read > stats.selected_source_bytes
         ? stats.source_bytes_read - stats.selected_source_bytes : 0;
     describe_destination({{"data", destination.get()}}, rows.size(), cols.size(), output_elements, stats);
     return stats;
+}
+
+// ---------------------------------------------------------------------------
+// Copies of whole matrices
+// ---------------------------------------------------------------------------
+
+// Chunks that one guarded section copies hold about this many bytes.
+constexpr std::uint64_t kCopySectionBytes = std::uint64_t{32} << 20;
+
+std::uint64_t chunk_count(const std::vector<hsize_t>& dims, const std::vector<hsize_t>& chunks) {
+    std::uint64_t count = 1;
+    for (std::size_t axis = 0; axis < dims.size(); ++axis) {
+        count *= dims[axis] / chunks[axis] + (dims[axis] % chunks[axis] != 0);
+    }
+    return count;
+}
+
+// Whether a copy of `dataset` with this type and policy stores the same bytes: the same
+// chunks behind the same filters, or no chunks at all.
+bool keeps_stored_bytes(hid_t dataset, hid_t file_type, actionet::h5ad::LayoutPolicy policy) {
+    const H5Guard guard;
+    H5Type type(H5Dget_type(dataset));
+    check_h5(static_cast<bool>(type), "Failed to inspect HDF5 dataset type");
+    if (H5Tequal(type.get(), file_type) <= 0) {
+        return false;
+    }
+    const DatasetLayout layout = inspect_layout(dataset);
+    if (!layout.chunked) {
+        return true;
+    }
+    const auto dims = dataset_shape(dataset);
+    const auto rank = static_cast<int>(dims.size());
+    H5Property source(H5Dget_create_plist(dataset));
+    H5Space space(H5Dget_space(dataset));
+    const H5Property copy = dataset_dcpl(dataset, dims, false, policy);
+    check_h5(static_cast<bool>(source) && static_cast<bool>(space), "Failed to inspect HDF5 dataset properties");
+    std::vector<hsize_t> chunks(dims.size(), 0);
+    unsigned int source_edges = 0;
+    unsigned int copy_edges = 0;
+    const int filters = H5Pget_nfilters(source.get());
+    check_h5(H5Pget_chunk(copy.get(), rank, chunks.data()) == rank &&
+                 H5Pget_chunk_opts(source.get(), &source_edges) >= 0 &&
+                 H5Pget_chunk_opts(copy.get(), &copy_edges) >= 0 && filters >= 0,
+             "Failed to inspect HDF5 chunks");
+    if (chunks != layout.chunks || source_edges != copy_edges || H5Pget_nfilters(copy.get()) != filters) {
+        return false;
+    }
+    for (int index = 0; index < filters; ++index) {
+        const auto a = inspect_filter(source.get(), static_cast<unsigned int>(index));
+        const auto b = inspect_filter(copy.get(), static_cast<unsigned int>(index));
+        if (a.id != b.id || a.client_data != b.client_data) {
+            return false;
+        }
+    }
+    // A chunk that was never written reads as the fill value, which can differ.
+    hsize_t stored = 0;
+    check_h5(H5Dget_num_chunks(dataset, space.get(), &stored) >= 0, "Failed to count HDF5 chunks");
+    return stored == chunk_count(dims, chunks);
+}
+
+// Copy every chunk as it is stored, with its filter mask. All of them must be allocated.
+void copy_chunks(hid_t source, hid_t destination, std::size_t width, WritebackPacer& writeback,
+                 actionet::h5ad::TransferStats& stats) {
+    const auto dims = dataset_shape(source);
+    const auto chunks = inspect_layout(source).chunks;
+    const std::uint64_t count = chunk_count(dims, chunks);
+    std::uint64_t chunk_bytes = width;
+    for (const auto length : chunks) {
+        chunk_bytes = checked_bytes(chunk_bytes, static_cast<std::size_t>(length));
+    }
+    const std::uint64_t per_section = std::max<std::uint64_t>(1, kCopySectionBytes / std::max<std::uint64_t>(1, chunk_bytes));
+    std::vector<hsize_t> offset(dims.size(), 0);
+    BlockBuffer buffer;
+    for (std::uint64_t next = 0; next < count;) {
+        actionet::cancellation_point();
+        std::uint64_t copied = 0;
+        {
+            const H5Guard guard;
+            for (const std::uint64_t end = std::min(count, next + per_section); next < end; ++next) {
+                // Not H5Dget_chunk_info_by_coord: it walks through all chunks before this one.
+                hsize_t bytes = 0;
+                check_h5(H5Dget_chunk_storage_size(source, offset.data(), &bytes) >= 0 && bytes > 0,
+                         "Failed to find a source HDF5 chunk");
+                void* stored = reserve_buffer(buffer, static_cast<std::size_t>(std::max<std::uint64_t>(bytes, chunk_bytes)));
+                std::uint32_t filter_mask = 0;
+                const auto read_started = Clock::now();
+#if H5_VERSION_GE(2, 0, 0)
+                std::size_t room = buffer.capacity();
+                const herr_t status = H5Dread_chunk2(source, H5P_DEFAULT, offset.data(), &filter_mask, stored, &room);
+#else
+                const herr_t status = H5Dread_chunk(source, H5P_DEFAULT, offset.data(), &filter_mask, stored);
+#endif
+                check_h5(status >= 0, "Failed to read a source HDF5 chunk");
+                const auto write_started = Clock::now();
+                stats.source_read_seconds += std::chrono::duration<double>(write_started - read_started).count();
+                check_h5(H5Dwrite_chunk(destination, H5P_DEFAULT, filter_mask, offset.data(),
+                                        static_cast<std::size_t>(bytes), stored) >= 0,
+                         "Failed to write a destination HDF5 chunk");
+                stats.destination_write_seconds += elapsed_seconds(write_started);
+                ++stats.hdf5_read_calls;
+                ++stats.hdf5_write_calls;
+                copied += bytes;
+                for (std::size_t axis = dims.size(); axis-- > 0;) {
+                    offset[axis] += chunks[axis];
+                    if (offset[axis] < dims[axis]) break;
+                    offset[axis] = 0;
+                }
+            }
+        }
+        stats.bytes_copied_raw += copied;
+        const auto writeback_started = Clock::now();
+        writeback.wrote(copied);
+        stats.destination_fsync_seconds += elapsed_seconds(writeback_started);
+    }
+    stats.peak_buffer_bytes = std::max<std::uint64_t>(stats.peak_buffer_bytes, buffer.capacity());
+}
+
+// Copy `count` values or rows in batches: read(start, n), then write(start, n, pack(n)),
+// where pack returns the values to write.
+template <class Read, class Pack, class Write>
+void copy_ranges(std::uint64_t count, std::uint64_t batch, std::size_t source_width, std::size_t output_width,
+                 WritebackPacer& writeback, actionet::h5ad::TransferStats& stats, Read&& read, Pack&& pack, Write&& write) {
+    for (std::uint64_t start = 0; start < count; start += batch) {
+        actionet::cancellation_point();
+        const std::uint64_t n = std::min(batch, count - start);
+        const auto read_started = Clock::now();
+        read(start, n);
+        const auto pack_started = Clock::now();
+        const void* values = pack(n);
+        const auto write_started = Clock::now();
+        write(start, n, values);
+        const auto writeback_started = Clock::now();
+        writeback.wrote(checked_bytes(n, output_width));
+        stats.source_read_seconds += std::chrono::duration<double>(pack_started - read_started).count();
+        stats.packing_seconds += std::chrono::duration<double>(write_started - pack_started).count();
+        stats.destination_write_seconds += std::chrono::duration<double>(writeback_started - write_started).count();
+        stats.destination_fsync_seconds += elapsed_seconds(writeback_started);
+        stats.source_bytes_read += checked_bytes(n, source_width);
+        ++stats.hdf5_read_calls;
+        ++stats.hdf5_write_calls;
+    }
+}
+
+// Copy the values of a dataset without a conversion of their type. `cols`: of a dense
+// matrix, whose rows are then copied, or 0.
+void copy_values(hid_t source, hid_t destination, std::uint64_t cols, std::size_t max_bytes,
+                 WritebackPacer& writeback, actionet::h5ad::TransferStats& stats) {
+    H5Type type;
+    {
+        const H5Guard guard;
+        type.reset(H5Dget_type(source));
+        check_h5(static_cast<bool>(type), "Failed to inspect HDF5 dataset type");
+    }
+    const auto width = static_cast<std::size_t>(checked_bytes(cols > 0 ? cols : 1, stored_width(source)));
+    const std::uint64_t batch = transform_batch(destination, max_bytes, width);
+    const std::uint64_t count = dataset_shape(source)[0];
+    BlockBuffer buffer;
+    void* values = reserve_buffer(buffer, static_cast<std::size_t>(checked_bytes(std::min(batch, count), width)));
+    copy_ranges(count, batch, width, width, writeback, stats,
+        [&](std::uint64_t start, std::uint64_t n) {
+            if (cols > 0) {
+                read_2d_rows_raw(source, type.get(), start, n, cols, values, "Failed to read dense source rows");
+            } else {
+                read_1d_slice_raw(source, type.get(), start, n, values, "Failed to read HDF5 dataset span");
+            }
+        },
+        [&](std::uint64_t) { return values; },
+        [&](std::uint64_t start, std::uint64_t n, const void* packed) {
+            if (cols > 0) {
+                write_dense_rows(destination, type.get(), start, n, cols, packed);
+            } else {
+                write_1d(destination, type.get(), start, n, packed, false);
+            }
+        });
+    stats.peak_buffer_bytes = std::max<std::uint64_t>(stats.peak_buffer_bytes, buffer.capacity());
+}
+
+// Copy a dataset whose copy keeps the stored bytes.
+void copy_stored(hid_t source, hid_t destination, std::uint64_t cols, std::size_t max_bytes,
+                 WritebackPacer& writeback, actionet::h5ad::TransferStats& stats) {
+    std::uint64_t bytes = stored_width(source);
+    for (const auto length : dataset_shape(source)) {
+        bytes = checked_bytes(bytes, static_cast<std::size_t>(length));
+    }
+    if (inspect_layout(source).chunked) {
+        copy_chunks(source, destination, stored_width(source), writeback, stats);
+        stats.source_bytes_read += bytes;
+    } else if (bytes > 0) {
+        copy_values(source, destination, cols, max_bytes, writeback, stats);
+        stats.bytes_copied_raw += bytes;
+    }
+}
+
+// Copy all indices of a matrix as `Out`. With `check` a negative one is an error, and with
+// `extent` also one that is not below it.
+template <class Out>
+void copy_all_indices(OpenMatrix& source, hid_t destination, bool check, const std::uint64_t* extent,
+                      std::size_t max_bytes, WritebackPacer& writeback, actionet::h5ad::TransferStats& stats) {
+    const IndexMemory stored = index_memory(source.indices.get());
+    const std::size_t width = index_memory_size(stored);
+    const bool converted = stored != (sizeof(Out) == sizeof(std::int32_t) ? IndexMemory::Int32 : IndexMemory::Int64);
+    reopen_for_chunk_reads(source, "indices", source.indices);
+    const std::uint64_t batch = transform_batch(destination, max_bytes, width + (converted ? sizeof(Out) : 0));
+    const std::uint64_t reserved = std::min(batch, source.info.nnz);
+    const actionet::ExecutionPolicy team;
+    BlockBuffer buffer;
+    BlockBuffer output_buffer;
+    void* indices = reserve_buffer(buffer, static_cast<std::size_t>(checked_bytes(reserved, width)));
+    auto* output = static_cast<Out*>(
+        converted ? reserve_buffer(output_buffer, static_cast<std::size_t>(checked_bytes(reserved, sizeof(Out)))) : indices);
+    copy_ranges(source.info.nnz, batch, source.info.indices_item_size, sizeof(Out), writeback, stats,
+        [&](std::uint64_t start, std::uint64_t n) {
+            read_index_batch(source.indices.get(), stored, start, n, indices);
+        },
+        [&](std::uint64_t n) {
+            IndexFaults faults;
+            if (check || converted) {
+                visit_index_batch(stored, indices, [&](const auto* from) {
+                    for_value_blocks(n, team, [&](std::uint64_t begin, std::uint64_t end) {
+                        if (check && !faults.check(from + begin, end - begin, extent)) return;
+                        if (converted) copy_indices(output + begin, from + begin, end - begin);
+                    });
+                });
+            }
+            faults.raise(kIndexOutside);
+            return output;
+        },
+        [&](std::uint64_t start, std::uint64_t n, const void* values) {
+            write_1d(destination, native_index_type<Out>(), start, n, values, false);
+        });
+    stats.peak_buffer_bytes = std::max<std::uint64_t>(stats.peak_buffer_bytes, buffer.capacity() + output_buffer.capacity());
+}
+
+// The path of a matrix in the destination file whose indices the output can share, checked:
+// it has the shape and the number of values of the source and, unless it is known to be an
+// exact copy, the same indptr and indices.
+std::string checked_structure_path(OpenMatrix& source, hid_t destination_file, const std::string& destination_path,
+                                   const std::string& structure_path, bool is_exact_copy, std::size_t max_bytes) {
+    const std::string path = normalize_h5_path(structure_path);
+    if (path == normalize_h5_path(destination_path)) {
+        throw std::invalid_argument("The sparse structure path must differ from the destination");
+    }
+    const OpenMatrix structure = open_matrix(destination_file, path, true);
+    if (structure.info.encoding != source.info.encoding || structure.info.rows != source.info.rows ||
+        structure.info.cols != source.info.cols || structure.info.nnz != source.info.nnz) {
+        throw std::invalid_argument("The hard-link source has an incompatible sparse structure");
+    }
+    if (is_exact_copy) {
+        return path;
+    }
+    if (structure.indptr_values != source.indptr_values) {
+        throw std::invalid_argument("The hard-link source has different indptr values");
+    }
+    const IndexMemory stored = index_memory(source.indices.get());
+    const IndexMemory memory = stored == index_memory(structure.indices.get()) ? stored : IndexMemory::Int64;
+    const std::size_t width = index_memory_size(memory);
+    const std::uint64_t batch = std::max<std::uint64_t>(1, std::min(max_bytes, kTransformBatchBytes) / (2 * width));
+    const actionet::ExecutionPolicy team;
+    BlockBuffer buffers[2];
+    for (std::uint64_t start = 0; start < source.info.nnz; start += batch) {
+        actionet::cancellation_point();
+        const std::uint64_t count = std::min(batch, source.info.nnz - start);
+        const auto bytes = static_cast<std::size_t>(checked_bytes(count, width));
+        auto* expected = static_cast<unsigned char*>(reserve_buffer(buffers[0], bytes));
+        auto* found = static_cast<unsigned char*>(reserve_buffer(buffers[1], bytes));
+        read_index_batch(source.indices.get(), memory, start, count, expected);
+        read_index_batch(structure.indices.get(), memory, start, count, found);
+        std::atomic<bool> differs{false};
+        for_value_blocks(count, team, [&](std::uint64_t begin, std::uint64_t end) {
+            if (std::memcmp(expected + begin * width, found + begin * width, (end - begin) * width) != 0) {
+                differs.store(true, std::memory_order_relaxed);
+            }
+        });
+        if (differs.load()) {
+            throw std::invalid_argument("The hard-link source has different indices");
+        }
+    }
+    return path;
+}
+
+// Give the output the indices of the matrix at `structure_path`. Its indptr stays its own:
+// a structural rewrite of either matrix must not change the other one.
+void link_indices(hid_t file, const std::string& structure_path, SparseDestination& destination) {
+    const H5Guard guard;
+    check_h5(H5Lcreate_hard(file, (structure_path + "/indices").c_str(), destination.group.get(), "indices",
+                            H5P_DEFAULT, H5P_DEFAULT) >= 0,
+             "Failed to hard-link sparse indices");
+    destination.indices = open_dataset(destination.group.get(), "indices");
+}
+
+actionet::h5ad::TransferStats copy_compressed(
+    OpenMatrix& source,
+    hid_t destination_file,
+    const std::string& destination_path,
+    const actionet::h5ad::TransferOptions& options,
+    const std::optional<std::string>& structure_path,
+    bool structure_is_exact_copy) {
+    const bool is_csr = source.info.encoding == actionet::h5ad::MatrixEncoding::CSR;
+    const std::uint64_t minor_size = is_csr ? source.info.cols : source.info.rows;
+    const std::uint64_t nnz = source.info.nnz;
+    std::string shared;
+    if (structure_path) {
+        shared = checked_structure_path(source, destination_file, destination_path, *structure_path,
+                                        structure_is_exact_copy, options.max_buffer_bytes);
+    }
+
+    actionet::h5ad::TransferStats stats;
+    stats.source = source.info;
+    SparseDestination destination = create_sparse_destination(
+        destination_file, destination_path, is_csr, source.info.rows, source.info.cols);
+    WritebackPacer writeback(destination_file);
+    // Creates the copy of one dataset. A conversion writes whole chunks.
+    const auto create = [&](const char* name, hid_t type, hid_t dataset, bool stored) {
+        return create_1d_dataset(destination.group.get(), name, type, dataset, nnz, false, options.layout_policy, !stored);
+    };
+
+    H5Type value_type;
+    {
+        const H5Guard guard;
+        value_type.reset(H5Dget_type(source.data.get()));
+    }
+    const bool stored_values = keeps_stored_bytes(source.data.get(), value_type.get(), options.layout_policy);
+    destination.data = create("data", value_type.get(), source.data.get(), stored_values);
+    if (stored_values) {
+        copy_stored(source.data.get(), destination.data.get(), 0, options.max_buffer_bytes, writeback, stats);
+    } else {
+        reopen_for_chunk_reads(source, "data", source.data);
+        copy_values(source.data.get(), destination.data.get(), 0, options.max_buffer_bytes, writeback, stats);
+        stats.bytes_decoded += checked_bytes(nnz, source.info.data_item_size);
+    }
+
+    if (structure_path) {
+        link_indices(destination_file, shared, destination);
+    } else {
+        const bool narrow = fits_int32(minor_size);
+        const hid_t index_type = narrow ? stored_index_type<std::int32_t>() : stored_index_type<std::int64_t>();
+        const bool stored_indices = keeps_stored_bytes(source.indices.get(), index_type, options.layout_policy);
+        destination.indices = create("indices", index_type, source.indices.get(), stored_indices);
+        if (stored_indices) {
+            copy_stored(source.indices.get(), destination.indices.get(), 0, options.max_buffer_bytes, writeback, stats);
+        } else {
+            // As in transfer_compressed, indices that keep their width are not checked.
+            const bool check = source.info.indices_item_size != stored_width(destination.indices.get());
+            const auto copy = narrow ? copy_all_indices<std::int32_t> : copy_all_indices<std::int64_t>;
+            copy(source, destination.indices.get(), check, &minor_size, options.max_buffer_bytes, writeback, stats);
+            stats.bytes_decoded += checked_bytes(nnz, source.info.indices_item_size);
+        }
+    }
+    write_indptr(source, std::vector<long long>(source.indptr_values.begin(), source.indptr_values.end()),
+                 options.layout_policy, destination, stats);
+    finish_destination(destination_file, stats);
+
+    describe_destination(destination, source.info.rows, source.info.cols, nnz, stats);
+    stats.selected_source_bytes = stats.source_bytes_read;
+    stats.span_count = stats.hdf5_read_calls;
+    const auto& written = stats.destination;
+    stats.destination_bytes_written =
+        checked_bytes(nnz, written.data_item_size + (structure_path ? 0 : written.indices_item_size)) +
+        checked_bytes(source.indptr_values.size(), written.indptr_item_size);
+    return stats;
+}
+
+// Copy a dense matrix as it is stored. False, with nothing done, if a conversion is needed.
+bool copy_dense(const OpenMatrix& source, hid_t destination_file, const std::string& destination_path,
+                const actionet::h5ad::TransferOptions& options, actionet::h5ad::TransferStats& stats) {
+    H5Type value_type;
+    {
+        const H5Guard guard;
+        value_type.reset(H5Dget_type(source.object.get()));
+    }
+    if (!keeps_stored_bytes(source.object.get(), value_type.get(), options.layout_policy)) {
+        return false;
+    }
+    stats.source = source.info;
+    const H5Dataset destination = create_dense_destination(
+        destination_file, destination_path, value_type.get(), source.object.get(),
+        source.info.rows, source.info.cols, options.layout_policy);
+    WritebackPacer writeback(destination_file);
+    copy_stored(source.object.get(), destination.get(), source.info.cols, options.max_buffer_bytes, writeback, stats);
+    finish_destination(destination_file, stats);
+    stats.selected_source_bytes = stats.source_bytes_read;
+    stats.span_count = stats.hdf5_read_calls;
+    stats.destination_bytes_written = stats.source_bytes_read;
+    describe_destination({{"data", destination.get()}}, source.info.rows, source.info.cols, source.info.nnz, stats);
+    return true;
 }
 
 // One value of a persisted transform.  At pseudocount 1 this is the lazy
@@ -1945,32 +2350,10 @@ actionet::h5ad::TransferStats transform_dense(
     const actionet::h5ad::TransformOptions& options) {
     using actionet::h5ad::TransferStats;
 
-    const hsize_t dims[2] = {
-        static_cast<hsize_t>(source.info.rows),
-        static_cast<hsize_t>(source.info.cols)};
-    // The destination dataset: one guarded section.
-    H5Group parent;
-    H5Dataset destination;
-    {
-        const H5Guard guard;
-        delete_if_exists(destination_file, destination_path);
-        const auto [parent_path, object_name] = split_parent_name(destination_path);
-        parent = ensure_group(destination_file, parent_path);
-        H5Space space(H5Screate_simple(2, dims, nullptr));
-        H5Property dcpl = dataset_dcpl(
-            source.object.get(), {dims[0], dims[1]}, false,
-            options.transfer.layout_policy);
-        const hid_t output_type =
-            options.output_dtype == actionet::h5ad::TransformDType::Float32
-            ? H5T_IEEE_F32LE : H5T_IEEE_F64LE;
-        destination.reset(H5Dcreate2(
-            parent.get(), object_name.c_str(), output_type, space.get(),
-            H5P_DEFAULT, dcpl.get(), H5P_DEFAULT));
-        check_h5(static_cast<bool>(destination),
-                 "Failed to create transformed dense H5AD matrix");
-        write_string_attr(destination.get(), "encoding-type", "array");
-        write_string_attr(destination.get(), "encoding-version", "0.2.0");
-    }
+    const H5Dataset destination = create_dense_destination(
+        destination_file, destination_path,
+        options.output_dtype == actionet::h5ad::TransformDType::Float32 ? H5T_IEEE_F32LE : H5T_IEEE_F64LE,
+        source.object.get(), source.info.rows, source.info.cols, options.transfer.layout_policy);
 
     TransferStats stats;
     stats.source = source.info;
@@ -1993,6 +2376,7 @@ actionet::h5ad::TransferStats transform_dense(
     for (std::uint64_t row_start = 0;
          row_start < source.info.rows;
          row_start += row_batch) {
+        actionet::cancellation_point();
         const std::uint64_t row_count = std::min<std::uint64_t>(
             row_batch, source.info.rows - row_start);
         const std::uint64_t element_count = row_count * cols;
@@ -2070,42 +2454,11 @@ actionet::h5ad::TransferStats transform_compressed(
     const std::uint64_t minor_size =
         is_csr ? source.info.cols : source.info.rows;
     const auto& indptr = source.indptr_values;  // read by open_matrix
-    bool hard_link_structure = options.destination_structure_path.has_value();
     std::string structure_path;
-    if (hard_link_structure) {
-        structure_path = normalize_h5_path(*options.destination_structure_path);
-        if (structure_path == normalize_h5_path(destination_path)) {
-            throw std::invalid_argument(
-                "Sparse transform structure path must differ from destination");
-        }
-        OpenMatrix structure =
-            open_matrix(destination_file, structure_path, true);
-        if (structure.info.encoding != source.info.encoding ||
-            structure.info.rows != source.info.rows ||
-            structure.info.cols != source.info.cols ||
-            structure.info.nnz != source.info.nnz) {
-            throw std::invalid_argument(
-                "Sparse transform hard-link source has incompatible structure");
-        }
-        if (!options.destination_structure_is_exact_copy) {
-            if (read_integer_1d(structure.indptr.get()) != indptr) {
-                throw std::invalid_argument(
-                    "Sparse transform hard-link source has different indptr values");
-            }
-            const std::size_t compare_batch = std::max<std::size_t>(
-                1, options.transfer.max_buffer_bytes /
-                       (2 * sizeof(std::uint64_t)));
-            for (std::uint64_t start = 0; start < source.info.nnz;
-                 start += compare_batch) {
-                const std::uint64_t count = std::min<std::uint64_t>(
-                    compare_batch, source.info.nnz - start);
-                if (read_indices_slice(source.indices.get(), start, count) !=
-                    read_indices_slice(structure.indices.get(), start, count)) {
-                    throw std::invalid_argument(
-                        "Sparse transform hard-link source has different indices");
-                }
-            }
-        }
+    if (options.destination_structure_path) {
+        structure_path = checked_structure_path(
+            source, destination_file, destination_path, *options.destination_structure_path,
+            options.destination_structure_is_exact_copy, options.transfer.max_buffer_bytes);
     }
 
     SparseDestination destination = create_sparse_destination(
@@ -2130,53 +2483,18 @@ actionet::h5ad::TransferStats transform_compressed(
     stats.selected_source_bytes =
         checked_bytes(source.info.nnz, source.info.data_item_size);
 
-    if (hard_link_structure) {
-        const std::string existing = structure_path + "/indices";
-        const H5Guard guard;
-        check_h5(H5Lcreate_hard(
-                     destination_file, existing.c_str(),
-                     destination.group.get(), "indices",
-                     H5P_DEFAULT, H5P_DEFAULT) >= 0,
-                 "Failed to hard-link transformed sparse indices");
-        destination.indices = open_dataset(destination.group.get(), "indices");
+    if (options.destination_structure_path) {
+        link_indices(destination_file, structure_path, destination);
     } else {
-        const bool indices_int32 = fits_int32(minor_size);
+        const bool narrow_indices = fits_int32(minor_size);
         destination.indices = create_1d_dataset(
             destination.group.get(), "indices",
-            indices_int32 ? H5T_STD_I32LE : H5T_STD_I64LE,
-            source.indices.get(), source.info.nnz, false,
-            options.transfer.layout_policy, true);
-        reopen_for_chunk_reads(source, "indices", source.indices);
-        const std::uint64_t batch =
-            transform_batch(destination.indices.get(), options.transfer.max_buffer_bytes, stored_index_size);
-        for (std::uint64_t start = 0; start < source.info.nnz; start += batch) {
-            const std::uint64_t count = std::min(batch, source.info.nnz - start);
-            void* indices = reserve_buffer(
-                index_buffer, static_cast<std::size_t>(checked_bytes(count, stored_index_size)));
-            const auto read_started = Clock::now();
-            read_index_batch(source.indices.get(), stored_index, start, count, indices);
-            stats.source_read_seconds += elapsed_seconds(read_started);
-            ++stats.hdf5_read_calls;
-            stats.source_bytes_read += checked_bytes(
-                count, source.info.indices_item_size);
-            const auto check_started = Clock::now();
-            check_index_batch(stored_index, indices, count, nullptr, team);
-            stats.packing_seconds += elapsed_seconds(check_started);
-            const auto write_started = Clock::now();
-            // Unsigned values of 64 bits are written as signed ones of the same bits.
-            write_1d(
-                destination.indices.get(),
-                stored_index == IndexMemory::UInt64 ? H5T_NATIVE_LLONG : index_memory_type(stored_index),
-                start, count, indices, false);
-            stats.destination_write_seconds += elapsed_seconds(write_started);
-            ++stats.hdf5_write_calls;
-            paced(checked_bytes(count, indices_int32 ? sizeof(std::int32_t) : sizeof(std::int64_t)));
-        }
+            narrow_indices ? stored_index_type<std::int32_t>() : stored_index_type<std::int64_t>(),
+            source.indices.get(), source.info.nnz, false, options.transfer.layout_policy, true);
+        const auto copy = narrow_indices ? copy_all_indices<std::int32_t> : copy_all_indices<std::int64_t>;
+        copy(source, destination.indices.get(), true, nullptr, options.transfer.max_buffer_bytes, writeback, stats);
     }
 
-    // Keep indptr independent even when indices are hard-linked. Structural
-    // rewrites of either matrix must not mutate the other layer's row/column
-    // pointer object.
     write_indptr(source, std::vector<long long>(indptr.begin(), indptr.end()),
                  options.transfer.layout_policy, destination, stats);
     stats.source_bytes_read += checked_bytes(
@@ -2194,11 +2512,10 @@ actionet::h5ad::TransferStats transform_compressed(
     }
     const std::uint64_t batch =
         transform_batch(destination.data.get(), options.transfer.max_buffer_bytes, bytes_per_value);
-    // The copy of the indices used the whole budget for this buffer.
-    index_buffer.release();
     BlockBuffer value_buffer;
     BlockBuffer narrow_buffer;
     for (std::uint64_t start = 0; start < source.info.nnz; start += batch) {
+        actionet::cancellation_point();
         const std::uint64_t count = std::min(batch, source.info.nnz - start);
         auto* values = static_cast<double*>(reserve_buffer(
             value_buffer, static_cast<std::size_t>(checked_bytes(count, sizeof(double)))));
@@ -2313,8 +2630,7 @@ ValidationReport validate_matrix(const std::string& file_path,
                 ? matrix.info.cols : matrix.info.rows;
             for (const auto index : indices) {
                 if (index >= minor) {
-                    throw std::runtime_error(
-                        "H5AD sparse index exceeds minor-axis bounds");
+                    throw std::runtime_error(kIndexOutside);
                 }
             }
             report.indices_scanned = indices.size();
@@ -2370,11 +2686,34 @@ TransferStats copy_matrix(const std::string& source_file_path,
                           const std::string& source_group_path,
                           const std::string& destination_file_path,
                           const std::string& destination_group_path,
-                          const TransferOptions& options) {
-    return subset_matrix(
-        source_file_path, source_group_path,
-        destination_file_path, destination_group_path,
-        AxisSelection::all(), AxisSelection::all(), options);
+                          const TransferOptions& options,
+                          const std::optional<std::string>& destination_structure_path,
+                          bool destination_structure_is_exact_copy) {
+    if (options.max_buffer_bytes == 0 || options.max_rows_per_batch == 0) {
+        throw std::invalid_argument(
+            "H5AD transfer buffer and row limits must be greater than zero");
+    }
+    H5File source_file = open_readonly(source_file_path, "copy_matrix");
+    OpenMatrix source = open_matrix(source_file.get(), source_group_path, true);
+    const bool dense = source.info.encoding == MatrixEncoding::Dense;
+    if (dense && destination_structure_path) {
+        throw std::invalid_argument("Only a sparse H5AD matrix can share the indices of another one");
+    }
+    validate_transfer_filters(source, options.layout_policy);
+
+    H5File destination_file = open_readwrite(destination_file_path, "copy_matrix");
+    TransferStats stats;
+    if (!dense) {
+        stats = copy_compressed(source, destination_file.get(), destination_group_path, options,
+                                destination_structure_path, destination_structure_is_exact_copy);
+    } else if (!copy_dense(source, destination_file.get(), destination_group_path, options, stats)) {
+        stats = transfer_dense(source, destination_file.get(), destination_group_path,
+                               resolve_axis(AxisSelection::all(), source.info.rows),
+                               resolve_axis(AxisSelection::all(), source.info.cols), options);
+        stats.bytes_decoded = stats.source_bytes_read;
+    }
+    destination_file.close("Failed to close destination HDF5 file");
+    return stats;
 }
 
 TransferStats transform_matrix(
