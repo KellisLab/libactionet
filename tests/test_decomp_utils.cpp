@@ -16,6 +16,7 @@
 #include "utils_internal/utils_decomp.hpp"
 
 #include "probe_operator.hpp"
+#include "test_common.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,22 +29,6 @@
 #include <vector>
 
 namespace {
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 std::string num(double x) {
     char buf[32];
@@ -190,11 +175,6 @@ MatT scale_down(const MatT& M, double scale) {
     MatT out = M;
     for (arma::uword i = 0; i < out.n_elem; ++i) out[i] /= scale;
     return out;
-}
-
-bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
-    return arma::size(a) == arma::size(b) &&
-           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
 }
 
 // A = U diag(s) V' with orthogonal U and V, and the singular values of LAPACK.
@@ -358,14 +338,14 @@ void test_engine_orthonormalize_and_solve() {
         arma::mat Rbad = arma::diagmat(arma::logspace<arma::vec>(0, -10, 10));
         arma::mat Zbad = Z;
         const bool ok_bad = actionet::right_solve_triangular(Zbad, Rbad, eng);
-        report(!ok_bad && bitwise_equal(Zbad, Z),
+        report(!ok_bad && bitwise(Zbad, Z),
                "right_solve_triangular(" + tag + "): ill-conditioned leaves Z untouched");
 
         arma::mat Rsing = Rtri;
         Rsing(4, 4) = 0.0;
         arma::mat Zsing = Z;
         const bool ok_sing = actionet::right_solve_triangular(Zsing, Rsing, eng);
-        report(!ok_sing && bitwise_equal(Zsing, Z),
+        report(!ok_sing && bitwise(Zsing, Z),
                "right_solve_triangular(" + tag + "): singular leaves Z untouched");
     }
 
@@ -395,9 +375,9 @@ void test_engine_orthonormalize_and_solve() {
                 Qd1 = Qd; Rd1 = Rd;
                 Zs1 = Zs;
             }
-            same_good = same_good && bitwise_equal(Qg, Qg1) && bitwise_equal(Rg, Rg1);
-            same_dep = same_dep && bitwise_equal(Qd, Qd1) && bitwise_equal(Rd, Rd1);
-            same_solve = same_solve && bitwise_equal(Zs, Zs1);
+            same_good = same_good && bitwise(Qg, Qg1) && bitwise(Rg, Rg1);
+            same_dep = same_dep && bitwise(Qd, Qd1) && bitwise(Rd, Rd1);
+            same_solve = same_solve && bitwise(Zs, Zs1);
         }
         report(same_good, "orthonormalize(Team, CholeskyQR2): bitwise identical across 1/2/4/8 threads");
         report(same_dep, "orthonormalize(Team, fallback): bitwise identical across 1/2/4/8 threads");
@@ -431,7 +411,7 @@ void test_cpu_operator_backend() {
 
         arma::mat W_empty = W_base, H_empty;
         be.project_out_block(Q, 0, W_empty, &H_empty);
-        report(bitwise_equal(W_empty, W_base) && H_empty.n_rows == 0 && H_empty.n_cols == 4,
+        report(bitwise(W_empty, W_base) && H_empty.n_rows == 0 && H_empty.n_cols == 4,
                "CpuOperatorBackend::project_out_block(" + tag + "): q_cols == 0");
 
         // svd_projected on square, tall, wide, and rank-deficient matrices.
@@ -493,8 +473,8 @@ void test_cpu_operator_backend() {
             if (nt == 1) {
                 W1 = W; H1 = H; U1 = U; V1 = V; s1 = s;
             }
-            same = same && bitwise_equal(W, W1) && bitwise_equal(H, H1) &&
-                   bitwise_equal(U, U1) && bitwise_equal(V, V1) && bitwise_equal(s, s1);
+            same = same && bitwise(W, W1) && bitwise(H, H1) &&
+                   bitwise(U, U1) && bitwise(V, V1) && bitwise(s, s1);
         }
         report(same, "CpuOperatorBackend(Team): project_out_block & svd_projected bitwise 1t == 4t");
     }
@@ -922,17 +902,17 @@ void test_side_product_operator() {
         side.matmat(X, Y);
         report(op.forward == 1 && op.forward_widths == Widths{7} && op.passes() == 1,
                "SideProductOperator: the first matmat is one product of S with [X, R]");
-        report(bitwise_equal(Y, want_Y) && side.has_side() && bitwise_equal(side.side(), want_R),
+        report(bitwise(Y, want_Y) && side.has_side() && bitwise(side.side(), want_R),
                "SideProductOperator: S X and S R have the bits of separate products");
-        report(calls == 1 && bitwise_equal(seen, want_R), "SideProductOperator calls the callback once, with S R");
+        report(calls == 1 && bitwise(seen, want_R), "SideProductOperator calls the callback once, with S R");
 
         arma::mat Y2, W, Yn, Zn;
         side.matmat(X, Y2);
         side.rmatmat(Q, W);
         side.normal_matmat(P, Yn, Zn);
         report(op.forward == 3 && op.transpose == 2 && op.forward_widths == Widths{7, 5, 7} && calls == 1 &&
-                   bitwise_equal(Y2, want_Y) && bitwise_equal(W, want_W) && bitwise_equal(Yn, want_Yn) &&
-                   bitwise_equal(Zn, want_Zn) && bitwise_equal(side.side(), want_R) && op.passes() == 5,
+                   bitwise(Y2, want_Y) && bitwise(W, want_W) && bitwise(Yn, want_Yn) &&
+                   bitwise(Zn, want_Zn) && bitwise(side.side(), want_R) && op.passes() == 5,
                "SideProductOperator: later products are those of S");
 
         arma::imat labels(m, 1);
@@ -940,7 +920,7 @@ void test_side_product_operator() {
         arma::mat G, want_G;
         side.rmatmat_indicator(labels, arma::uvec{3}, G);
         plain.rmatmat_indicator(labels, arma::uvec{3}, want_G);
-        report(op.indicator == 1 && bitwise_equal(G, want_G), "SideProductOperator forwards rmatmat_indicator");
+        report(op.indicator == 1 && bitwise(G, want_G), "SideProductOperator forwards rmatmat_indicator");
     }
     {
         // The first normal product of an operator without a fused pass: the default, and only
@@ -950,7 +930,7 @@ void test_side_product_operator() {
         arma::mat Yn, Zn;
         side.normal_matmat(P, Yn, Zn);
         report(op.forward == 1 && op.transpose == 1 && op.normal == 0 && op.forward_widths == Widths{9} &&
-                   bitwise_equal(Yn, want_Yn) && bitwise_equal(Zn, want_Zn) && bitwise_equal(side.side(), want_R),
+                   bitwise(Yn, want_Yn) && bitwise(Zn, want_Zn) && bitwise(side.side(), want_R),
                "SideProductOperator: an unfused normal product carries R on its forward product only");
     }
     {
@@ -962,11 +942,11 @@ void test_side_product_operator() {
         side.normal_matmat(P, Yn, Zn);
         report(side.normal_matmat_is_fused() && op.normal == 1 && op.normal_widths == Widths{9} && op.passes() == 1,
                "SideProductOperator: a fused normal product is one call of S with [P, R]");
-        report(bitwise_equal(Yn, want_Yn) && bitwise_equal(Zn, want_Zn) && bitwise_equal(side.side(), want_R) &&
+        report(bitwise(Yn, want_Yn) && bitwise(Zn, want_Zn) && bitwise(side.side(), want_R) &&
                    calls == 1,
                "SideProductOperator: fused Y, Z and S R have the bits of separate products");
         side.normal_matmat(P, Yn, Zn);
-        report(op.normal == 2 && op.normal_widths == Widths{9, 7} && bitwise_equal(Zn, want_Zn) && calls == 1,
+        report(op.normal == 2 && op.normal_widths == Widths{9, 7} && bitwise(Zn, want_Zn) && calls == 1,
                "SideProductOperator: later fused products are those of S");
     }
     {
@@ -977,12 +957,12 @@ void test_side_product_operator() {
         arma::mat W;
         side.rmatmat(Q, W);
         report(!side.has_side() && op.forward == 0, "SideProductOperator: a transposed product does not carry R");
-        const bool same = bitwise_equal(side.side(), want_R);
+        const bool same = bitwise(side.side(), want_R);
         report(same && op.forward == 1 && op.forward_widths == Widths{2} && calls == 1 && side.has_side(),
                "SideProductOperator: side() computes S R when no forward product was made");
         arma::mat Y;
         side.matmat(X, Y);
-        report(op.forward_widths == Widths{2, 5} && bitwise_equal(Y, want_Y),
+        report(op.forward_widths == Widths{2, 5} && bitwise(Y, want_Y),
                "SideProductOperator: products after side() are those of S");
     }
     {
@@ -996,13 +976,13 @@ void test_side_product_operator() {
         } catch (const std::invalid_argument& e) {
             threw = std::string(e.what()) == "checked";
         }
-        report(threw && side.has_side() && bitwise_equal(side.side(), want_R),
+        report(threw && side.has_side() && bitwise(side.side(), want_R),
                "SideProductOperator: an exception of the callback leaves the product, S R is kept");
         side.matmat(X, Y);
-        report(op.forward_widths == Widths{7, 5} && bitwise_equal(Y, want_Y),
+        report(op.forward_widths == Widths{7, 5} && bitwise(Y, want_Y),
                "SideProductOperator: the operator works after the exception");
         const arma::mat taken = side.take_side();
-        report(bitwise_equal(taken, want_R), "SideProductOperator::take_side moves S R out");
+        report(bitwise(taken, want_R), "SideProductOperator::take_side moves S R out");
     }
     {
         // No side columns: S itself, and the callback still runs once.
@@ -1014,8 +994,8 @@ void test_side_product_operator() {
         arma::mat Yn, Zn, Y;
         side.normal_matmat(P, Yn, Zn);
         side.matmat(X, Y);
-        report(op.normal_widths == Widths{7} && op.forward_widths == Widths{5} && bitwise_equal(Yn, want_Yn) &&
-                   bitwise_equal(Zn, want_Zn) && bitwise_equal(Y, want_Y) && calls == 1 && side.side().n_cols == 0,
+        report(op.normal_widths == Widths{7} && op.forward_widths == Widths{5} && bitwise(Yn, want_Yn) &&
+                   bitwise(Zn, want_Zn) && bitwise(Y, want_Y) && calls == 1 && side.side().n_cols == 0,
                "SideProductOperator without side columns is S");
     }
     {
@@ -1086,10 +1066,10 @@ void test_halko_follows_the_operator() {
         const actionet::SVDResult centered_side = actionet::svdHalko(filtered_side, 6, 5, 0, false);
         std::vector<arma::uword> widths(6, 16);
         widths[0] = 19;
-        report(one_pass.passes() == 6 && one_pass.normal_widths == widths && bitwise_equal(with_side.side(), want_R),
+        report(one_pass.passes() == 6 && one_pass.normal_widths == widths && bitwise(with_side.side(), want_R),
                "fused svdHalko with side columns makes iters + 1 passes, the first one wider" + shape);
-        report(bitwise_equal(centered_side.U, centered.U) && bitwise_equal(centered_side.V, centered.V) &&
-                   bitwise_equal(centered_side.sigma, centered.sigma),
+        report(bitwise(centered_side.U, centered.U) && bitwise(centered_side.V, centered.V) &&
+                   bitwise(centered_side.sigma, centered.sigma),
                "side columns do not change a bit of the fused solve" + shape);
 
         // Lanczos cannot fuse: the same products on both operators, and the same bits.
@@ -1098,7 +1078,7 @@ void test_halko_follows_the_operator() {
         const actionet::SVDResult l1 = actionet::svdLanczos(separate, 6, 1000, 0, false);
         const actionet::SVDResult l2 = actionet::svdLanczos(one_pass, 6, 1000, 0, false);
         report(one_pass.normal == 0 && one_pass.forward == separate.forward && one_pass.transpose == separate.transpose &&
-                   bitwise_equal(l1.U, l2.U) && bitwise_equal(l1.V, l2.V) && bitwise_equal(l1.sigma, l2.sigma),
+                   bitwise(l1.U, l2.U) && bitwise(l1.V, l2.V) && bitwise(l1.sigma, l2.sigma),
                "svdLanczos does not use the fused pass" + shape);
     }
 

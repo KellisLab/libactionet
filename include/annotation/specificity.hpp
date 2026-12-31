@@ -9,8 +9,10 @@ namespace actionet {
     ///
     /// Identifies features whose expression is enriched or depleted in each
     /// group defined by the membership matrix H.  The algorithm:
-    ///   1. Shifts S so all values are non-negative (subtracts global min).
-    ///      S itself is **not** modified; a shifted copy is used internally.
+    ///   1. Shifts S so all values are non-negative (subtracts the minimum).
+    ///      Dense: every value.  Sparse, if a stored value is negative: every
+    ///      stored value; implicit zeros stay 0.  Everything below is computed
+    ///      from the shifted values.
     ///   2. Normalises H column-wise (divides each column by its mean).
     ///   3. Computes per-gene and per-cell density estimates (row_p, col_p)
     ///      and observed co-occurrence Obs = S.t() * H_norm  (genes × k).
@@ -18,8 +20,7 @@ namespace actionet {
     ///      then evaluates one-sided Bernstein tail bounds to yield log10-scaled
     ///      significance matrices.
     ///
-    /// @note S is **not** modified.  The function operates on an internal shifted
-    ///       copy so the caller's matrix is left unchanged.
+    /// @note S is **not** modified, and no shifted copy is made.
     ///
     /// @tparam T  arma::mat or arma::sp_mat.
     /// @param S   Feature matrix (cells × genes, i.e. obs × var).

@@ -11,6 +11,8 @@
 #include "utils_internal/utils_action_numeric_policy.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
+#include "test_common.hpp"
+
 #include <climits>
 #include <cstddef>
 #include <cstdio>
@@ -27,22 +29,6 @@ static_assert(numeric_policy::active_set_max_iterations(30'000'000) == 3'000'000
 static_assert(small_dense::offset(INT_MAX, INT_MAX) ==
                   static_cast<std::ptrdiff_t>(INT_MAX) * INT_MAX,
               "small-dense offsets must be computed in 64-bit");
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 // With 30M cells, `100 * p` in int wraps negative and the solver loop never
 // runs, leaving every C column at its cold start.

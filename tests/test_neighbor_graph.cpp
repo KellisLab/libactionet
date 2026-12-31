@@ -12,6 +12,8 @@
 #include "network/network_measures.hpp"
 #include "tools/enrichment.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -30,13 +32,6 @@ using actionet::NeighborRows;
 using actionet::Similarity;
 
 namespace {
-
-int g_failed = 0;
-
-void report(bool ok, const std::string& name) {
-    std::fprintf(stderr, "  %s  %s\n", ok ? "PASS" : "FAIL", name.c_str());
-    g_failed += !ok;
-}
 
 using Rows = std::vector<std::vector<Neighbor>>;
 
@@ -549,6 +544,6 @@ int main() {
     test_diffusion_chebyshev_stability();
     test_enrichment_empty_labels();
 
-    std::fprintf(stderr, "%d failed\n", g_failed);
-    return g_failed == 0 ? 0 : 1;
+    std::fprintf(stderr, "%d failed\n", g_tests_failed);
+    return g_tests_failed == 0 ? 0 : 1;
 }

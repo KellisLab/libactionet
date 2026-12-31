@@ -1,7 +1,8 @@
 // The building blocks of the writers of persisted H5AD matrices (src/io/backed_h5ad/persist_blocks.hpp),
 // and what a transfer does when a write to disk fails.
 //
-// On Linux this program replaces fsync and sync_file_range, to make them fail.
+// On Linux this program replaces fsync, sync_file_range and pwrite, to make them fail.
+// Elsewhere those checks do not run, and the program says so.
 
 #include "persist_blocks.hpp"
 
@@ -13,6 +14,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -34,6 +36,8 @@ std::atomic<int> fsync_calls{0};
 std::atomic<int> range_error{0};       // the same for sync_file_range
 std::atomic<int> range_error_after{0}; // calls that succeed first
 std::atomic<int> range_calls{0};
+std::atomic<int> write_fails_at{-1};   // the pwrite that fails, once, with ENOSPC; -1: none
+std::atomic<int> write_calls{0};
 
 } // namespace
 
@@ -45,6 +49,19 @@ extern "C" int fsync(int fd) {
         return -1;
     }
     return static_cast<int>(syscall(SYS_fsync, fd));
+}
+
+// HDF5 writes files with these.
+extern "C" ssize_t pwrite64(int fd, const void* buffer, size_t bytes, off64_t offset) {
+    if (write_calls++ == write_fails_at) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return static_cast<ssize_t>(syscall(SYS_pwrite64, fd, buffer, bytes, offset));
+}
+
+extern "C" ssize_t pwrite(int fd, const void* buffer, size_t bytes, off_t offset) {
+    return pwrite64(fd, buffer, bytes, offset);
 }
 
 extern "C" int sync_file_range(int fd, off64_t offset, off64_t bytes, unsigned int flags) {
@@ -91,6 +108,8 @@ std::string error_of(F&& f) {
 void reset_failures() {
     fsync_error = 0;
     fsync_calls = 0;
+    write_fails_at = -1;
+    write_calls = 0;
     range_error = 0;
     range_error_after = 0;
     range_calls = 0;
@@ -297,6 +316,103 @@ void check_transfers_report_failures() {
         reset_failures();
     }
 }
+
+// A compressed CSR or CSC matrix of 60 x 60 with chunks that stay in HDF5's cache.
+void write_compressed(const std::string& path, const std::string& format) {
+    OpenFile file(path);
+    const hid_t group = H5Gcreate2(file.id, format.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    write_text(group, "encoding-type", (format + "_matrix").c_str());
+    write_text(group, "encoding-version", "0.1.0");
+    const long long shape[2] = {60, 60};
+    const hsize_t two = 2;
+    const hid_t space = H5Screate_simple(1, &two, nullptr);
+    const hid_t attribute = H5Acreate2(group, "shape", H5T_NATIVE_LLONG, space, H5P_DEFAULT, H5P_DEFAULT);
+    H5Awrite(attribute, H5T_NATIVE_LLONG, shape);
+    H5Aclose(attribute);
+    H5Sclose(space);
+    std::vector<int> indptr{0}, indices;
+    std::vector<double> data;
+    for (int row = 0; row < 60; ++row) {
+        for (int col = row % 3; col < 60; col += 3) {
+            indices.push_back(col);
+            data.push_back(1.0 + row * 60 + col);
+        }
+        indptr.push_back(static_cast<int>(indices.size()));
+    }
+    const auto compressed = [&](const char* name, hid_t type, const void* values, hsize_t n) {
+        const hsize_t chunk = 100;
+        const hid_t extent = H5Screate_simple(1, &n, nullptr);
+        const hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
+        H5Pset_chunk(dcpl, 1, &chunk);
+        H5Pset_deflate(dcpl, 1);
+        const hid_t dataset = H5Dcreate2(group, name, type, extent, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+        require(H5Dwrite(dataset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, values) >= 0, "cannot write a compressed array");
+        H5Dclose(dataset);
+        H5Pclose(dcpl);
+        H5Sclose(extent);
+    };
+    compressed("data", H5T_NATIVE_DOUBLE, data.data(), data.size());
+    compressed("indices", H5T_NATIVE_INT, indices.data(), indices.size());
+    write_array<int>(group, "indptr", H5T_NATIVE_INT, {61}, indptr);
+    H5Gclose(group);
+}
+
+std::vector<int> read_indices(const std::string& path, const std::string& name) {
+    const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    require(file >= 0, "cannot open the output");
+    const hid_t dataset = H5Dopen2(file, name.c_str(), H5P_DEFAULT);
+    const hid_t space = H5Dget_space(dataset);
+    std::vector<int> values(static_cast<std::size_t>(H5Sget_simple_extent_npoints(space)));
+    require(H5Dread(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0, "cannot read the output");
+    H5Sclose(space);
+    H5Dclose(dataset);
+    H5Fclose(file);
+    return values;
+}
+
+// One write of the output fails and the next ones succeed, as on a quota or a network file
+// system for a moment.  Closing a dataset writes its compressed chunks; a failure there must
+// not be lost: the transfer throws, or the output is complete.
+void check_one_failed_write() {
+    for (const std::string format : {"csr", "csc"}) {
+        TemporaryFile source("actionet_persist_gz_" + format + ".h5");
+        write_compressed(source.path, format);
+        const std::vector<int> expected = read_indices(source.path, "/" + format + "/indices");
+        actionet::h5ad::TransformOptions transform;
+        transform.row_scale.assign(60, 2.0);
+        for (const bool copy : {false, true}) {
+            int failures = 0;
+            for (int at = 0;; ++at) {
+                require(at < 1000, "the transfer never ends without a failed write");
+                TemporaryFile destination("actionet_persist_gz_out.h5");
+                { OpenFile file(destination.path); }
+                reset_failures();
+                write_fails_at = at;
+                std::string error;
+                try {
+                    if (copy) {
+                        actionet::h5ad::copy_matrix(source.path, "/" + format, destination.path, "/out", {});
+                    } else {
+                        actionet::h5ad::transform_matrix(source.path, "/" + format, destination.path, "/out", transform);
+                    }
+                } catch (const std::exception& e) {
+                    error = e.what();
+                }
+                const bool reached = write_calls > at;
+                reset_failures();
+                require(!reached || !error.empty(),
+                        (copy ? "copy of " : "transform of ") + format + " hides failed write " + std::to_string(at));
+                if (!reached) {
+                    require(error.empty() && read_indices(destination.path, "/out/indices") == expected,
+                            "a transfer without a failed write");
+                    break;
+                }
+                ++failures;
+            }
+            require(failures > 3, "no write of the output failed");
+        }
+    }
+}
 #endif
 
 } // namespace
@@ -309,8 +425,15 @@ int main() {
     check_fsync_errors();
     check_pacer();
     check_transfers_report_failures();
+#else
+    std::cout << "not run on this platform: failed fsync, writeback and pwrite\n";
 #endif
     require(H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_ALL) == 0, "identifiers are open at the end");
-    std::cout << "persisted block tests passed\n";
-    return 0;
+#if defined(__linux__)
+    // Last: HDF5 keeps identifiers open whose close failed.
+    check_one_failed_write();
+#endif
+    std::cout << "persisted block tests passed" << std::endl;
+    // Not through exit(): after a file whose close failed, HDF5 1.10 crashes in its exit handler.
+    std::_Exit(0);
 }

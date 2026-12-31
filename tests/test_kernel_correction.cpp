@@ -13,6 +13,7 @@
 #include "utils_internal/utils_decomp.hpp"
 
 #include "probe_operator.hpp"
+#include "test_common.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,18 +26,6 @@
 namespace {
 
 using actionet::KernelReductionResult;
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (!ok) {
-        ++g_tests_failed;
-    }
-    std::fprintf(stderr, "  %s  %s%s\n", ok ? "PASS" : "FAIL", name.c_str(),
-                 ok || details.empty() ? "" : ("  [" + details + "]").c_str());
-}
 
 void check_small(double value, double tol, const std::string& name) {
     char buf[64];
@@ -312,11 +301,6 @@ void test_field_entry_points(const Data& d, const T& S, const std::string& stora
         check(actionet::orthogonalizeBatchEffect_sparse_labels(S, field, d.labels, 4),
               "R orthogonalizeBatchEffect_sparse_labels");
     }
-}
-
-bool bitwise(const arma::mat& a, const arma::mat& b) {
-    return arma::size(a) == arma::size(b) &&
-           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
 }
 
 void test_operator_policy_determinism(const Data& d) {

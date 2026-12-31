@@ -28,6 +28,8 @@
 #include "core/views_arma.hpp"
 #include "kernels/sparse_kernels.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -212,11 +214,6 @@ struct Op {
 };
 
 const Op kOps[] = {{"CSR_AX", true, false}, {"CSR_ATX", true, true}, {"CSC_AX", false, false}, {"CSC_ATX", false, true}};
-
-bool bitwise(const arma::mat& a, const arma::mat& b) {
-    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
-           std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
-}
 
 // Rows [q0, q1) of a CSR matrix as a block: its own indptr from 0; indices and values alias A's.
 template <class I>

@@ -308,7 +308,7 @@ namespace actionet {
         // product of the solve (side_product_operator.hpp), with the bits of a product of
         // their own, and the history is checked when that product returns.  Elsewhere the
         // product comes first, as a pass of its own.
-        const bool side_products = S.reads_storage_per_pass() && !S.products_use_blas();
+        const bool side_products = SideProductOperator::applies_to(S);
         const arma::mat side_columns = p > 0 ? arma::mat(arma::join_rows(Z, times_(C_prior, w, engine, pol))) : Z;
         const auto check_projected = [&](const arma::mat& projected) {
             if (p > 0) {

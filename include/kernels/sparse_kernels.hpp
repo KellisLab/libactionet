@@ -25,8 +25,8 @@
 //
 // Inputs: indptr and indices of one dtype in {int32, int64, uint64}; values
 // float32, float64 or implicit ones; CSR or CSC.  Shapes and dtypes are checked
-// (std::invalid_argument).  Buffer contents are not: indices must lie in range
-// and indptr must be non-decreasing from 0 to nnz.
+// (std::invalid_argument), and so are indptr (non-decreasing from 0 to nnz) and
+// the range of the indices that a kernel uses to address the dense operand.
 
 #include "libactionet_config.hpp"
 #include "core/execution_policy.hpp"

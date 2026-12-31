@@ -9,28 +9,14 @@
 #include "tools/xicor.hpp"
 #include "tools/enrichment.hpp"
 
+#include "test_common.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 namespace {
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 bool approx_equal(double a, double b, double tol = 1e-6) {
     if (std::isnan(a) || std::isnan(b)) return false;

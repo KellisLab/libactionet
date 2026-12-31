@@ -145,7 +145,4 @@ namespace actionet::backed::detail {
     /// read. `stale` is not valid afterwards.
     void recycle_buffers(DecodedBlock& stale, RawBlock& raw) noexcept;
 
-    /// Mark `block` as holding nothing, keeping its buffers.
-    void invalidate(DecodedBlock& block) noexcept;
-
 } // namespace actionet::backed::detail

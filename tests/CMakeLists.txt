@@ -125,7 +125,8 @@ if (LIBACTIONET_ENABLE_HDF5)
 
     # The writers of persisted matrices: float32 conversion, value loops, pacing of
     # the writeback, failed writes. Includes a private header of
-    # src/io/backed_h5ad; replaces fsync and sync_file_range on Linux.
+    # src/io/backed_h5ad; replaces fsync,
+    # sync_file_range and pwrite on Linux.
     add_executable(test_persist_blocks test_persist_blocks.cpp)
     target_link_libraries(test_persist_blocks PRIVATE actionet)
     target_include_directories(test_persist_blocks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/io/backed_h5ad)

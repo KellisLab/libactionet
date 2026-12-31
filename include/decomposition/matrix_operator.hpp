@@ -118,7 +118,8 @@ namespace actionet {
         /// next to a solve then saves a pass by multiplying R along with the first block
         /// of the solve (side_product_operator.hpp).  It may do so only if the columns of
         /// a product do not depend on the other columns of the block, bit for bit, which
-        /// holds for the sparse kernels and not for BLAS: check products_use_blas() too.
+        /// holds for the sparse kernels and not for BLAS: ask
+        /// SideProductOperator::applies_to().
         /// Wrappers forward it.
         virtual bool reads_storage_per_pass() const { return false; }
 

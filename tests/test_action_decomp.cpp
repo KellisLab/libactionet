@@ -8,6 +8,8 @@
 #include "action/spa.hpp"
 #include "utils_internal/utils_parallel.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -18,27 +20,6 @@
 #include <vector>
 
 namespace {
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
-
-bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
-    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
-           std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
-}
 
 bool equal(const arma::uvec& a, const arma::uvec& b) {
     return a.n_elem == b.n_elem &&
@@ -167,8 +148,8 @@ void test_levels_match_standalone() {
         for (const actionet::ResACTION* trace : {&serial, &threaded}) {
             const size_t off = trace->col_offset[k];
             const bool ok = equal(trace->selected_cols(k), selected) &&
-                            bitwise_equal(trace->C_stacked.cols(off, off + k - 1), aa(0)) &&
-                            bitwise_equal(trace->H_stacked.rows(off, off + k - 1), aa(1));
+                            bitwise(trace->C_stacked.cols(off, off + k - 1), aa(0)) &&
+                            bitwise(trace->H_stacked.rows(off, off + k - 1), aa(1));
             std::string& failure = (trace == &serial) ? serial_failure : threaded_failure;
             if (!ok && failure.empty()) failure = "first mismatch at k = " + std::to_string(k);
         }
@@ -176,8 +157,8 @@ void test_levels_match_standalone() {
     report(serial_failure.empty(), "1 thread: every level equals standalone SPA + AA", serial_failure);
     report(threaded_failure.empty(), "4 threads: every level equals standalone SPA + AA",
            threaded_failure);
-    report(bitwise_equal(serial.C_stacked, threaded.C_stacked) &&
-               bitwise_equal(serial.H_stacked, threaded.H_stacked),
+    report(bitwise(serial.C_stacked, threaded.C_stacked) &&
+               bitwise(serial.H_stacked, threaded.H_stacked),
            "1 and 4 threads give bitwise-identical stacked C and H");
 }
 
@@ -201,7 +182,7 @@ void test_aa_job() {
             results_ok &= std::is_sorted(columns[i].rows.begin(), columns[i].rows.end()) && columns[i].rows.size() <= 10;
             for (std::size_t q = 0; q < columns[i].rows.size(); ++q) C(columns[i].rows[q], i) = columns[i].values[q];
         }
-        results_ok &= bitwise_equal(C, expected(0)) && bitwise_equal(H.head_rows(k), expected(1));
+        results_ok &= bitwise(C, expected(0)) && bitwise(H.head_rows(k), expected(1));
         padding_ok &= arma::all(arma::vectorise(H.tail_rows(ldh - k)) == fill);
     }
     report(results_ok, "run_aa_job equals runAA with padded output and a reused workspace");
@@ -248,7 +229,7 @@ void test_shared_levels() {
     const actionet::ResACTION serial = actionet::decompACTION(S_r, 2, 5, 8, 1e-100, 1);
     for (int threads : {2, 3, 16}) {
         const actionet::ResACTION shared = actionet::decompACTION(S_r, 2, 5, 8, 1e-100, threads);
-        report(bitwise_equal(serial.C_stacked, shared.C_stacked) && bitwise_equal(serial.H_stacked, shared.H_stacked),
+        report(bitwise(serial.C_stacked, shared.C_stacked) && bitwise(serial.H_stacked, shared.H_stacked),
                "4 levels on " + std::to_string(threads) + " threads equal 1 thread bitwise");
     }
 }

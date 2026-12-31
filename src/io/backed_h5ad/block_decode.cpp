@@ -417,8 +417,6 @@ namespace actionet::backed::detail {
         return (8 * min_work + units - 1) / units;
     }
 
-    void invalidate(DecodedBlock& block) noexcept { BlockAccess::invalidate(block); }
-
     void* reserve_buffer(BlockBuffer& buffer, std::size_t bytes) {
         if (bytes <= buffer.capacity()) return buffer.data();
         void* data = buffer.reserve(bytes);

@@ -87,10 +87,12 @@
   * `include/extern/fastapprox/` is removed. Its BSD-3 notice is now `vendor/notices/fastapprox.txt` (the `jsd` distance still uses the `fasterlog2` formula); ship that file wherever the R package lists third-party notices.
   * Backed operators created with `apply_log1p = true` return the exact `log1p` (T3): values change by up to 0.3%. `h5ad::transform_matrix` at pseudocount 1 changes in the last digits.
   * A closed backed operator throws `std::invalid_argument` ("operator is closed") instead of failing inside HDF5, and `close()` frees the chunk cache.
-  * Read-only opens throw `actionet::h5::FileLockError` (a `std::runtime_error`) when another handle holds the file; other open errors now end with HDF5's reason. Code that matches the old message `"failed to open h5ad file: <path>"` exactly must allow the suffix.
+  * Read-only opens throw `actionet::h5::FileLockError` (a `std::runtime_error`) when another handle holds the file; other open errors now end with HDF5's reason. A file system without locks gives the plain `std::runtime_error`. Code that matches the old message `"failed to open h5ad file: <path>"` exactly must allow the suffix.
   * `createBackedOperator` has three new last parameters with defaults: `resident_budget_bytes` (0: stream every pass), `fuse_normal` and `prefetch` (both on). Existing calls compile. To keep a matrix in memory during a solve, pass a budget; Python computes one from the free memory.
   * **Output change (T3, rounding level):** Halko on a backed CSR file with rows >= columns fuses the two products of an iteration. Other backed products give the bits of the in-memory kernels.
   * **Non-canonical files (T2):** rows with unsorted or duplicate indices are sorted and summed when they are read.
+  * Native transfers throw when a write fails, also when the destination file is closed. The backed specificity throws `std::invalid_argument` when `H` has the wrong number of rows.
+  * **Output change (T3):** feature specificity of sparse input with negative values. `C_archetypeFeatureSpecificitySparse` and `C_computeFeatureSpecificitySparse` give the scores of the matrix with its stored values shifted by the minimum, as in the first version. Before, the counts ignored the shift and the scores were meaningless. Dense input with a nonzero minimum changes slightly.
   * `<hdf5.h>` is no longer included by the public backed headers. Code that relied on that must include it.
   * If the R package shares one libhdf5 with another package that calls it from other threads (`rhdf5`, `hdf5r`), install the outer lock of `io/h5_guard.hpp`. R itself is single-threaded, so nothing is needed by default.
 

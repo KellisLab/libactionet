@@ -9,6 +9,8 @@
 #include "core/parallel.hpp"
 #include "utils_internal/utils_parallel.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -33,22 +35,6 @@ using actionet::policy_from_thread_no;
 
 using Clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 void spin_for(std::chrono::microseconds d) {
     const auto until = Clock::now() + d;

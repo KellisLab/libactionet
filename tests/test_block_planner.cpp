@@ -1,13 +1,13 @@
-// Block planner of the backed operators: blocks of a sparse matrix sized by nonzeros, slabs of a
-// dense matrix sized by bytes.
+// Block planner of the backed operators: blocks of a sparse matrix sized by nonzeros.
 //
-// The sparse plan without a hard limit must equal the partition that BackedSparseMatrixOperator
-// produced before the planner (its constructor's target and next_block_end_, copied below), and
-// the slab height must equal BackedDenseMatrixOperator's effective chunk size.
+// The plan without a hard limit must equal the partition that BackedSparseMatrixOperator
+// produced before the planner (its constructor's target and next_block_end_, copied below).
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_block_planner
 
 #include "io/backed_h5ad/block_planner.hpp"
+
+#include "test_common.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,22 +24,6 @@ namespace {
 using actionet::backed::Block;
 using actionet::backed::BlockPlanOptions;
 namespace bk = actionet::backed;
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 template <class F>
 bool throws_invalid_argument(F&& f) {
@@ -132,19 +116,6 @@ struct LegacySparse {
         return out;
     }
 };
-
-// BackedDenseMatrixOperator: the constructor's effective_chunk_size_.
-unsigned long long legacy_dense_rows(unsigned long long n_var_, unsigned long long chunk_size,
-                                     size_t slab_byte_budget) {
-    const unsigned long long chunk_size_ = std::max<unsigned long long>(1, chunk_size);
-    unsigned long long max_rows_by_budget = 1;
-    if (n_var_ > 0) {
-        size_t bytes_per_row = static_cast<size_t>(n_var_) * sizeof(double);
-        max_rows_by_budget = static_cast<unsigned long long>(
-            std::max<size_t>(1, slab_byte_budget / bytes_per_row));
-    }
-    return std::min(chunk_size_, max_rows_by_budget);
-}
 
 // ---- Matrices -------------------------------------------------------------------------------
 
@@ -525,54 +496,6 @@ void test_decode_bytes() {
            "decode_bytes_per_nnz: an array decoded at its file width counts once, else raw plus decoded");
 }
 
-void test_dense_slabs() {
-    const std::uint64_t mib = 1024 * 1024;
-    // The operator's rule: min(chunk_size, max(1, budget / (n_cols * 8))).
-    std::mt19937_64 rng(5);
-    bool legacy = true;
-    for (int trial = 0; trial < 5000 && legacy; ++trial) {
-        const unsigned long long n_cols = trial % 50 == 0 ? 0 : rng() % 40000;
-        const unsigned long long chunk_size = rng() % 5000 + 1;
-        const size_t budget = trial % 10 == 0 ? rng() % 1000 : rng() % (256 * mib);
-        legacy = bk::dense_slab_rows(n_cols, chunk_size, 8, budget, 0) == legacy_dense_rows(n_cols, chunk_size, budget);
-    }
-    report(legacy && bk::dense_slab_rows(30000, 4096, 8, 256 * mib, 0) == 1118 &&
-               bk::dense_slab_rows(2000, 4096, 8, 256 * mib, 0) == 4096 &&
-               bk::dense_slab_rows(30000, 4096, 8, 100, 0) == 1 && bk::dense_slab_rows(0, 4096, 8, 256 * mib, 0) == 1 &&
-               bk::dense_slab_rows(30000, 4096, 4, 256 * mib, 0) == 2236,
-           "dense slab rows: the operator's rule, min(chunk_size, max(1, budget / bytes per row))");
-
-    // Chunk height 100: 1118 rows round down to 1100; fewer rows than a chunk become one chunk.
-    report(bk::dense_slab_rows(30000, 4096, 8, 256 * mib, 100) == 1100 &&
-               bk::dense_slab_rows(30000, 4096, 8, 256 * mib, 1118) == 1118 &&
-               bk::dense_slab_rows(30000, 4096, 8, 256 * mib, 2000) == 2000 &&
-               bk::dense_slab_rows(30000, 50, 8, 256 * mib, 64) == 64 &&
-               bk::dense_slab_rows(30000, 4096, 8, 100, 64) == 64 &&
-               bk::dense_slab_rows(2000, 4096, 8, 256 * mib, 1) == 4096 &&
-               bk::dense_slab_rows(2000, 4097, 8, 256 * mib, 4096) == 4096,
-           "dense slab rows: a multiple of the HDF5 chunk height, at least one chunk");
-
-    const std::vector<Block> slabs = bk::plan_dense_slabs(2500, 30000, 4096, 8, 256 * mib, 100);
-    bool ok = slabs.size() == 3 && same(slabs[0], Block{0, 1100, 0, 1100ull * 30000}) &&
-              same(slabs[1], Block{1100, 2200, 1100ull * 30000, 2200ull * 30000}) &&
-              same(slabs[2], Block{2200, 2500, 2200ull * 30000, 2500ull * 30000});
-    const std::vector<Block> exact = bk::plan_dense_slabs(2200, 30000, 4096, 8, 256 * mib, 100);
-    const std::vector<Block> one_row = bk::plan_dense_slabs(5, 30000, 4096, 8, 100, 0);
-    ok = ok && exact.size() == 2 && exact[1].outer_end == 2200 && one_row.size() == 5 && one_row[4].slices() == 1 &&
-         one_row[4].nnz() == 30000;
-    report(ok && bk::plan_dense_slabs(0, 30000, 4096, 8, 256 * mib, 0).empty() &&
-               bk::plan_dense_slabs(3, 0, 4096, 8, 256 * mib, 0).size() == 3,
-           "dense slabs cover the rows in order, the last one shorter; elements in row-major order");
-
-    const std::uint64_t max = std::numeric_limits<std::uint64_t>::max();
-    report(throws_invalid_argument([&] { bk::dense_slab_rows(10, 0, 8, 100, 0); }) &&
-               throws_invalid_argument([&] { bk::dense_slab_rows(10, 10, 0, 100, 0); }) &&
-               throws_invalid_argument([&] { bk::plan_dense_slabs(max / 2, 4, 10, 8, 100, 0); }) &&
-               bk::dense_slab_rows(max / 2, 10, 8, max, 0) == 1,
-           "dense slabs: chunk_size 0, bytes_per_value 0 and an element count above 64 bits throw; a row wider "
-           "than 64 bits of bytes is one slab");
-}
-
 } // anonymous namespace
 
 int main() {
@@ -584,7 +507,6 @@ int main() {
     test_edge_matrices();
     test_hard_limit();
     test_decode_bytes();
-    test_dense_slabs();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

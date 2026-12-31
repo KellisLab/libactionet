@@ -677,6 +677,20 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 
 ---
 
+## Annotation
+
+### Feature specificity shifts by the minimum, in every path (2026-12-31)
+
+- `computeFeatureSpecificity` gives the scores of `S - min(S)`: sums, counts of values above 0 and `Obs` all come from the shifted
+  values. Dense input shifts every value; sparse input with a negative minimum shifts its stored values, and implicit zeros stay 0.
+- The scans take the shift as an argument. `Obs` gets `shift` times the product of the pattern (sparse) or of ones (dense) with
+  `H_norm`. Do not replace the counts by shortcuts: the former ones (`row_p = col_p = 1`) held only for matrices without values <= 0.
+- In-memory and backed sparse results have the same bits. A backed matrix with a negative minimum takes a second pass.
+- T3 for sparse input with negative values, in R too. Decision and evidence: the parent's `context/DECISIONS.md`, "Specificity of
+  negative values".
+
+---
+
 ## Backed H5AD operators (P8, 2026-12-29)
 
 ### Lazy transforms use the exact `log1p`
@@ -715,7 +729,10 @@ T0 without a transform or with row scaling only. R follow-ups are in `TODO.md`.
 
   Both messages are `"<context>: failed to open h5ad file: <path> (HDF5: <reason>)"`, with the reason of the
   attempt with locking appended when it differs.
-- Lock conditions are matched by HDF5's message text, since their minor codes differ. Observed with HDF5 1.10.10:
+  A lock that fails because the file system has none (ENOLCK, ENOSYS, ENOTSUP) in the attempt without locking is a
+  `std::runtime_error`: a retry would fail too. Neither attempt prints HDF5's error stack.
+- Lock conditions are matched by HDF5's message text, since their minor codes differ. HDF5 quotes the path of the file in
+  its messages, so the path is removed first. Observed with HDF5 1.10.10:
   "unable to lock" (the file driver's and `H5F_open`'s), "flag values don't match" and "already open for write".
   Taken from the message tables of HDF5 1.10.10 and 2.0, not observed: "file lock failed", "file lock request
   failed" and the SWMR "access flag not the same for file that is already open".
@@ -758,11 +775,11 @@ inside HDF5, and the sparse one kept its chunk cache. Evidence and the table of 
   reader; `open_matrix` is `inspect_matrix` on an open file. The public constructors open once themselves. Both
   operators open with a 4 KiB data sieve buffer.
 - The read helpers exist once, in `src/io/backed_h5ad/_h5_utils.hpp`: `read_1d_slice_raw`, `read_indices_slice`,
-  `read_integer_1d`, `read_double_slice`, `read_double_points`, `read_2d_rows_raw`, `dataset_shape`. The transfer
-  engine and the readers call them. The readers also offer reads at the stored width into a caller's buffer
-  (`read_data_native`, `read_indices_native`, `read_rows_native`) and column-selective dense reads. The sparse
-  operator reads its blocks at the stored width since slice C (`read_block`); the dense operator does not use
-  them yet.
+  `read_integer_1d`, `read_double_points`, `read_2d_rows_raw`, `dataset_shape`. The transfer
+  engine and the readers call them. `SparseChunkReader` reads at the stored width into a caller's buffer (`read_block`,
+  `read_data_native`, `read_indices_native`). `DenseSlabReader` has one read, rows converted to double
+  (`read_rows_double`): the rework of the dense operator that needed more was left out (P8.13), and its readers were
+  removed on 2026-12-31.
 - Thread safety, as documented in the headers: HDF5 calls are serialized for the process; one operator object is
   used from one thread at a time.
 
@@ -814,11 +831,11 @@ throwing constructor, one open per operator, moved-from and closed operators, th
 - **`for_each_block(visitor, content)`** calls the visitor with every decoded block, in file order, on the
   calling thread, outside any HDF5 section and OpenMP region. `BlockContent::Indices` does not read `data`. The
   block is valid during the call only. The backed specificity scans use it: `Obs = S' H` is `spmm_block` per
-  block, the support passes read the pattern only, and `friend struct BackedSparseSpecificityWalker` is gone.
-- **Buffers.** Without a resident store, the raw and the decoded buffers are allocated once, for the largest block,
-  without value-initialization, and reused. They hold one decoded block: a request for that block (same outer range, and
-  with values if values are asked for) reads nothing. A read or a decode that throws leaves no block. `close()`
-  frees them.
+  block, a matrix with a negative minimum is visited a second time, with values, and `friend struct BackedSparseSpecificityWalker` is gone.
+- **Buffers.** Without a resident store, the raw and the decoded buffers are reused, without value-initialization. The raw
+  ones are allocated once, for the largest block; decoded arrays with buffers of their own grow when a larger block
+  arrives. They hold one decoded block: a request for that block (same outer range, and with values if values are asked
+  for) reads nothing. A read or a decode that throws leaves no block. `close()` frees them.
 - **Teams.** With GNU OpenMP every region of `src/io/backed_h5ad/` and of the backed sparse scans uses the
   calling thread or the operator's whole team ("Sparse SVD runs in one thread pool"):
   - the decode, below or above about 0.1 ms of work on one thread: 262,144 nonzeros for index checks alone,
@@ -853,7 +870,8 @@ section per block, the block in the buffers, closed operators), `tests/test_bloc
 **Decision:**
 
 - **A byte budget at construction.** `BackedSparseMatrixOperator` and `createBackedOperator` take
-  `resident_budget_bytes` as their last parameter (default 0). The operator is *resident-capable* when the decoded
+  `resident_budget_bytes` (default 0). Their last three parameters are `resident_budget_bytes`, `fuse_normal` and
+  `prefetch`, in this order. The operator is *resident-capable* when the decoded
   size of all planned blocks is at most the budget: `residentDecodedBytes() <= resident_budget_bytes`. With 0, or
   with a smaller budget, it streams as before.
 - **No policy in the library.** It gets bytes. It does not look at the memory of the machine, at limits of the
@@ -881,7 +899,8 @@ section per block, the block in the buffers, closed operators), `tests/test_bloc
   `data` and kept as a pattern. It serves later pattern requests. The first request for its values reads and
   decodes the block again, with values, and the new block replaces the pattern. A kept block with values serves
   both kinds of request. Pattern and values are not kept as two objects: canonicalization needs both arrays of a
-  block, and the only consumer of patterns (the support passes of the specificity) runs after a pass with values.
+  block. The library itself makes no pattern-only pass since 2026-12-31 (the specificity needs the values for its
+  shift); the option stays for visitors that need only the structure.
 - **A failed allocation ends resident mode, not the pass.** `load_block_` catches `std::bad_alloc` from the
   allocation, the read and the decode of a block that was to be kept. It frees the store, clears the
   resident-capable state for the rest of the operator's life, and loads the same block through the streaming
@@ -952,7 +971,7 @@ failing block, close and moves, every aligned allocation of a filling pass faili
     what the operator reports is what it does: its `normal_matmat` is the default of the base class.
   - rows == columns fuses: the unfused variant sketches `A * Omega` for rows >= columns
     (`transposed = !fused_power && m < n` in `halko_driver.hpp`), as the fused one does.
-- **`fuse_normal`** is the last parameter of the constructor and of `createBackedOperator`. Its default is
+- **`fuse_normal`** is a parameter of the constructor and of `createBackedOperator`. Its default is
   `backed::kFuseNormalDefault` (`io/backed_h5ad/backed_options.hpp`), which is `true` (it was `false` until the
   decision of 2026-12-29). `false` turns the fused pass off for every file; `true` cannot force it for a wide or
   a CSC file. The dense operator ignores the option and reports `false` for both virtuals.
@@ -972,8 +991,8 @@ failing block, close and moves, every aligned allocation of a filling pass faili
   - `side()` returns `S R` and computes it if no forward product was made; `take_side()` moves it out;
   - an optional callback gets `S R` once, right after the product that made it. It may throw, and `side()` stays
     valid.
-- **`reduceKernel_Operator` and `orthogonalize` use it** when `S.reads_storage_per_pass() &&
-  !S.products_use_blas()`. The kernel makes one pass for the gene means and then solves with `R = [a1, 1]`; a
+- **`reduceKernel_Operator` and `orthogonalize` use it** when `SideProductOperator::applies_to(S)`, which is
+  `S.reads_storage_per_pass() && !S.products_use_blas()`. The kernel makes one pass for the gene means and then solves with `R = [a1, 1]`; a
   correction solves with `R = [Z, C_prior w]` and checks the stored history in the callback, which throws the
   same `std::invalid_argument` as before, now from inside the solve. If the solve throws, `orthogonalize` ends
   its progress line first. For every other operator both functions make the separate product and the same calls
@@ -1020,7 +1039,7 @@ products").
 
 **Decision (2026-12-30):**
 
-- **`prefetch`** is the last parameter of `BackedSparseMatrixOperator` and `createBackedOperator`, on by default
+- **`prefetch`** is a parameter of `BackedSparseMatrixOperator` and `createBackedOperator`, the last one, on by default
   (`backed::kPrefetchDefault`). `for_each_block_` then overlaps the read of block `i+1` with the decode and the
   visitor of block `i`. Column takes and the dense operator do not read ahead.
 - **`ReadAhead`** (`src/io/backed_h5ad/read_ahead.hpp`, no HDF5) runs one job at a time on a thread of its own. It is a
@@ -1032,7 +1051,8 @@ products").
   whose buffer cannot be had is read when it is due. A read that fills the store uses buffers of exactly its size;
   if the store is dropped, the read in flight is waited for and dropped first.
 - **The team** follows `prefetch_plan_()`: unchanged next to a spare CPU, one thread less in `execution_policy()` when
-  it would run on every CPU, and no read-ahead for a full team below `kPrefetchMinFullTeam` or with a store. A pass
+  it would run on every CPU, and no read-ahead for a full team if the threads or the CPUs are fewer than
+  `kPrefetchMinFullTeam`, or with a store. A pass
   of a reduced team goes on reading ahead only at a work share of `kPrefetchMinWorkShare`. That test uses the
   clock: it decides when a block is read, never a result.
 - **`OMP_PROC_BIND`.** A new thread inherits the CPU of the thread that starts it, which is bound to one place then.
@@ -1058,12 +1078,16 @@ next block ahead".
 - **Buffers.** The reads use the raw buffers of the block source, at the widths of the file. Values are converted to
   double and transformed for the selected entries only, on the team when there are many.
 - **Blocks in memory** (the block buffers, the resident store) are scanned there. The sparse take of all or of more
-  than 4,096 rows still fills a resident store; other takes keep nothing.
+  than 4,096 rows still fills a resident store; other takes keep a block only if they had to decode it because it is not
+  canonical.
 - **Fallback to the decode** for a step with a row that is not canonical. For sparse output also for an invalid
   index, so its error messages are those of the products; the dense take keeps its own message.
 - **Point reads** for at most 5% of the read units of `data`, as before; and, new, for at most 50% of the chunks when a
   chunk is at most 1 MiB and there is at most one point per 256 values of the block.
 - **Sparse results** are written straight into CSC arrays by a counting sort (`SparseEntries`).
+- **CSC files** share `take_columns_csc_` for both outputs. It reads each requested column once, also if it is repeated.
+- **Files:** the takes are in `src/io/backed_h5ad/backed_sparse_column_takes.cpp`; the private header `block_stream.hpp` holds the
+  buffers of the block source that both files of the operator use.
 
 **Rationale, measurements, known edges:** `../../../context/DECISIONS.md`, "Column takes read the indices, then only the
 values they need".
@@ -1089,13 +1113,17 @@ takes").
 - **`WritebackPacer`** starts the writeback early on Linux and falls back to `fsync` where that is not supported. It limits dirty pages;
   it is not a durability guarantee.
 - **`flush_and_fsync_file` throws when a write failed** and returns false only where `fsync` is not supported. All transfers use it.
+- **No dataset is closed before the flush.** Closing a dataset writes its cached compressed chunks, and a destructor cannot
+  report that this failed. Every writer keeps its datasets open until `finish_destination()` has flushed and synced the file, and
+  `subset_matrix` (which `copy_matrix` calls) and `transform_matrix` close the file with `Handle::close`, which throws. (Found by
+  the audit of P8: the transform closed `indices` early, and a failed write there was lost.)
 
 **Rationale, measurements:** `../../../context/DECISIONS.md`, "Backed normalization uses the thread team, reads each value once and reports
 failed writes".
 
 **Effect:** T0. R is not affected (it builds without HDF5).
 
-**Related:** `tests/test_persist_blocks.cpp`, which makes `fsync` and `sync_file_range` fail.
+**Related:** `tests/test_persist_blocks.cpp`, which makes `fsync`, `sync_file_range` and single `pwrite` calls fail (Linux only).
 
 ---
 

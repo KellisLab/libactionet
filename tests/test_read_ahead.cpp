@@ -5,6 +5,8 @@
 
 #include "read_ahead.hpp"
 
+#include "test_common.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -17,10 +19,6 @@
 namespace {
 
 using actionet::backed::detail::ReadAhead;
-
-void require(bool condition, const std::string& message) {
-    if (!condition) throw std::runtime_error(message);
-}
 
 void pause(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 

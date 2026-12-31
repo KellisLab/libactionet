@@ -27,29 +27,15 @@ namespace actionet {
     // ---- Internal helpers (in-memory perturbation computation) ----------------------------
 
     namespace {
-        /// @brief Assemble (A, B) from the gene-mean direction and the two-column projection.
-        ///
-        /// Given the normalised gene-mean direction @p a1 (length n_genes) and the
-        /// caller-materialised projection @p projected (cells x 2), whose columns are
-        /// respectively @c S*a1 and @c S*ones (or their operator-backed equivalents),
-        /// this helper produces the rank-2 centering perturbation:
+        /// @brief The cell-side centering terms B = [b1, b2] (cells x 2) from the products
+        ///        @p projected = S [a1, ones] with the columns of centeringDirections(a1):
         ///   b1 = -projected.col(0)
         ///   b2 = -(mean(a1) * b1 + projected.col(1) / n_genes)
-        ///   a2 = ones(n_genes)
-        ///   A  = [a1, a2] (genes x 2)
-        ///   B  = [b1, b2] (cells x 2)
-        void assemblePerturbationFromMeansAndProjection(const arma::vec& a1,
-                                                        const arma::mat& projected,
-                                                        arma::uword n_genes,
-                                                        arma::mat& A,
-                                                        arma::mat& B) {
-            arma::vec b1 = -projected.col(0);
-            arma::vec c = projected.col(1) / static_cast<double>(n_genes);
-            double a1_mean = arma::mean(a1);
-            arma::vec a2 = arma::ones<arma::vec>(n_genes);
-            arma::vec b2 = -(a1_mean * b1 + c);
-            A = arma::join_rows(a1, a2);
-            B = arma::join_rows(b1, b2);
+        arma::mat cellSideTerms(const arma::vec& a1, const arma::mat& projected) {
+            const arma::vec b1 = -projected.col(0);
+            const arma::vec c = projected.col(1) / static_cast<double>(a1.n_elem);
+            const arma::vec b2 = -(arma::mean(a1) * b1 + c);
+            return arma::join_rows(b1, b2);
         }
 
         /// @brief Validate that SVD dimensions are self-consistent and compatible with
@@ -126,8 +112,9 @@ namespace actionet {
             const arma::vec a1 = geneMeanDirection(S);
             arma::mat projected;
             cancellation_point();
-            S.matmat(centeringDirections(a1), projected);      // cells x 2
-            assemblePerturbationFromMeansAndProjection(a1, projected, S.cols(), A, B);
+            A = centeringDirections(a1);
+            S.matmat(A, projected);                            // cells x 2
+            B = cellSideTerms(a1, projected);
         }
 
         // Build the reduction from an oriented SVD of the centered matrix and its history.
@@ -218,7 +205,7 @@ namespace actionet {
 
         arma::mat A, B;
         SVDResult svd;
-        if (S.reads_storage_per_pass() && !S.products_use_blas()) {
+        if (SideProductOperator::applies_to(S)) {
             // Every product reads the file.  The solve needs only the gene-side terms A; the
             // cell-side terms B = -S [a1, ones] (up to the mean shift) are needed after it.
             // They ride on the first forward product of the solve as two more columns, which
@@ -230,8 +217,7 @@ namespace actionet {
             const SideProductOperator with_side(S, A);
             const RightFilteredOperator centered(with_side, A, historyFilter(A));
             svd = runSVD_Operator(centered, k, max_it, seed, svd_alg, verbose, tol);
-            arma::mat A_again;
-            assemblePerturbationFromMeansAndProjection(a1, with_side.side(), S.cols(), A_again, B);
+            B = cellSideTerms(a1, with_side.side());
         } else {
             computeKernelPerturbationTerms(S, A, B);
             const RightFilteredOperator centered(S, A, historyFilter(A));

@@ -31,8 +31,7 @@ namespace actionet {
     /// The results are those of S.matmat(X), S.normal_matmat(P) and S.matmat(R) only if
     /// S computes each column of a product on its own, whatever the width of the block.
     /// The sparse kernels do (kernels/sparse_kernels.hpp); BLAS does not promise it.  So
-    /// use the wrapper where S.reads_storage_per_pass() && !S.products_use_blas(), and
-    /// keep the separate product elsewhere.
+    /// use the wrapper where applies_to(S), and keep the separate product elsewhere.
     ///
     /// @par Callback
     /// @p on_side, if given, is called once with S R, right after the product that made
@@ -49,6 +48,12 @@ namespace actionet {
     class SideProductOperator final : public MatrixOperator {
     public:
         using Callback = std::function<void(const arma::mat&)>;
+
+        /// @brief Whether side columns save a pass over S and have the bits of a separate
+        ///        product: S reads its storage for every product, and not in BLAS.
+        static bool applies_to(const MatrixOperator& S) {
+            return S.reads_storage_per_pass() && !S.products_use_blas();
+        }
 
         /// @param S The operator (m x n).
         /// @param R The side columns (n x s); s may be 0.

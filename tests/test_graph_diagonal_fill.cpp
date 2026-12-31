@@ -10,28 +10,14 @@
 #include "tools/enrichment.hpp"
 #include "tools/matrix_transform.hpp"
 
+#include "test_common.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 namespace {
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 // Same shape, same stored entries in the same order, bitwise-equal values.
 std::string sparse_mismatch(const arma::sp_mat& a, const arma::sp_mat& b) {

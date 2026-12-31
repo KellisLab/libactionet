@@ -22,6 +22,8 @@
 #include "decomposition/matrix_operator.hpp"
 #include "kernels/sparse_kernels.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -43,23 +45,8 @@ using actionet::SparseFormat;
 using actionet::SparseView;
 namespace kn = actionet::kernels;
 
-int g_tests_run = 0;
-int g_tests_failed = 0;
 int g_t2_cases = 0;
 int g_t2_bitwise = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 template <class F>
 bool throws_invalid_argument(F&& f) {
@@ -71,11 +58,6 @@ bool throws_invalid_argument(F&& f) {
         return false;
     }
     return false;
-}
-
-bool bitwise(const arma::mat& a, const arma::mat& b) {
-    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
-           (a.n_elem == 0 || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
 }
 
 // max |a - b| / max |b| (0 when b is all zero and a equals it).

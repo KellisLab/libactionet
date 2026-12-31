@@ -6,6 +6,8 @@
 #include "action/action_post.hpp"
 #include "core/parallel.hpp"
 
+#include "test_common.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -13,16 +15,6 @@
 #include <utility>
 
 namespace {
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (!ok) ++g_tests_failed;
-    std::fprintf(stderr, "  %s  %s\n", ok ? "PASS" : "FAIL", name.c_str());
-    if (!ok && !details.empty()) std::fprintf(stderr, "        %s\n", details.c_str());
-}
 
 bool equal(const arma::uvec& a, const arma::uvec& b) {
     return a.n_elem == b.n_elem && arma::accu(a != b) == 0;

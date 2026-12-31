@@ -6,7 +6,8 @@
 // planned blocks, and an allocation that fails while the store is filled.
 // Also the fused normal product ("Fused normal product"): its bits, and the
 // rule by which an operator fuses (CSR, rows >= columns, fuse_normal), which
-// must not depend on the store.
+// must not depend on the store.  And the row statistics, against the in-memory
+// kernels.
 //
 // All of it runs twice: without and with read-ahead ("Prefetch"), which must not change what a
 // pass hands out, reads, keeps or counts.
@@ -18,6 +19,10 @@
 #include "io/h5_guard.hpp"
 
 #include "core/parallel.hpp"
+#include "core/views.hpp"
+#include "kernels/sparse_kernels.hpp"
+
+#include "h5_fixtures.hpp"
 
 #include <hdf5.h>
 #include <omp.h>
@@ -25,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +41,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -82,10 +89,6 @@ constexpr std::size_t kKeep = std::numeric_limits<std::size_t>::max();
 // The prefetch option of the operators that open() makes; they read every block ahead.
 bool g_prefetch = false;
 
-void require(bool condition, const std::string& message) {
-    if (!condition) throw std::runtime_error(message);
-}
-
 std::uint64_t sections() { return actionet::h5::guard_counters().guarded_sections; }
 
 // ---- fixture ------------------------------------------------------------------------
@@ -110,17 +113,11 @@ const arma::mat& fixture() {
     return dense;
 }
 
-struct Compressed {
-    std::vector<double> data;
-    std::vector<long long> indices;
-    std::vector<long long> indptr;
-};
-
 // `messy`: every slice stored in decreasing index order, and its first entry (of value v)
 // split into the duplicates v - 1 and 1.
-Compressed compress(bool csr, bool messy) {
+Compressed<double> compress(bool csr, bool messy) {
     const arma::mat& dense = fixture();
-    Compressed out;
+    Compressed<double> out;
     const std::size_t major = csr ? kRows : kCols;
     const std::size_t minor = csr ? kCols : kRows;
     out.indptr.push_back(0);
@@ -145,77 +142,38 @@ Compressed compress(bool csr, bool messy) {
     return out;
 }
 
-void write_string_attr(hid_t object, const char* name, const char* value) {
-    const hid_t type = H5Tcopy(H5T_C_S1);
-    H5Tset_size(type, H5T_VARIABLE);
-    H5Tset_cset(type, H5T_CSET_UTF8);
-    const hid_t space = H5Screate(H5S_SCALAR);
-    const hid_t attr = H5Acreate2(object, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
-    require(attr >= 0 && H5Awrite(attr, type, &value) >= 0, "failed to write a string attribute");
-    H5Aclose(attr);
-    H5Sclose(space);
-    H5Tclose(type);
-}
-
-void write_1d(hid_t parent, const char* name, hid_t file_type, hid_t memory_type, const void* values,
-              std::size_t count) {
-    const hsize_t dims[1] = {count};
-    const hid_t space = H5Screate_simple(1, dims, nullptr);
-    const hid_t dataset = H5Dcreate2(parent, name, file_type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-    require(dataset >= 0, std::string("failed to create dataset ") + name);
-    if (count > 0) {
-        require(H5Dwrite(dataset, memory_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, values) >= 0,
-                std::string("failed to write dataset ") + name);
-    }
-    H5Dclose(dataset);
-    H5Sclose(space);
-}
-
-void write_sparse(hid_t file, const char* path, bool csr, const Compressed& m, hid_t data_type, hid_t indices_type,
-                  std::size_t rows = kRows, std::size_t cols = kCols) {
-    const hid_t group = H5Gcreate2(file, path, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-    require(group >= 0, std::string("failed to create group ") + path);
-    write_string_attr(group, "encoding-type", csr ? "csr_matrix" : "csc_matrix");
-    write_string_attr(group, "encoding-version", "0.1.0");
-    const long long shape[2] = {static_cast<long long>(rows), static_cast<long long>(cols)};
-    const hsize_t shape_dims[1] = {2};
-    const hid_t shape_space = H5Screate_simple(1, shape_dims, nullptr);
-    const hid_t shape_attr = H5Acreate2(group, "shape", H5T_STD_I64LE, shape_space, H5P_DEFAULT, H5P_DEFAULT);
-    H5Awrite(shape_attr, H5T_NATIVE_LLONG, shape);
-    H5Aclose(shape_attr);
-    H5Sclose(shape_space);
-    write_1d(group, "data", data_type, H5T_NATIVE_DOUBLE, m.data.data(), m.data.size());
-    write_1d(group, "indices", indices_type, H5T_NATIVE_LLONG, m.indices.data(), m.indices.size());
-    write_1d(group, "indptr", H5T_STD_I64LE, H5T_NATIVE_LLONG, m.indptr.data(), m.indptr.size());
-    H5Gclose(group);
-}
-
 // Row of the CSR fixture that holds the index out of range of "/bad".
 constexpr std::size_t kBadRow = 17;
 
 void write_fixture(const std::string& path) {
     const hid_t file = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     require(file >= 0, "failed to create the fixture file");
-    const Compressed csr = compress(true, false);
-    const Compressed csc = compress(false, false);
+    const Compressed<double> csr = compress(true, false);
+    const Compressed<double> csc = compress(false, false);
     // Both arrays decoded in the buffers of the read.
-    write_sparse(file, "/csr", true, csr, H5T_IEEE_F64LE, H5T_STD_I32LE);
+    write_sparse(file, "/csr", true, kRows, kCols, csr);
     // float32 values stay float32 without a transform; int64 indices are converted.
-    write_sparse(file, "/csc", false, csc, H5T_IEEE_F32LE, H5T_STD_I64LE);
+    SparseLayout float_values;
+    float_values.data_type = H5T_IEEE_F32LE;
+    float_values.indices_type = H5T_STD_I64LE;
+    write_sparse(file, "/csc", false, kRows, kCols, csc, float_values);
     // Neither array is decoded in place.
-    write_sparse(file, "/csr_int16", true, csr, H5T_STD_I16LE, H5T_STD_U16LE);
-    write_sparse(file, "/messy", true, compress(true, true), H5T_IEEE_F64LE, H5T_STD_I32LE);
-    write_sparse(file, "/messy_csc", false, compress(false, true), H5T_IEEE_F64LE, H5T_STD_I32LE);
+    SparseLayout narrow;
+    narrow.data_type = H5T_STD_I16LE;
+    narrow.indices_type = H5T_STD_U16LE;
+    write_sparse(file, "/csr_int16", true, kRows, kCols, csr, narrow);
+    write_sparse(file, "/messy", true, kRows, kCols, compress(true, true));
+    write_sparse(file, "/messy_csc", false, kRows, kCols, compress(false, true));
     // Other shapes, for the rule of the fused pass.  The transpose (29 x 37, fewer rows than
     // columns): its CSR arrays are the CSC arrays of the fixture, and the reverse.  And the
     // fixture with 8 more empty columns (37 x 37).
-    write_sparse(file, "/wide", true, csc, H5T_IEEE_F64LE, H5T_STD_I32LE, kCols, kRows);
-    write_sparse(file, "/wide_csc", false, csr, H5T_IEEE_F64LE, H5T_STD_I32LE, kCols, kRows);
-    write_sparse(file, "/square", true, csr, H5T_IEEE_F64LE, H5T_STD_I32LE, kRows, kRows);
-    Compressed bad = csr;
+    write_sparse(file, "/wide", true, kCols, kRows, csc);
+    write_sparse(file, "/wide_csc", false, kCols, kRows, csr);
+    write_sparse(file, "/square", true, kRows, kRows, csr);
+    Compressed<double> bad = csr;
     require(csr.indptr[kBadRow + 1] > csr.indptr[kBadRow], "the fixture row of the bad index is empty");
     bad.indices[static_cast<std::size_t>(csr.indptr[kBadRow])] = static_cast<long long>(kCols);
-    write_sparse(file, "/bad", true, bad, H5T_IEEE_F64LE, H5T_STD_I32LE);
+    write_sparse(file, "/bad", true, kRows, kCols, bad);
     {
         const hsize_t dims[2] = {kRows, kCols};
         const hid_t space = H5Screate_simple(2, dims, nullptr);
@@ -257,11 +215,6 @@ std::uint64_t expected_pattern_bytes(const Sparse& op) {
         total += (block.slices() + 1) * 4 + std::max<std::uint64_t>(block.nnz(), 1) * 4;
     }
     return total;
-}
-
-bool same_bits(const arma::mat& a, const arma::mat& b) {
-    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
-           (a.n_elem == 0 || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
 }
 
 // Dense copy of what a pass hands to its visitor; checks the order and the coverage.
@@ -329,13 +282,13 @@ Results all_results(const Sparse& op) {
 }
 
 void require_same(const Results& a, const Results& b, const std::string& what) {
-    require(same_bits(a.forward, b.forward), what + ": matmat differs");
-    require(same_bits(a.transpose, b.transpose), what + ": rmatmat differs");
-    require(same_bits(a.indicator, b.indicator), what + ": rmatmat_indicator differs");
-    require(same_bits(a.sum, b.sum) && same_bits(a.sum_sq, b.sum_sq) && same_bits(a.count, b.count),
+    require(bitwise(a.forward, b.forward), what + ": matmat differs");
+    require(bitwise(a.transpose, b.transpose), what + ": rmatmat differs");
+    require(bitwise(a.indicator, b.indicator), what + ": rmatmat_indicator differs");
+    require(bitwise(a.sum, b.sum) && bitwise(a.sum_sq, b.sum_sq) && bitwise(a.count, b.count),
             what + ": rowStats differs");
-    require(same_bits(a.take_dense, b.take_dense) && same_bits(a.take_rows, b.take_rows) &&
-                same_bits(a.take_sparse, b.take_sparse),
+    require(bitwise(a.take_dense, b.take_dense) && bitwise(a.take_rows, b.take_rows) &&
+                bitwise(a.take_sparse, b.take_sparse),
             what + ": a column take differs");
 }
 
@@ -415,10 +368,10 @@ void check_budget_boundary(const std::string& path) {
         arma::mat a, b;
         dense_kept->matmat(x, a);
         dense->matmat(x, b);
-        require(same_bits(a, b), "the budget changed a dense product");
+        require(bitwise(a, b), "the budget changed a dense product");
         const auto before = sections();
         dense_kept->matmat(x, a);
-        require(sections() > before && same_bits(a, b), "a dense operator with a budget stopped reading");
+        require(sections() > before && bitwise(a, b), "a dense operator with a budget stopped reading");
     }
 }
 
@@ -449,7 +402,7 @@ void check_store_fill(const std::string& path) {
                     require(op.blockProfile().resident_blocks == visited, what + ": a visited block was not kept");
                 });
                 require(sections() == before + with_entries, what + ": the filling pass is not one section per block");
-                require(same_bits(first, reference), what + ": the filling pass differs from streaming");
+                require(bitwise(first, reference), what + ": the filling pass differs from streaming");
                 auto profile = op.blockProfile();
                 require(profile.blocks_loaded == n_blocks && profile.blocks_read == n_blocks &&
                             profile.value_reads == n_blocks && profile.blocks_from_store == 0,
@@ -477,7 +430,7 @@ void check_store_fill(const std::string& path) {
                 require(messy ? decoded < held : decoded <= held, what + ": decoded bytes of the kept blocks");
                 const arma::mat second = collect(op, BlockContent::Values);
                 const arma::mat pattern = collect(op, BlockContent::Indices);
-                require(same_bits(second, reference), what + ": a pass over the store differs from streaming");
+                require(bitwise(second, reference), what + ": a pass over the store differs from streaming");
                 require(arma::approx_equal(pattern, arma::conv_to<arma::mat>::from(reference != 0.0), "absdiff", 0.0) ||
                             transform || messy,
                         what + ": the pattern of the store");
@@ -498,7 +451,7 @@ void check_store_fill(const std::string& path) {
                 const Sparse products_first = open(path, m.group, chunk, kKeep, transform);
                 require_same(all_results(products_first), expected, what + ", products first");
                 require(products_first.residentBytes() == total, what + ": products did not fill the store");
-                require(same_bits(collect(products_first, BlockContent::Values), reference),
+                require(bitwise(collect(products_first, BlockContent::Values), reference),
                         what + ": values after products");
             }
         }
@@ -521,7 +474,7 @@ void check_pattern_then_values(const std::string& path) {
             const std::uint64_t total = op.residentDecodedBytes();
 
             // A pattern pass keeps patterns: no `data` is read, and no values are held.
-            require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": first pattern pass");
+            require(bitwise(collect(op, BlockContent::Indices), reference_pattern), what + ": first pattern pass");
             auto profile = op.blockProfile();
             require(profile.blocks_read == n_blocks && profile.value_reads == 0 && profile.resident_blocks == n_blocks &&
                         profile.resident_value_blocks == 0,
@@ -529,7 +482,7 @@ void check_pattern_then_values(const std::string& path) {
             require(op.residentBytes() == expected_pattern_bytes(op) && op.residentBytes() < total,
                     what + ": bytes of a store of patterns");
             auto before = sections();
-            require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": second pattern pass");
+            require(bitwise(collect(op, BlockContent::Indices), reference_pattern), what + ": second pattern pass");
             require(sections() == before && op.blockProfile().blocks_read == n_blocks,
                     what + ": a kept pattern was read again for a pattern pass");
 
@@ -552,16 +505,16 @@ void check_pattern_then_values(const std::string& path) {
                         what + ": patterns were not replaced one by one");
                 // Patterns for all blocks still come from the store, with or without values.
                 before = sections();
-                require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": mixed pattern pass");
+                require(bitwise(collect(op, BlockContent::Indices), reference_pattern), what + ": mixed pattern pass");
                 require(sections() == before, what + ": a mixed store read for a pattern pass");
             }
-            require(same_bits(collect(op, BlockContent::Values), reference), what + ": values after patterns");
+            require(bitwise(collect(op, BlockContent::Values), reference), what + ": values after patterns");
             profile = op.blockProfile();
             require(profile.value_reads == n_blocks && profile.blocks_read == 2 * n_blocks &&
                         profile.resident_value_blocks == n_blocks && op.residentBytes() == total,
                     what + ": the store after the values replaced the patterns");
             before = sections();
-            require(same_bits(collect(op, BlockContent::Indices), reference_pattern), what + ": last pattern pass");
+            require(bitwise(collect(op, BlockContent::Indices), reference_pattern), what + ": last pattern pass");
             arma::mat y;
             arma::vec sum, sum_sq, count;
             op.rmatmat(arma::ones<arma::mat>(kRows, 2), y);
@@ -604,7 +557,7 @@ void check_partial_store(const std::string& path) {
                 require(profile.resident_capable && op.residentBytes() > 0 && op.residentBytes() < op.residentDecodedBytes(),
                         what + ": bytes of a partial store");
                 // The next pass takes the kept blocks from the store and reads the others, once.
-                require(same_bits(collect(op, BlockContent::Values), reference), what + ": pass after an exception");
+                require(bitwise(collect(op, BlockContent::Values), reference), what + ": pass after an exception");
                 profile = op.blockProfile();
                 require(profile.blocks_read == n_blocks && profile.blocks_from_store == stop &&
                             profile.resident_blocks == n_blocks && op.residentBytes() == op.residentDecodedBytes(),
@@ -715,7 +668,7 @@ void check_close_and_move(const std::string& path) {
     source.close();  // allowed, and does nothing
     auto before = sections();
     moved.matmat(x, y);
-    require(sections() == before && same_bits(y, reference), "the moved-to operator read the file or other values");
+    require(sections() == before && bitwise(y, reference), "the moved-to operator read the file or other values");
 
     // Move assignment frees the store of the target and brings the other one.
     Sparse target = open(path, "/csc", 5, kKeep);
@@ -728,7 +681,7 @@ void check_close_and_move(const std::string& path) {
             "move assignment did not transfer the store");
     before = sections();
     target.matmat(x, y);
-    require(sections() == before && same_bits(y, reference), "the assigned operator read the file or other values");
+    require(sections() == before && bitwise(y, reference), "the assigned operator read the file or other values");
 
     // A partial store moves too.
     Sparse partial = open(path, "/csr", 5, kKeep);
@@ -740,7 +693,7 @@ void check_close_and_move(const std::string& path) {
     Sparse partial_moved(std::move(partial));
     require(partial_bytes > 0 && partial_moved.residentBytes() == partial_bytes, "a partial store did not move");
     partial_moved.matmat(x, y);
-    require(same_bits(y, reference) && partial_moved.residentBytes() == total, "a moved partial store is not completed");
+    require(bitwise(y, reference) && partial_moved.residentBytes() == total, "a moved partial store is not completed");
 
     // close() frees the store; the numbers of a closed operator stay readable.
     target.close();
@@ -793,7 +746,7 @@ void check_allocation_failure(const std::string& path) {
                 const bool fired = alloc_fault::fired.load() != fired_before;
                 require(error.empty(), what + ": a failed allocation (number " + std::to_string(n) +
                                            ") ended the pass: " + error);
-                require(same_bits(got, reference), what + ": the pass with a failed allocation differs");
+                require(bitwise(got, reference), what + ": the pass with a failed allocation differs");
                 if (!fired) {
                     // The pass has fewer allocations than n: the store is complete and untouched.
                     require(op.residentCapable() && op.residentBytes() == op.residentDecodedBytes(),
@@ -814,7 +767,7 @@ void check_allocation_failure(const std::string& path) {
                 require(!op.residentCapable() && op.residentBytes() == 0 && profile.resident_blocks == 0,
                         what + ": the store survived a failed allocation (number " + std::to_string(n) + ")");
                 const auto read_before = profile.blocks_read;
-                require(same_bits(collect(op, BlockContent::Values), reference), what + ": pass after the fault");
+                require(bitwise(collect(op, BlockContent::Values), reference), what + ": pass after the fault");
                 require_same(all_results(op), expected, what + ", after a failed allocation");
                 profile = op.blockProfile();
                 require(!profile.resident_capable && profile.resident_blocks == 0 && profile.blocks_from_store == 0,
@@ -840,7 +793,7 @@ void check_allocation_failure(const std::string& path) {
             alloc_fault::countdown.store(n);
             const arma::mat got = collect(op, BlockContent::Values);
             alloc_fault::countdown.store(-1);
-            require(same_bits(got, reference), "a fault while values replace patterns changed the pass");
+            require(bitwise(got, reference), "a fault while values replace patterns changed the pass");
             if (alloc_fault::fired.load() == fired_before) break;
             require(g_prefetch && op.residentCapable() ? op.residentBytes() == op.residentDecodedBytes()
                                                        : !op.residentCapable() && op.residentBytes() == 0,
@@ -878,7 +831,8 @@ void check_prefetch_plan(const std::string& path) {
         if (budget > 0) require(prefetched(serial) == 0, "a pass over the store read ahead");
 
         const Sparse full = open(path, "/csr", 5, budget, false, 0);
-        const bool gives_up = g_prefetch && budget == 0 && all >= procs && all >= actionet::backed::kPrefetchMinFullTeam;
+        const bool gives_up =
+            g_prefetch && budget == 0 && all >= procs && procs >= actionet::backed::kPrefetchMinFullTeam;
         require(team(full) == (gives_up ? procs - 1 : all), what + ": the team on every CPU");
         const bool spare = all < procs;
         require((prefetched(full) > 0) == (g_prefetch && (gives_up || spare)), what + ": the read-ahead next to a full team");
@@ -893,6 +847,116 @@ void check_prefetch_plan(const std::string& path) {
     require(by_default.prefetch() == actionet::backed::kPrefetchDefault, "the default of the option");
     const auto made = actionet::createBackedOperator(path, "/csr", 5, {}, false, 1.0, 0, 0.5, 1, 0, true, g_prefetch);
     require(dynamic_cast<const Sparse&>(*made).prefetch() == g_prefetch, "createBackedOperator: prefetch");
+}
+
+// An outer lock whose acquisition takes a while, so that every read of the operator does.
+struct SlowReads {
+    static constexpr std::chrono::milliseconds kDelay{50};
+    static void acquire(void*) { std::this_thread::sleep_for(kDelay); }
+    static void release(void*) {}
+    SlowReads() { actionet::h5::set_outer_lock(actionet::h5::OuterLock{&acquire, &release, nullptr}); }
+    ~SlowReads() { actionet::h5::clear_outer_lock(); }
+    SlowReads(const SlowReads&) = delete;
+    SlowReads& operator=(const SlowReads&) = delete;
+};
+
+// Next to a team that gave up a CPU for it, a pass reads ahead only while its own work is at
+// least kPrefetchMinWorkShare of its reads.  Reads of 50 ms make both sides of that rule certain:
+// the work of a pass without a visitor takes microseconds, and that of one whose visitor also
+// waits 50 ms is far above the share.
+void check_prefetch_work_rule(const std::string& path) {
+    const int procs = omp_get_num_procs();
+    if (!g_prefetch || procs < 2) return;
+    const auto prefetched = [](const Sparse& op, std::chrono::milliseconds work) {
+        op.resetBlockProfile();
+        op.for_each_block([&](const DecodedBlock&) { std::this_thread::sleep_for(work); });
+        return op.blockProfile().blocks_prefetched;
+    };
+    const std::chrono::milliseconds none{0};
+
+    // A team on every CPU, also when OMP_NUM_THREADS asks for less.
+    struct AllCpus {
+        int before = omp_get_max_threads();
+        AllCpus() { omp_set_num_threads(omp_get_num_procs()); }
+        ~AllCpus() { omp_set_num_threads(before); }
+    } const all_cpus;
+    const Sparse serial = open(path, "/csr", 5, 0, false, 1);
+    const Sparse full = open(path, "/csr", 5, 0, false, 0);
+    std::uint64_t later = 0;
+    for (std::size_t slot = 1; slot < full.blocks().size(); ++slot) later += full.blocks()[slot].nnz() > 0 ? 1 : 0;
+    require(later >= 5, "the fixture has too few blocks for the work rule");
+
+    const SlowReads slow;
+    // With a CPU to spare there is nothing to weigh.
+    require(prefetched(serial, none) == later, "one thread and a spare CPU: every block but the first is read ahead");
+    if (procs < actionet::backed::kPrefetchMinFullTeam) {
+        std::cout << "skipped: the work rule of the read-ahead needs " << actionet::backed::kPrefetchMinFullTeam << " CPUs\n";
+        return;
+    }
+    require(full.execution_policy().resolved_threads() == procs - 1, "the full team did not give up a CPU");
+    // The second block is asked for before anything is measured; then the reads outweigh the work.
+    require(prefetched(full, none) == 1, "a pass without work went on reading ahead next to a full team");
+    require(prefetched(full, SlowReads::kDelay) == later, "a pass with enough work stopped reading ahead");
+}
+
+// ---- the row statistics ------------------------------------------------------------------
+
+// rowStats has the bits of the in-memory kernels, for every blocking and team, from the file and
+// from the store.  A matrix of its own: its sums depend on the order of the additions, and its
+// one-block passes are above the kernels' threshold for a team.
+void check_row_stats_are_the_kernels(const std::string& path) {
+    namespace kernels = actionet::kernels;
+    constexpr std::size_t rows = 1200;
+    constexpr std::size_t cols = 700;
+    arma::arma_rng::set_seed(11);
+    arma::mat dense = arma::exp(4.0 * arma::randn<arma::mat>(rows, cols));
+    dense %= arma::sign(arma::randn<arma::mat>(rows, cols));
+    dense.elem(arma::find(arma::randu<arma::mat>(rows, cols) > 0.12)).zeros();
+    dense.row(3).zeros();
+
+    const std::string file_path = path + ".row_stats";
+    for (const bool csr : {true, false}) {
+        const std::string format = csr ? "CSR" : "CSC";
+        // The CSC arrays of the matrix are the CSR arrays of its transpose.
+        const arma::sp_mat arrays(csr ? arma::mat(dense.t()) : dense);
+        Compressed<double> m;
+        m.data.assign(arrays.values, arrays.values + arrays.n_nonzero);
+        m.indices.assign(arrays.row_indices, arrays.row_indices + arrays.n_nonzero);
+        m.indptr.assign(arrays.col_ptrs, arrays.col_ptrs + arrays.n_cols + 1);
+        const hid_t file = H5Fcreate(file_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+        require(file >= 0, "failed to create the file of the row statistics");
+        write_sparse(file, "/X", csr, rows, cols, m);
+        H5Fclose(file);
+
+        const std::vector<std::int64_t> indices(m.indices.begin(), m.indices.end());
+        const std::vector<std::int64_t> indptr(m.indptr.begin(), m.indptr.end());
+        const actionet::SparseView view = actionet::sparse_view(
+            csr ? actionet::SparseFormat::CSR : actionet::SparseFormat::CSC, static_cast<std::int64_t>(rows),
+            static_cast<std::int64_t>(cols), static_cast<std::int64_t>(m.data.size()), indptr.data(), indices.data(),
+            m.data.data(), true);
+        const arma::vec sum = kernels::row_sums(view);
+        const arma::vec sum_sq = kernels::row_sum_sq(view);
+        const arma::vec count = arma::conv_to<arma::vec>::from(arma::sum(dense != 0.0, 1));
+        require(!bitwise(sum, arma::sum(arma::fliplr(dense), 1)), "the sums of the fixture do not depend on the order");
+
+        for (const arma::uword chunk : {arma::uword{1}, arma::uword{77}, arma::uword{100000}}) {
+            for (const int n_threads : {1, 3, 0}) {
+                for (const std::size_t budget : {std::size_t{0}, kKeep}) {
+                    Sparse op(file_path, "/X", chunk, {}, false, 1.0, 1u << 30, 0.5, n_threads, budget, true, g_prefetch);
+                    op.setPrefetchMinBytes(0);
+                    arma::vec got_sum, got_sum_sq, got_count;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        op.rowStats(got_sum, got_sum_sq, got_count);
+                        require(bitwise(got_sum, sum) && bitwise(got_sum_sq, sum_sq) && bitwise(got_count, count),
+                                "rowStats of a " + format + " file differs from the kernels: chunk " + std::to_string(chunk) +
+                                    ", " + std::to_string(n_threads) + " threads, pass " + std::to_string(pass) +
+                                    (budget > 0 ? ", with a store" : ""));
+                    }
+                }
+            }
+        }
+    }
+    std::filesystem::remove(file_path);
 }
 
 // ---- the fused normal product -----------------------------------------------------------
@@ -928,7 +992,7 @@ void check_fused_normal(const std::string& path) {
                         const std::uint64_t loaded = op.blockProfile().blocks_loaded;
                         op.matmat(P, Y_two);
                         op.rmatmat(Y_two, Z_two);
-                        require(same_bits(Y, Y_two) && same_bits(Z, Z_two),
+                        require(bitwise(Y, Y_two) && bitwise(Z, Z_two),
                                 what + ": normal_matmat differs from matmat then rmatmat");
                         // Every block once when fused, twice otherwise.
                         require(loaded == (fused ? 1 : 2) * op.blocks().size(), what + ": passes of the normal product");
@@ -937,7 +1001,7 @@ void check_fused_normal(const std::string& path) {
                             first_Y = Y;
                             first_Z = Z;
                         }
-                        require(same_bits(Y, first_Y) && same_bits(Z, first_Z),
+                        require(bitwise(Y, first_Y) && bitwise(Z, first_Z),
                                 what + ": the normal product depends on the store or the option");
 
                         // An output that is the input, for a block of columns and for one column
@@ -949,10 +1013,10 @@ void check_fused_normal(const std::string& path) {
                             op.rmatmat(want_Y, want_Z);
                             arma::mat in_place = *input, other;
                             op.normal_matmat(in_place, in_place, other);
-                            require(same_bits(in_place, want_Y) && same_bits(other, want_Z), what + ": Y is P");
+                            require(bitwise(in_place, want_Y) && bitwise(other, want_Z), what + ": Y is P");
                             in_place = *input;
                             op.normal_matmat(in_place, other, in_place);
-                            require(same_bits(other, want_Y) && same_bits(in_place, want_Z), what + ": Z is P");
+                            require(bitwise(other, want_Y) && bitwise(in_place, want_Z), what + ": Z is P");
                         }
 
                         op.normal_matmat(arma::mat(kCols, 0), Y, Z);
@@ -1005,7 +1069,7 @@ void check_fuse_rule(const std::string& path) {
                             {"/wide", kCols, kRows, true},     {"/csc", kRows, kCols, false},
                             {"/wide_csc", kCols, kRows, false}};
     const auto same_svd = [](const actionet::SVDResult& a, const actionet::SVDResult& b) {
-        return same_bits(a.U, b.U) && same_bits(a.sigma, b.sigma) && same_bits(a.V, b.V);
+        return bitwise(a.U, b.U) && bitwise(a.sigma, b.sigma) && bitwise(a.V, b.V);
     };
     for (const Shape& m : shapes) {
         const bool can_fuse = m.csr && m.rows >= m.cols;
@@ -1033,7 +1097,7 @@ void check_fuse_rule(const std::string& path) {
                     by_default.normal_matmat(P, Y, Z);
                     const std::uint64_t loaded = by_default.blockProfile().blocks_loaded;
                     off.normal_matmat(P, Y_off, Z_off);
-                    require(same_bits(Y, Y_off) && same_bits(Z, Z_off), what + ": the normal product depends on the option");
+                    require(bitwise(Y, Y_off) && bitwise(Z, Z_off), what + ": the normal product depends on the option");
                     require(loaded == (can_fuse ? 1 : 2) * by_default.blocks().size() &&
                                 off.blockProfile().blocks_loaded == 2 * off.blocks().size(),
                             what + ": passes of the normal product");
@@ -1088,6 +1152,8 @@ int main() {
             check_partial_store(path);
             check_close_and_move(path);
             check_prefetch_plan(path);
+            check_prefetch_work_rule(path);
+            check_row_stats_are_the_kernels(path);
             check_fused_normal(path);
             check_fuse_rule(path);
             check_allocation_failure(path);

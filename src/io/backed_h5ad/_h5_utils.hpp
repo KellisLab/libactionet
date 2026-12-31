@@ -76,6 +76,18 @@ namespace actionet::detail::h5 {
             }
             id_ = next;
         }
+        /// Close now and throw if that fails. For objects that were written: a
+        /// close can write data that HDF5 still holds (a compressed chunk, the
+        /// superblock), and the destructor cannot report that it failed.
+        void close(const char* err_context) {
+            if (id_ < 0) {
+                return;
+            }
+            const H5Guard guard;
+            if (Closer(release()) < 0) {
+                throw std::runtime_error(err_context);
+            }
+        }
 
     private:
         hid_t id_ = -1;
@@ -112,7 +124,19 @@ namespace actionet::detail::h5 {
         /// A frame carries errno EAGAIN or EWOULDBLOCK: another handle holds
         /// the lock, or the file system asks to try again.
         bool try_again = false;
+        /// A lock failed because the file system has no locks: a retry fails too.
+        bool no_lock_support = false;
+        /// The path of the file in lower case. HDF5 quotes it in its messages,
+        /// where it must not be taken for one of the texts below.
+        std::string path;
     };
+
+    inline std::string lower_case(std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return text;
+    }
 
     /// ``H5Ewalk2`` callback that fills an ``OpenFailure``.
     ///
@@ -129,9 +153,12 @@ namespace actionet::detail::h5 {
         if (failure.reason.empty()) {
             failure.reason = text;
         }
-        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
+        text = lower_case(std::move(text));
+        if (!failure.path.empty()) {
+            for (auto at = text.find(failure.path); at != std::string::npos; at = text.find(failure.path)) {
+                text.erase(at, failure.path.size());
+            }
+        }
         static const char* const kLockMessages[] = {
             "unable to lock",                // "unable to lock file", "unable to lock the file"
             "file lock failed",
@@ -152,6 +179,10 @@ namespace actionet::detail::h5 {
             if (code == EAGAIN || code == EWOULDBLOCK) {
                 failure.try_again = true;
             }
+            if ((code == ENOLCK || code == ENOSYS || code == ENOTSUP || code == EOPNOTSUPP) &&
+                text.find("unable to lock") != std::string::npos) {
+                failure.no_lock_support = true;
+            }
         }
         return 0;
     }
@@ -160,8 +191,9 @@ namespace actionet::detail::h5 {
     /// outward. Call it right after the failed HDF5 call, in the guarded
     /// section of that call: the next HDF5 API call, of any thread, clears
     /// the stack.
-    inline OpenFailure read_open_failure() {
+    inline OpenFailure read_open_failure(const std::string& file_path) {
         OpenFailure failure;
+        failure.path = lower_case(file_path);
         {
             const H5Guard guard;
             H5Ewalk2(H5E_DEFAULT, H5E_WALK_UPWARD, collect_open_failure, &failure);
@@ -186,7 +218,7 @@ namespace actionet::detail::h5 {
     /// exclusive OS lock held through another libhdf5, a same-library holder
     /// that disabled locking, a filesystem without lock support), it retries
     /// once with locking disabled. HDF5's automatic error-stack printing is
-    /// suppressed for the first attempt only. The two attempts and the
+    /// suppressed: the exception carries the reason. The two attempts and the
     /// reading of their error stacks are one guarded section.
     ///
     /// ``HDF5_USE_FILE_LOCKING=TRUE`` and ``BEST_EFFORT`` override the
@@ -233,7 +265,7 @@ namespace actionet::detail::h5 {
         H5E_BEGIN_TRY {
             file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
             if (file_id < 0) {
-                locked = read_open_failure();
+                locked = read_open_failure(file_path);
             }
         } H5E_END_TRY
         if (file_id >= 0) {
@@ -242,12 +274,17 @@ namespace actionet::detail::h5 {
         }
         check_h5(H5Pset_file_locking(fapl.get(), false, true) >= 0,
                  "Failed to disable HDF5 file locking");
-        file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
+        OpenFailure unlocked;
+        H5E_BEGIN_TRY {
+            file_id = H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, fapl.get());
+            if (file_id < 0) {
+                unlocked = read_open_failure(file_path);
+            }
+        } H5E_END_TRY
         if (file_id >= 0) {
             actionet::h5::detail::count_readonly_open();
             return file_id;
         }
-        const OpenFailure unlocked = read_open_failure();
 
         std::string message =
             std::string(err_context) + ": failed to open h5ad file: " + file_path;
@@ -259,8 +296,9 @@ namespace actionet::detail::h5 {
             message += ")";
         }
         const bool lock_error =
-            unlocked.lock_condition || unlocked.try_again ||
-            (locked.lock_condition && locked.try_again);
+            !unlocked.no_lock_support &&
+            (unlocked.lock_condition || unlocked.try_again ||
+             (locked.lock_condition && locked.try_again));
         if (lock_error) {
             throw actionet::h5::FileLockError(message);
         }
@@ -566,17 +604,6 @@ namespace actionet::detail::h5 {
         return out;
     }
 
-    /// Read a contiguous slice of sparse ``data`` as ``double``. ``values`` is
-    /// resized to ``count``.
-    inline void read_double_slice(hid_t dataset,
-                                  unsigned long long start,
-                                  unsigned long long count,
-                                  std::vector<double>& values) {
-        values.assign(static_cast<std::size_t>(count), 0.0);
-        read_1d_slice_raw(dataset, H5T_NATIVE_DOUBLE, start, count,
-                          values.data(), "Failed to read sparse data slice");
-    }
-
     /// Read the individually selected element ``positions`` of a 1-D ``data``
     /// dataset as ``double``. ``values`` is resized to ``positions.size()``.
     inline void read_double_points(hid_t dataset,
@@ -633,19 +660,6 @@ namespace actionet::detail::h5 {
         check_h5(H5Dread(dataset, memory_type, mem_space.get(),
                          file_space.get(), H5P_DEFAULT, destination) >= 0,
                  err_context);
-    }
-
-    /// Validate that a stored, already-nonnegative index fits within ``extent``
-    /// and return it as an ``std::uint64_t``. Throws ``std::runtime_error`` with
-    /// ``err_context`` when the index is out of bounds. Callers that read via
-    /// ``read_indices_slice`` have already rejected negative values.
-    inline std::uint64_t validate_and_cast_index(std::uint64_t raw,
-                                                 std::uint64_t extent,
-                                                 const char* err_context) {
-        if (raw >= extent) {
-            throw std::runtime_error(err_context);
-        }
-        return raw;
     }
 
 } // namespace actionet::detail::h5

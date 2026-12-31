@@ -67,9 +67,10 @@ namespace actionet {
     /// order.
     ///
     /// @par Buffers
-    /// Without a resident store (see "Resident mode"), the raw and decoded
-    /// buffers are allocated once, for the largest
-    /// block, and reused for every block and every call.  They hold one
+    /// Without a resident store (see "Resident mode"), the buffers are reused
+    /// for every block and every call.  The raw ones are allocated once, for
+    /// the largest block; decoded arrays that need buffers of their own grow
+    /// when a larger block arrives.  They hold one
     /// decoded block: a request for the block that is in the buffers (same
     /// outer range, and with values if values are needed) reads nothing.  A
     /// matrix that fits one block is therefore read once for any number of
@@ -107,7 +108,8 @@ namespace actionet {
     ///   - A column take of a CSR file uses the blocks that are kept.  For
     ///     blocks that are not, the sparse take of all rows (or of more than
     ///     4096) reads and keeps them; every other take reads what it needs
-    ///     from the file and keeps nothing ("Column takes").
+    ///     from the file, and keeps a block only if it had to decode it
+    ///     because a row is not canonical ("Column takes").
     ///   - Requests that are not planned blocks (every column of a CSC take)
     ///     read the file as without the store.
     ///   - @c close() frees the store.
@@ -145,7 +147,7 @@ namespace actionet {
     ///     operator reads ahead only while its decode and its consumer take at
     ///     least @c backed::kPrefetchMinWorkShare of the time of its reads:
     ///     there is little to overlap otherwise.  With fewer than
-    ///     @c backed::kPrefetchMinFullTeam threads, or with a resident store
+    ///     @c backed::kPrefetchMinFullTeam threads or CPUs, or with a resident store
     ///     (one filling pass, then passes that read nothing), it keeps its
     ///     team and does not read ahead.
     ///   - A pass holds one more block of raw bytes.  The block plan does not
@@ -556,6 +558,9 @@ namespace actionet {
         // if it holds planned block `slot`, else with a read on this thread.
         void read_raw_(backed::detail::RawBlock& raw, const backed::Block& range, backed::BlockContent content,
                        std::size_t slot, BlockPass* pass) const;
+        // Decode `raw`, the bytes of `range`, into `out`, and count the block as read.
+        void decode_(backed::detail::RawBlock& raw, const backed::Block& range, backed::BlockContent content,
+                     backed::DecodedBlock& out) const;
         // Start reading planned block `slot` on the I/O thread of `pass`,
         // unless that has begun, the block needs no read, or it is small.
         void read_ahead_(BlockPass* pass, std::size_t slot, backed::BlockContent content) const noexcept;
@@ -601,8 +606,8 @@ namespace actionet {
         // Column takes of a CSR file, step by step: the planned blocks, or single
         // rows when few are selected.  Each step scans the indices, reads the
         // values of the entries it found, and hands them to `scatter`, which
-        // writes the dense or the sparse output.  Defined in the .cpp, where all
-        // their callers are.
+        // writes the dense or the sparse output.  Defined in
+        // backed_sparse_column_takes.cpp, where all their callers are.
         struct ColumnTake;
         template <class Scatter>
         void take_columns_csr_(ColumnTake& take, const arma::uvec& row_indices, const Scatter& scatter) const;
@@ -621,9 +626,11 @@ namespace actionet {
         // Position in blocks_ of the planned block that holds slice `outer`, if that
         // block is in memory with its values, else kNoSlot.
         std::size_t block_in_memory_(std::uint64_t outer) const noexcept;
-        void take_columns_dense_csc_(const arma::uvec& col_indices,
-                                     const arma::uvec& row_indices,
-                                     arma::mat& out) const;
+        // Column takes of a CSC file: scatter(output row, output column, value).
+        template <class Scatter>
+        void take_columns_csc_(const arma::uvec& col_indices, const arma::uvec& row_indices, const Scatter& scatter) const;
+        // Throws unless the operator is open and the selectors are within the matrix.
+        void check_take_(const char* method, const arma::uvec& col_indices, const arma::uvec& row_indices) const;
 
         std::string file_path_;
         std::string group_path_;
@@ -639,7 +646,6 @@ namespace actionet {
         double log_scale_;
         bool has_row_scale_;
         bool no_transform_;
-        arma::uword chunk_size_;
         unsigned long long target_chunk_nnz_;
         arma::uword n_obs_;
         arma::uword n_var_;

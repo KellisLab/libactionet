@@ -89,8 +89,7 @@ namespace actionet::detail::h5 {
 
         /// The row (CSR) or column (CSC) pointers, read and checked at open:
         /// non-negative, from 0 to nnz, non-decreasing.
-        const std::vector<std::uint64_t>& indptr() const { return indptr_; }
-        /// Move the pointers out; ``indptr()`` is empty afterwards.
+        /// Move the pointers out; the reader has none afterwards.
         std::vector<std::uint64_t> take_indptr() { return std::move(indptr_); }
 
         /// Element type and width of ``data`` and ``indices`` in memory for
@@ -100,34 +99,12 @@ namespace actionet::detail::h5 {
         NumericType indices_type() const { return indices_type_; }
         /// Bytes per stored element in the file.
         std::size_t data_item_size() const { return data_item_size_; }
-        std::size_t indices_item_size() const { return indices_item_size_; }
-        bool indices_are_signed() const { return indices_type_.is_signed; }
 
         /// Storage layout of ``data``, and the number of its elements one
         /// HDF5 read unit holds: a chunk, or a data sieve buffer for
         /// contiguous storage.
         H5D_layout_t data_layout() const { return data_layout_; }
         hsize_t data_io_block_elements() const { return data_io_block_elements_; }
-
-        // -- Converting reads --------------------------------------------
-
-        /// ``data[start, start + count)`` as double; ``values`` is resized.
-        void read_data_double(unsigned long long start, unsigned long long count,
-                              std::vector<double>& values) const;
-
-        /// ``indices[start, start + count)`` as uint64. A negative stored
-        /// index throws.
-        std::vector<std::uint64_t> read_indices(unsigned long long start, unsigned long long count) const;
-
-        /// ``indices[start, start + count)`` converted by HDF5 to ``T``
-        /// (int32, uint32, int64 or uint64), unchecked.
-        template <typename T>
-        std::vector<T> read_indices_as(unsigned long long start, unsigned long long count,
-                                       const char* err_context) const {
-            std::vector<T> values(static_cast<std::size_t>(count));
-            read_1d_slice_raw(indices_.get(), memory_type_of<T>(), start, count, values.data(), err_context);
-            return values;
-        }
 
         /// The elements of ``data`` at ``positions`` as double; ``values`` is
         /// resized.
@@ -143,36 +120,18 @@ namespace actionet::detail::h5 {
         /// ``destination`` has room for ``count * indices_type().bytes`` bytes.
         void read_indices_native(unsigned long long start, unsigned long long count, void* destination) const;
 
-        /// Both of the above in one guarded section instead of two: with an
-        /// outer lock, each section costs two round trips through the host's
-        /// interpreter lock.
-        void read_chunk_native(unsigned long long start, unsigned long long count, void* data_destination,
-                               void* indices_destination) const;
-
         /// The read of one block (block_decode.hpp), in one guarded section:
         /// ``indices[start, start + count)`` in ``indices_type()`` and the
         /// same range of ``data``, in ``data_type()`` or, with
         /// ``data_as_double``, converted by HDF5 to double. A null
-        /// destination leaves that dataset out. No HDF5 call for ``count == 0``. Uses no OpenMP, so it
+        /// destination leaves that dataset out. One section instead of two matters
+        /// with an outer lock: each costs two round trips through the host's
+        /// interpreter lock. No HDF5 call for ``count == 0``. Uses no OpenMP, so it
         /// can run on a thread of its own.
         void read_block(unsigned long long start, unsigned long long count, void* indices_destination,
                         void* data_destination, bool data_as_double) const;
 
     private:
-        template <typename T>
-        static hid_t memory_type_of() {
-            if constexpr (std::is_same_v<T, std::int32_t>) {
-                return H5T_NATIVE_INT32;
-            } else if constexpr (std::is_same_v<T, std::uint32_t>) {
-                return H5T_NATIVE_UINT32;
-            } else if constexpr (std::is_same_v<T, std::int64_t>) {
-                return H5T_NATIVE_INT64;
-            } else {
-                static_assert(std::is_same_v<T, std::uint64_t>, "unsupported index type");
-                return H5T_NATIVE_UINT64;
-            }
-        }
-
         // Declared in the order they are opened; the destructor closes them
         // in reverse, in one guarded section.
         File file_;
@@ -188,7 +147,6 @@ namespace actionet::detail::h5 {
         NumericType data_type_;
         NumericType indices_type_;
         std::size_t data_item_size_ = 0;
-        std::size_t indices_item_size_ = 0;
         H5D_layout_t data_layout_ = H5D_LAYOUT_ERROR;
         hsize_t data_io_block_elements_ = 1;
     };
@@ -214,41 +172,15 @@ namespace actionet::detail::h5 {
         std::uint64_t rows() const { return info_.rows; }
         std::uint64_t cols() const { return info_.cols; }
 
-        /// Element type and width in memory for the native-width reads.
-        NumericType value_type() const { return value_type_; }
-        /// Chunk shape (rows, columns) of a chunked dataset; empty otherwise.
-        const std::vector<std::uint64_t>& chunk_shape() const { return chunk_shape_; }
-
         /// Rows ``[row_start, row_start + row_count)`` as double in row-major
         /// order: ``destination`` has room for ``row_count * cols()`` values.
         void read_rows_double(std::uint64_t row_start, std::uint64_t row_count, double* destination) const;
 
-        /// The same rows in ``value_type()``: ``destination`` has room for
-        /// ``row_count * cols() * value_type().bytes`` bytes.
-        void read_rows_native(std::uint64_t row_start, std::uint64_t row_count, void* destination) const;
-
-        /// The ``columns`` (strictly increasing) of the same rows as double,
-        /// in row-major order: ``destination`` has room for
-        /// ``row_count * columns.size()`` values. Only these columns are
-        /// selected in the file.
-        void read_columns_double(std::uint64_t row_start, std::uint64_t row_count,
-                                 const std::vector<std::uint64_t>& columns, double* destination) const;
-
-        /// The same selection in ``value_type()``.
-        void read_columns_native(std::uint64_t row_start, std::uint64_t row_count,
-                                 const std::vector<std::uint64_t>& columns, void* destination) const;
-
     private:
-        void read_columns_(std::uint64_t row_start, std::uint64_t row_count,
-                           const std::vector<std::uint64_t>& columns, hid_t memory_type, void* destination) const;
-
         File file_;
         Dataset dataset_;
-        Type native_;
 
         actionet::h5ad::MatrixInfo info_;
-        NumericType value_type_;
-        std::vector<std::uint64_t> chunk_shape_;
     };
 
 } // namespace actionet::detail::h5

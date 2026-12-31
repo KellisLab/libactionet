@@ -13,6 +13,8 @@
 // Private header of the library (see tests/CMakeLists.txt).
 #include "chunk_reader.hpp"
 
+#include "h5_fixtures.hpp"
+
 #include <hdf5.h>
 
 #include <algorithm>
@@ -33,12 +35,6 @@ namespace {
 
 using actionet::h5::H5Guard;
 
-void require(bool condition, const std::string& message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
 // ---- fixture ----------------------------------------------------------
 
 constexpr std::size_t kRows = 6;
@@ -57,15 +53,9 @@ const std::vector<float>& fixture_dense() {
     return values;
 }
 
-struct Compressed {
-    std::vector<float> data;
-    std::vector<long long> indices;
-    std::vector<long long> indptr;
-};
-
-Compressed compress(bool csr) {
+Compressed<float> compress(bool csr) {
     const auto& dense = fixture_dense();
-    Compressed out;
+    Compressed<float> out;
     const std::size_t major = csr ? kRows : kCols;
     const std::size_t minor = csr ? kCols : kRows;
     out.indptr.push_back(0);
@@ -82,70 +72,12 @@ Compressed compress(bool csr) {
     return out;
 }
 
-void write_string_attr(hid_t object, const char* name, const char* value) {
-    const hid_t type = H5Tcopy(H5T_C_S1);
-    H5Tset_size(type, H5T_VARIABLE);
-    H5Tset_cset(type, H5T_CSET_UTF8);
-    const hid_t space = H5Screate(H5S_SCALAR);
-    const hid_t attr = H5Acreate2(object, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
-    require(attr >= 0 && H5Awrite(attr, type, &value) >= 0, "failed to write a string attribute");
-    H5Aclose(attr);
-    H5Sclose(space);
-    H5Tclose(type);
-}
-
-void write_1d(hid_t parent, const char* name, hid_t file_type, hid_t memory_type, const void* values,
-              std::size_t count, hsize_t chunk) {
-    const hsize_t dims[1] = {count};
-    const hid_t space = H5Screate_simple(1, dims, nullptr);
-    hid_t dcpl = H5P_DEFAULT;
-    if (chunk > 0 && count > 0) {
-        dcpl = H5Pcreate(H5P_DATASET_CREATE);
-        const hsize_t chunks[1] = {chunk};
-        H5Pset_chunk(dcpl, 1, chunks);
-    }
-    const hid_t dataset = H5Dcreate2(parent, name, file_type, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
-    require(dataset >= 0, std::string("failed to create dataset ") + name);
-    if (count > 0) {
-        require(H5Dwrite(dataset, memory_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, values) >= 0,
-                std::string("failed to write dataset ") + name);
-    }
-    H5Dclose(dataset);
-    if (dcpl != H5P_DEFAULT) {
-        H5Pclose(dcpl);
-    }
-    H5Sclose(space);
-}
-
-struct SparseLayout {
-    hid_t data_type = H5T_IEEE_F32LE;
-    hid_t indices_type = H5T_STD_I32LE;
-    hid_t indptr_type = H5T_STD_I64LE;
-    hsize_t chunk = 4;                        // 0: contiguous
-    const char* encoding = nullptr;           // default: by orientation
-    bool with_indices = true;
-};
-
-void write_sparse(hid_t file, const char* path, bool csr, const Compressed& m, const SparseLayout& layout = {}) {
-    const hid_t group = H5Gcreate2(file, path, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-    require(group >= 0, std::string("failed to create group ") + path);
-    write_string_attr(group, "encoding-type", layout.encoding != nullptr ? layout.encoding
-                                                  : (csr ? "csr_matrix" : "csc_matrix"));
-    write_string_attr(group, "encoding-version", "0.1.0");
-    const long long shape[2] = {static_cast<long long>(kRows), static_cast<long long>(kCols)};
-    const hsize_t shape_dims[1] = {2};
-    const hid_t shape_space = H5Screate_simple(1, shape_dims, nullptr);
-    const hid_t shape_attr = H5Acreate2(group, "shape", H5T_STD_I64LE, shape_space, H5P_DEFAULT, H5P_DEFAULT);
-    H5Awrite(shape_attr, H5T_NATIVE_LLONG, shape);
-    H5Aclose(shape_attr);
-    H5Sclose(shape_space);
-    write_1d(group, "data", layout.data_type, H5T_NATIVE_FLOAT, m.data.data(), m.data.size(), layout.chunk);
-    if (layout.with_indices) {
-        write_1d(group, "indices", layout.indices_type, H5T_NATIVE_LLONG, m.indices.data(), m.indices.size(),
-                 layout.chunk);
-    }
-    write_1d(group, "indptr", layout.indptr_type, H5T_NATIVE_LLONG, m.indptr.data(), m.indptr.size(), 0);
-    H5Gclose(group);
+// float32 values in chunks of 4 entries, unless a matrix says otherwise.
+SparseLayout chunked_floats() {
+    SparseLayout layout;
+    layout.data_type = H5T_IEEE_F32LE;
+    layout.chunk = 4;
+    return layout;
 }
 
 void write_dense(hid_t file, const char* path, hid_t file_type, bool chunked) {
@@ -173,32 +105,32 @@ void write_dense(hid_t file, const char* path, hid_t file_type, bool chunked) {
 void write_fixture(const std::string& path) {
     const hid_t file = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     require(file >= 0, "failed to create the fixture file");
-    const Compressed csr = compress(true);
-    const Compressed csc = compress(false);
-    write_sparse(file, "/csr", true, csr);
-    SparseLayout wide;
+    const Compressed<float> csr = compress(true);
+    const Compressed<float> csc = compress(false);
+    write_sparse(file, "/csr", true, kRows, kCols, csr, chunked_floats());
+    SparseLayout wide = chunked_floats();
     wide.data_type = H5T_IEEE_F64LE;
     wide.indices_type = H5T_STD_U64LE;
     wide.chunk = 0;
-    write_sparse(file, "/csc", false, csc, wide);
-    SparseLayout narrow;
+    write_sparse(file, "/csc", false, kRows, kCols, csc, wide);
+    SparseLayout narrow = chunked_floats();
     narrow.data_type = H5T_STD_I16LE;
     narrow.indices_type = H5T_STD_U16LE;
-    write_sparse(file, "/csr_int16", true, csr, narrow);
-    SparseLayout no_indices;
+    write_sparse(file, "/csr_int16", true, kRows, kCols, csr, narrow);
+    SparseLayout no_indices = chunked_floats();
     no_indices.with_indices = false;
-    write_sparse(file, "/missing_indices", true, csr, no_indices);
-    SparseLayout coo;
+    write_sparse(file, "/missing_indices", true, kRows, kCols, csr, no_indices);
+    SparseLayout coo = chunked_floats();
     coo.encoding = "coo_matrix";
-    write_sparse(file, "/wrong_encoding", true, csr, coo);
-    Compressed negative = csr;
+    write_sparse(file, "/wrong_encoding", true, kRows, kCols, csr, coo);
+    Compressed<float> negative = csr;
     negative.indices[3] = -1;
-    SparseLayout signed64;
+    SparseLayout signed64 = chunked_floats();
     signed64.indices_type = H5T_STD_I64LE;
-    write_sparse(file, "/negative_index", true, negative, signed64);
-    Compressed large = csr;
+    write_sparse(file, "/negative_index", true, kRows, kCols, negative, signed64);
+    Compressed<float> large = csr;
     large.indices[3] = static_cast<long long>(kCols);
-    write_sparse(file, "/large_index", true, large);
+    write_sparse(file, "/large_index", true, kRows, kCols, large, chunked_floats());
     write_dense(file, "/dense", H5T_IEEE_F32LE, true);
     write_dense(file, "/dense_f64", H5T_IEEE_F64LE, false);
     write_dense(file, "/dense_i32", H5T_STD_I32LE, false);
@@ -442,8 +374,8 @@ void check_readers(const std::string& path) {
     using actionet::detail::h5::NumericType;
     using actionet::detail::h5::SparseChunkReader;
 
-    const Compressed csr = compress(true);
-    const Compressed csc = compress(false);
+    const Compressed<float> csr = compress(true);
+    const Compressed<float> csc = compress(false);
     const std::size_t nnz = csr.data.size();
 
     {
@@ -454,14 +386,15 @@ void check_readers(const std::string& path) {
         require(reader->data_type().kind == NumericType::Kind::Float && reader->data_type().bytes == 4,
                 "csr reader: data is not reported as float32");
         require(reader->indices_type().kind == NumericType::Kind::Integer && reader->indices_type().bytes == 4 &&
-                    reader->indices_type().is_signed && reader->indices_are_signed(),
+                    reader->indices_type().is_signed,
                 "csr reader: indices are not reported as int32");
-        require(reader->data_item_size() == 4 && reader->indices_item_size() == 4, "csr reader: stored widths");
+        require(reader->data_item_size() == 4, "csr reader: stored width of data");
         require(reader->data_layout() == H5D_CHUNKED && reader->data_io_block_elements() == 4,
                 "csr reader: layout of data");
-        require(reader->indptr().size() == kRows + 1, "csr reader: indptr length");
+        const std::vector<std::uint64_t> indptr = reader->take_indptr();
+        require(indptr.size() == kRows + 1, "csr reader: indptr length");
         for (std::size_t i = 0; i <= kRows; ++i) {
-            require(reader->indptr()[i] == static_cast<std::uint64_t>(csr.indptr[i]), "csr reader: indptr values");
+            require(indptr[i] == static_cast<std::uint64_t>(csr.indptr[i]), "csr reader: indptr values");
         }
 
         // Native width, into the caller's buffers, for every range.
@@ -484,12 +417,12 @@ void check_readers(const std::string& path) {
             std::vector<float> data(nnz, 0.0f);
             std::vector<std::int32_t> indices(nnz, 0);
             const auto before = actionet::h5::guard_counters().guarded_sections;
-            reader->read_chunk_native(1, nnz - 1, data.data(), indices.data());
+            reader->read_block(1, nnz - 1, indices.data(), data.data(), false);
             require(actionet::h5::guard_counters().guarded_sections == before + 1,
-                    "read_chunk_native is not one guarded section");
+                    "read_block is not one guarded section");
             for (std::size_t i = 0; i + 1 < nnz; ++i) {
                 require(data[i] == csr.data[1 + i] && indices[i] == csr.indices[1 + i],
-                        "csr reader: read_chunk_native differs from the file");
+                        "csr reader: read_block differs from the file");
             }
             reader->read_data_native(1, nnz - 1, data.data());
             reader->read_indices_native(1, nnz - 1, indices.data());
@@ -497,27 +430,17 @@ void check_readers(const std::string& path) {
                     "a native read is not one guarded section");
         }
 
-        // Converting reads: what the operators use.
-        std::vector<double> as_double;
-        reader->read_data_double(2, 5, as_double);
-        const auto as_u64 = reader->read_indices(2, 5);
-        const auto as_i32 = reader->read_indices_as<std::int32_t>(2, 5, "test");
-        const auto as_u64_raw = reader->read_indices_as<std::uint64_t>(2, 5, "test");
-        require(as_double.size() == 5 && as_u64.size() == 5 && as_i32.size() == 5 && as_u64_raw.size() == 5,
-                "csr reader: converting reads have the wrong length");
+        // data converted to double, and one of the two arrays left out.
+        std::vector<double> as_double(5, 0.0);
+        reader->read_block(2, 5, nullptr, as_double.data(), true);
         for (std::size_t i = 0; i < 5; ++i) {
-            require(as_double[i] == static_cast<double>(csr.data[2 + i]), "csr reader: read_data_double");
-            require(as_u64[i] == static_cast<std::uint64_t>(csr.indices[2 + i]) &&
-                        as_i32[i] == csr.indices[2 + i] && as_u64_raw[i] == as_u64[i],
-                    "csr reader: converted indices");
+            require(as_double[i] == static_cast<double>(csr.data[2 + i]), "csr reader: data as double");
         }
         std::vector<double> points;
         reader->read_data_points_double({0, 4, 8}, points);
         require(points.size() == 3 && points[0] == csr.data[0] && points[1] == csr.data[4] &&
                     points[2] == csr.data[8],
                 "csr reader: point read");
-        reader->read_data_double(3, 0, as_double);
-        require(as_double.empty() && reader->read_indices(3, 0).empty(), "csr reader: empty reads");
     }
 
     {
@@ -540,7 +463,7 @@ void check_readers(const std::string& path) {
                     "csc reader: native read differs from the file");
         }
         auto taken = reader->take_indptr();
-        require(taken.size() == kCols + 1 && reader->indptr().empty(), "csc reader: take_indptr");
+        require(taken.size() == kCols + 1 && reader->take_indptr().empty(), "csc reader: take_indptr");
     }
 
     {
@@ -563,8 +486,6 @@ void check_readers(const std::string& path) {
     // Errors of bad stored indices are those of before the readers were shared.
     {
         const auto reader = SparseChunkReader::open(path, "/negative_index", "test");
-        expect_throw("negative index, converting read", "Sparse indices contain a negative value",
-                     [&] { reader->read_indices(0, nnz); });
         std::vector<std::int64_t> raw(nnz);
         reader->read_indices_native(0, nnz, raw.data());
         require(raw[3] == -1, "a native read changed a stored index");
@@ -614,74 +535,21 @@ void check_readers(const std::string& path) {
         std::filesystem::remove(destination);
     }
 
-    // Dense: row slabs and selected columns.
+    // Dense: row slabs.
     const auto& dense = fixture_dense();
     {
         const auto reader = DenseSlabReader::open(path, "/dense", "test");
         require(reader->rows() == kRows && reader->cols() == kCols, "dense reader: shape");
-        require(reader->value_type().kind == NumericType::Kind::Float && reader->value_type().bytes == 4,
-                "dense reader: value type");
-        require(reader->chunk_shape() == std::vector<std::uint64_t>({2, 3}), "dense reader: chunk shape");
         for (std::size_t start = 0; start <= kRows; ++start) {
             for (std::size_t count = 0; start + count <= kRows; ++count) {
                 std::vector<double> as_double(count * kCols + 1, -7.0);
-                std::vector<float> native(count * kCols + 1, -7.0f);
                 reader->read_rows_double(start, count, as_double.data());
-                reader->read_rows_native(start, count, native.data());
-                require(as_double[count * kCols] == -7.0 && native[count * kCols] == -7.0f,
-                        "a dense read wrote past its range");
+                require(as_double[count * kCols] == -7.0, "a dense read wrote past its range");
                 for (std::size_t i = 0; i < count * kCols; ++i) {
-                    require(native[i] == dense[start * kCols + i] &&
-                                as_double[i] == static_cast<double>(dense[start * kCols + i]),
+                    require(as_double[i] == static_cast<double>(dense[start * kCols + i]),
                             "dense reader: row slab differs from the file");
                 }
             }
-        }
-        const std::vector<std::vector<std::uint64_t>> selections = {{0}, {4}, {1, 2}, {0, 2, 4}, {0, 1, 3, 4},
-                                                                     {0, 1, 2, 3, 4}, {}};
-        for (const auto& columns : selections) {
-            for (std::size_t start = 0; start < kRows; start += 2) {
-                const std::size_t count = std::min<std::size_t>(3, kRows - start);
-                std::vector<double> as_double(count * columns.size() + 1, -7.0);
-                std::vector<float> native(count * columns.size() + 1, -7.0f);
-                reader->read_columns_double(start, count, columns, as_double.data());
-                reader->read_columns_native(start, count, columns, native.data());
-                require(as_double[count * columns.size()] == -7.0, "a column read wrote past its range");
-                for (std::size_t r = 0; r < count; ++r) {
-                    for (std::size_t j = 0; j < columns.size(); ++j) {
-                        const float expected = dense[(start + r) * kCols + columns[j]];
-                        require(native[r * columns.size() + j] == expected &&
-                                    as_double[r * columns.size() + j] == static_cast<double>(expected),
-                                "dense reader: selected columns differ from the file");
-                    }
-                }
-            }
-        }
-        std::vector<double> sink(64);
-        bool rejected = false;
-        try {
-            reader->read_columns_double(0, 2, {2, 1}, sink.data());
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        require(rejected, "dense reader: unsorted columns were accepted");
-        rejected = false;
-        try {
-            reader->read_columns_double(0, 2, {1, kCols}, sink.data());
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        require(rejected, "dense reader: a column outside the matrix was accepted");
-    }
-    {
-        const auto reader = DenseSlabReader::open(path, "/dense_i32", "test");
-        require(reader->value_type().kind == NumericType::Kind::Integer && reader->value_type().bytes == 4 &&
-                    reader->value_type().is_signed && reader->chunk_shape().empty(),
-                "dense int32 reader: value type or layout");
-        std::vector<std::int32_t> native(kRows * kCols);
-        reader->read_rows_native(0, kRows, native.data());
-        for (std::size_t i = 0; i < native.size(); ++i) {
-            require(native[i] == static_cast<std::int32_t>(dense[i]), "dense int32 reader: values");
         }
     }
     expect_throw("sparse reader on a dense matrix", "BackedSparseMatrixOperator requires a sparse H5AD matrix",

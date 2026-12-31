@@ -97,7 +97,22 @@ Tests:
 - `action_post`: pruning and merging on degenerate archetypes, empty results, and both `collectArchetypes` overloads.
 - `active_set`: the active-set solvers and simplex regression with reused workspaces.
 - `graph_diagonal_fill`: diagonal handling in `normalizeGraph` and `runLPA` on graphs with isolated nodes.
-- `h5ad_matrix_io` (only with `LIBACTIONET_ENABLE_HDF5=ON`): h5ad matrix I/O and backed operators, including reads of a file that another handle already holds open.
+- `hnsw_insert`: parallel insertion into the vendored hnswlib index.
+- `jsd_distance`: every SIMD version of the Jensen-Shannon distance against the formula in double precision.
+- `neighbor_graph`: assembly of the network from neighbor lists, bitwise against a serial reference.
+- `parallel_safe`: exceptions and cancellation in OpenMP loops.
+- `views`: zero-copy views and conversions of dense and sparse buffers.
+- `decomp_utils`: portable sketch RNG, orthonormalization, sign orientation, the Halko driver, and side products on a solve (`SideProductOperator`).
+- `sparse_kernels`, `dense_kernels`: the shared product kernels against Armadillo, block by block and for every thread count.
+- `block_planner`: how a backed sparse matrix is split into blocks.
+
+Only with `LIBACTIONET_ENABLE_HDF5=ON`:
+- `h5ad_matrix_io`: h5ad matrix I/O and backed operators, including reads of a file that another handle already holds open.
+- `backed_h5_layer`: guarded HDF5 sections and the outer lock, the private readers, one file open per operator, and the block visitor.
+- `block_decode`: decode of one block: stored types, transforms, non-canonical rows and invalid indices.
+- `read_ahead`: the thread that reads the next block of a pass.
+- `backed_resident`: blocks kept in memory, the fused normal product, and read-ahead by the operator.
+- `persist_blocks`: the writers of persisted matrices, and failed writes (the failures are simulated on Linux only).
 
 ## R Package Build Notes
 - The R wrapper's `configure` script passes R's `SHLIB_OPENMP_*` into `LIBACTIONET_OPENMP_*`. If R reports no OpenMP flags, standard OpenMP detection is attempted; the build will fail if no OpenMP runtime is found.

@@ -10,6 +10,8 @@
 #include "decomposition/svd_main.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -23,18 +25,6 @@
 #include <vector>
 
 namespace {
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (!ok) {
-        ++g_tests_failed;
-    }
-    std::fprintf(stderr, "  %s  %s%s\n", ok ? "PASS" : "FAIL", name.c_str(),
-                 ok || details.empty() ? "" : ("  [" + details + "]").c_str());
-}
 
 void check_small(double value, double tol, const std::string& name) {
     char buf[96];
@@ -60,16 +50,6 @@ double max_abs(const arma::mat& X) {
 
 double fro_norm(const arma::mat& X) {
     return X.is_empty() ? 0.0 : arma::norm(X, "fro");
-}
-
-bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
-    return arma::size(a) == arma::size(b) &&
-           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
-}
-
-bool bitwise_equal_vec(const arma::vec& a, const arma::vec& b) {
-    return a.n_elem == b.n_elem &&
-           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
 }
 
 // Construct a matrix A (m x n) with exact prescribed singular values `spec`.
@@ -399,9 +379,9 @@ void test_shapes_and_lapack_parity() {
         const actionet::SparseMatrixOperator op_csr(S_csr.view);
         const actionet::SVDResult r_csc = actionet::svdLanczos(op_csc, k, 1000, 0, false);
         const actionet::SVDResult r_csr = actionet::svdLanczos(op_csr, k, 1000, 0, false);
-        report(bitwise_equal(r_csc.U, r_csr.U) &&
-                   bitwise_equal(r_csc.V, r_csr.V) &&
-                   bitwise_equal_vec(r_csc.sigma, r_csr.sigma) &&
+        report(bitwise(r_csc.U, r_csr.U) &&
+                   bitwise(r_csc.V, r_csr.V) &&
+                   bitwise(r_csc.sigma, r_csr.sigma) &&
                    r_csc.diagnostics.n_restarts == r_csr.diagnostics.n_restarts &&
                    r_csc.diagnostics.n_matvec == r_csr.diagnostics.n_matvec,
                label + ": CSR vs CSC bitwise identical");
@@ -723,17 +703,17 @@ void test_bitwise_thread_determinism() {
             const actionet::SVDResult res_sp = actionet::svdLanczos(op_t, opt);
             const actionet::SVDResult res_rf = actionet::svdLanczos(rf_t, opt);
 
-            report(bitwise_equal(ref_sp.U, res_sp.U) &&
-                       bitwise_equal(ref_sp.V, res_sp.V) &&
-                       bitwise_equal_vec(ref_sp.sigma, res_sp.sigma) &&
+            report(bitwise(ref_sp.U, res_sp.U) &&
+                       bitwise(ref_sp.V, res_sp.V) &&
+                       bitwise(ref_sp.sigma, res_sp.sigma) &&
                        ref_sp.diagnostics.converged == res_sp.diagnostics.converged &&
                        ref_sp.diagnostics.n_restarts == res_sp.diagnostics.n_restarts &&
                        ref_sp.diagnostics.n_matvec == res_sp.diagnostics.n_matvec,
                    "sparse " + label + ": 1t == " + std::to_string(nt) + "t bitwise identical");
 
-            report(bitwise_equal(ref_rf.U, res_rf.U) &&
-                       bitwise_equal(ref_rf.V, res_rf.V) &&
-                       bitwise_equal_vec(ref_rf.sigma, res_rf.sigma) &&
+            report(bitwise(ref_rf.U, res_rf.U) &&
+                       bitwise(ref_rf.V, res_rf.V) &&
+                       bitwise(ref_rf.sigma, res_rf.sigma) &&
                        ref_rf.diagnostics.converged == res_rf.diagnostics.converged &&
                        ref_rf.diagnostics.n_restarts == res_rf.diagnostics.n_restarts &&
                        ref_rf.diagnostics.n_matvec == res_rf.diagnostics.n_matvec,
@@ -748,8 +728,8 @@ void test_seeds_and_reproducibility() {
     const actionet::SVDResult r0b = actionet::svdLanczos(S, 10, 1000, 0, false);
     const actionet::SVDResult r1  = actionet::svdLanczos(S, 10, 1000, 1, false);
 
-    report(bitwise_equal(r0a.U, r0b.U) && bitwise_equal(r0a.V, r0b.V) &&
-               bitwise_equal_vec(r0a.sigma, r0b.sigma),
+    report(bitwise(r0a.U, r0b.U) && bitwise(r0a.V, r0b.V) &&
+               bitwise(r0a.sigma, r0b.sigma),
            "same seed reproduces bitwise identical result");
     check_small(max_abs(r0a.sigma - r1.sigma) / r0a.sigma(0), 1e-10,
                 "seed 0 and seed 1 converge to identical singular values");
@@ -762,7 +742,7 @@ double subspace_error(const arma::mat& U, const arma::mat& U_ref) {
 }
 
 bool same_svd(const actionet::SVDResult& a, const actionet::SVDResult& b) {
-    return bitwise_equal(a.U, b.U) && bitwise_equal(a.V, b.V) && bitwise_equal_vec(a.sigma, b.sigma) &&
+    return bitwise(a.U, b.U) && bitwise(a.V, b.V) && bitwise(a.sigma, b.sigma) &&
            a.diagnostics.n_restarts == b.diagnostics.n_restarts && a.diagnostics.n_matvec == b.diagnostics.n_matvec;
 }
 

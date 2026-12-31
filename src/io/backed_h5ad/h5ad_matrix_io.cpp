@@ -31,6 +31,10 @@
 // - fsync and the pacing of the writeback run outside (flush_and_fsync_file,
 //   WritebackPacer).
 //
+// H5T_NATIVE_* arguments are macros that call H5open before the guard of the
+// function they are passed to.  That is harmless: HDF5 is initialized by then,
+// since every file is opened in a guarded section, and H5open only checks that.
+//
 // Threads: the value loops of the transforms run on the team of the process
 // (for_value_blocks).  Everything else runs on the calling thread.
 //
@@ -103,6 +107,12 @@ std::string read_string_attr(hid_t object, const char* name) {
     check_h5(static_cast<bool>(attr), "Failed to open HDF5 string attribute");
     H5Type type(H5Aget_type(attr.get()));
     check_h5(static_cast<bool>(type), "Failed to inspect HDF5 string attribute");
+    // The reads below have room for one value.
+    H5Space space(H5Aget_space(attr.get()));
+    check_h5(static_cast<bool>(space), "Failed to inspect HDF5 string attribute");
+    if (H5Sget_simple_extent_npoints(space.get()) != 1) {
+        throw std::runtime_error(std::string("Attribute '") + name + "' must hold one string");
+    }
 
     if (H5Tget_class(type.get()) != H5T_STRING) {
         throw std::runtime_error(std::string("Attribute '") + name + "' is not a string");
@@ -1009,10 +1019,11 @@ void reopen_for_chunk_reads(const OpenMatrix& source, const char* name, H5Datase
 // fits.  A larger chunk that is filtered gets a batch of its own if it fits
 // `max_bytes`: every batch that touches a part of it would decompress and
 // compress all of it.
-std::uint64_t transform_batch(hid_t dataset, std::size_t max_bytes, std::size_t bytes_per_element) {
+std::uint64_t transform_batch(hid_t dataset, std::size_t max_bytes, std::size_t bytes_per_element,
+                              std::uint64_t max_elements = std::numeric_limits<std::uint64_t>::max()) {
     const std::size_t width = std::max<std::size_t>(1, bytes_per_element);
-    const std::uint64_t batch =
-        std::max<std::uint64_t>(1, std::min(kTransformBatchBytes, max_bytes) / width);
+    const std::uint64_t batch = std::min(
+        max_elements, std::max<std::uint64_t>(1, std::min(kTransformBatchBytes, max_bytes) / width));
     const DatasetLayout layout = inspect_layout(dataset);
     if (!layout.chunked || layout.chunks[0] == 0) {
         return batch;
@@ -1021,7 +1032,24 @@ std::uint64_t transform_batch(hid_t dataset, std::size_t max_bytes, std::size_t 
     if (chunk <= batch) {
         return batch - batch % chunk;
     }
-    return layout.filtered && chunk <= max_bytes / width ? chunk : batch;
+    return layout.filtered && chunk <= std::min<std::uint64_t>(max_bytes / width, max_elements) ? chunk : batch;
+}
+
+// The end of every writer, with all written datasets still open: hands what HDF5
+// holds to the system and that to the disk, while the transfer owns the file. A
+// write that failed is thrown here. The caller still syncs the closed file
+// before it publishes it.
+void finish_destination(hid_t destination_file, actionet::h5ad::TransferStats& stats) {
+    const auto flush_started = Clock::now();
+    {
+        const H5Guard guard;
+        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
+                 "Failed to flush destination HDF5 file");
+    }
+    stats.flush_seconds = elapsed_seconds(flush_started);
+    const auto fsync_started = Clock::now();
+    flush_and_fsync_file(destination_file, false);
+    stats.destination_fsync_seconds += elapsed_seconds(fsync_started);
 }
 
 // The memory type for stored indices that needs no conversion for int32, and
@@ -1159,7 +1187,7 @@ actionet::h5ad::TransferStats transfer_compressed(
         ? static_cast<std::uint64_t>(minor_selection.size())
         : static_cast<std::uint64_t>(major_selection.size());
 
-    const auto indptr = read_integer_1d(source.indptr.get());
+    const auto& indptr = source.indptr_values;  // read by open_matrix
     const std::size_t bytes_per_source_element =
         source.info.data_item_size + source.info.indices_item_size;
     const std::size_t bytes_per_source_buffer_element =
@@ -1610,7 +1638,7 @@ actionet::h5ad::TransferStats transfer_compressed(
         static_cast<hsize_t>(signed_indptr.size())};
     H5Dataset destination_indptr;
     {
-        // Create and write the pointers, and flush: one guarded section.
+        // Create and write the pointers: one guarded section.
         const H5Guard guard;
         H5Space indptr_space(H5Screate_simple(1, indptr_dims, nullptr));
         H5Property indptr_dcpl = dataset_dcpl(
@@ -1630,19 +1658,8 @@ actionet::h5ad::TransferStats transfer_compressed(
             ++stats.hdf5_write_calls;
         }
         stats.destination_write_seconds += elapsed_seconds(indptr_write_started);
-
-        const auto flush_started = Clock::now();
-        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-                 "Failed to flush destination HDF5 file");
-        stats.flush_seconds = elapsed_seconds(flush_started);
     }
-    // Drain any remaining dirty output pages to disk now, while the transfer
-    // still owns the file, instead of deferring the whole tail to the Python
-    // commit fsync. Final durability is still enforced by the caller before
-    // atomic publication; a write that fails here is thrown here.
-    const auto final_fsync_started = Clock::now();
-    flush_and_fsync_file(destination_file, false);
-    stats.destination_fsync_seconds += elapsed_seconds(final_fsync_started);
+    finish_destination(destination_file, stats);
     stats.destination_bytes_written =
         checked_bytes(written_nnz, source.info.data_item_size) +
         checked_bytes(written_nnz,
@@ -2066,16 +2083,7 @@ actionet::h5ad::TransferStats transfer_dense(
         }
     }
 
-    const auto flush_started = Clock::now();
-    {
-        const H5Guard guard;
-        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-                 "Failed to flush dense destination HDF5 matrix");
-    }
-    stats.flush_seconds = elapsed_seconds(flush_started);
-    const auto dense_final_fsync_started = Clock::now();
-    flush_and_fsync_file(destination_file, false);
-    stats.destination_fsync_seconds += elapsed_seconds(dense_final_fsync_started);
+    finish_destination(destination_file, stats);
     const std::uint64_t output_elements = checked_product(
         static_cast<hsize_t>(rows.size()),
         static_cast<hsize_t>(cols.size()),
@@ -2175,8 +2183,8 @@ actionet::h5ad::TransferStats transform_dense(
     // A row takes its doubles and, for float32 output, the narrowed copy.
     const std::size_t bytes_per_row = static_cast<std::size_t>(checked_bytes(
         cols, sizeof(double) + (narrow ? sizeof(float) : 0)));
-    const std::uint64_t row_batch = std::min<std::uint64_t>(
-        transform_batch(destination.get(), options.transfer.max_buffer_bytes, bytes_per_row),
+    const std::uint64_t row_batch = transform_batch(
+        destination.get(), options.transfer.max_buffer_bytes, bytes_per_row,
         options.transfer.max_rows_per_batch);
     const actionet::ExecutionPolicy team;
     WritebackPacer writeback(destination_file);
@@ -2239,16 +2247,7 @@ actionet::h5ad::TransferStats transform_dense(
         stats.destination_fsync_seconds += elapsed_seconds(writeback_started);
     }
 
-    const auto flush_started = Clock::now();
-    {
-        const H5Guard guard;
-        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-                 "Failed to flush transformed dense H5AD matrix");
-    }
-    stats.flush_seconds = elapsed_seconds(flush_started);
-    const auto transform_dense_final_fsync = Clock::now();
-    flush_and_fsync_file(destination_file, false);
-    stats.destination_fsync_seconds += elapsed_seconds(transform_dense_final_fsync);
+    finish_destination(destination_file, stats);
     const std::size_t output_item_size =
         options.output_dtype == actionet::h5ad::TransformDType::Float32 ? 4 : 8;
     stats.destination_bytes_written = checked_bytes(
@@ -2285,7 +2284,7 @@ actionet::h5ad::TransferStats transform_compressed(
     const bool is_csr = source.info.encoding == MatrixEncoding::CSR;
     const std::uint64_t minor_size =
         is_csr ? source.info.cols : source.info.rows;
-    const auto indptr = read_integer_1d(source.indptr.get());
+    const auto& indptr = source.indptr_values;  // read by open_matrix
     bool hard_link_structure = options.destination_structure_path.has_value();
     std::string structure_path;
     if (hard_link_structure) {
@@ -2368,6 +2367,9 @@ actionet::h5ad::TransferStats transform_compressed(
     stats.selected_source_bytes =
         checked_bytes(source.info.nnz, source.info.data_item_size);
 
+    // Open until the flush at the end, like every dataset written here: closing a
+    // dataset writes its compressed chunks, and a failure of that would be lost.
+    H5Dataset destination_indices;
     if (hard_link_structure) {
         const std::string existing = structure_path + "/indices";
         const H5Guard guard;
@@ -2380,7 +2382,7 @@ actionet::h5ad::TransferStats transform_compressed(
         const bool indices_int32 =
             minor_size <= static_cast<std::uint64_t>(
                               std::numeric_limits<std::int32_t>::max());
-        H5Dataset destination_indices = create_1d_dataset(
+        destination_indices = create_1d_dataset(
             destination_group.get(), "indices",
             indices_int32 ? H5T_STD_I32LE : H5T_STD_I64LE,
             source.indices.get(), source.info.nnz, false,
@@ -2540,16 +2542,7 @@ actionet::h5ad::TransferStats transform_compressed(
         paced(checked_bytes(count, output_width));
     }
 
-    const auto flush_started = Clock::now();
-    {
-        const H5Guard guard;
-        check_h5(H5Fflush(destination_file, H5F_SCOPE_LOCAL) >= 0,
-                 "Failed to flush transformed sparse H5AD matrix");
-    }
-    stats.flush_seconds = elapsed_seconds(flush_started);
-    const auto transform_sparse_final_fsync = Clock::now();
-    flush_and_fsync_file(destination_file, false);
-    stats.destination_fsync_seconds += elapsed_seconds(transform_sparse_final_fsync);
+    finish_destination(destination_file, stats);
     const std::size_t output_item_size =
         options.output_dtype == actionet::h5ad::TransformDType::Float32 ? 4 : 8;
     stats.destination_bytes_written =
@@ -2573,8 +2566,9 @@ actionet::h5ad::TransferStats transform_compressed(
     stats.destination.indptr_item_size =
         source.info.nnz <= static_cast<std::uint64_t>(
                                std::numeric_limits<std::int32_t>::max()) ? 4 : 8;
-    H5Dataset destination_indices =
-        open_dataset(destination_group.get(), "indices");
+    if (!destination_indices) {
+        destination_indices = open_dataset(destination_group.get(), "indices");
+    }
     stats.destination.chunked = inspect_layout(destination_data.get()).chunked ||
                                 inspect_layout(destination_indices.get()).chunked ||
                                 inspect_layout(destination_indptr.get()).chunked;
@@ -2653,21 +2647,24 @@ TransferStats subset_matrix(const std::string& source_file_path,
 
     H5File destination_file =
         open_readwrite(destination_file_path, "subset_matrix");
+    TransferStats stats;
     if (source.info.encoding == MatrixEncoding::Dense) {
-        return transfer_dense(
+        stats = transfer_dense(
             source, destination_file.get(), destination_group_path,
             row_selection, column_selection, options);
-    }
-    if (source.info.encoding == MatrixEncoding::CSR) {
+    } else if (source.info.encoding == MatrixEncoding::CSR) {
         const auto rows = resolve_axis(row_selection, source.info.rows);
-        return transfer_compressed(
+        stats = transfer_compressed(
             source, destination_file.get(), destination_group_path,
             rows, column_selection, options);
+    } else {
+        const auto cols = resolve_axis(column_selection, source.info.cols);
+        stats = transfer_compressed(
+            source, destination_file.get(), destination_group_path,
+            cols, row_selection, options);
     }
-    const auto cols = resolve_axis(column_selection, source.info.cols);
-    return transfer_compressed(
-        source, destination_file.get(), destination_group_path,
-        cols, row_selection, options);
+    destination_file.close("Failed to close destination HDF5 file");
+    return stats;
 }
 
 TransferStats copy_matrix(const std::string& source_file_path,
@@ -2716,12 +2713,11 @@ TransferStats transform_matrix(
 
     H5File destination_file =
         open_readwrite(destination_file_path, "transform_matrix");
-    if (source.info.encoding == MatrixEncoding::Dense) {
-        return transform_dense(
-            source, destination_file.get(), destination_group_path, options);
-    }
-    return transform_compressed(
-        source, destination_file.get(), destination_group_path, options);
+    TransferStats stats = source.info.encoding == MatrixEncoding::Dense
+        ? transform_dense(source, destination_file.get(), destination_group_path, options)
+        : transform_compressed(source, destination_file.get(), destination_group_path, options);
+    destination_file.close("Failed to close destination HDF5 file");
+    return stats;
 }
 
 } // namespace actionet::h5ad

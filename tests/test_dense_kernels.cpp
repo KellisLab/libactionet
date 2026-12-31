@@ -12,6 +12,8 @@
 #include "kernels/dense_kernels.hpp"
 #include "utils_internal/utils_decomp.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -29,16 +31,6 @@ namespace {
 namespace kn = actionet::kernels;
 using kn::Engine;
 
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (!ok) ++g_tests_failed;
-    std::fprintf(stderr, "  %s  %s%s\n", ok ? "PASS" : "FAIL", name.c_str(),
-                 ok || details.empty() ? "" : ("  [" + details + "]").c_str());
-}
-
 std::string num(double x) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%.3e", x);
@@ -46,11 +38,6 @@ std::string num(double x) {
 }
 
 double max_abs(const arma::mat& X) { return X.is_empty() ? 0.0 : arma::abs(X).max(); }
-
-bool bitwise(const arma::mat& a, const arma::mat& b) {
-    return arma::size(a) == arma::size(b) &&
-           (a.is_empty() || std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0);
-}
 
 // 0: the default rule. Otherwise a team of n for every operation.
 actionet::ExecutionPolicy threads(int n) {

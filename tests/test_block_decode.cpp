@@ -14,6 +14,8 @@
 #include "core/parallel.hpp"
 #include "io/backed_h5ad/lazy_transform.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -39,22 +41,6 @@ using actionet::backed::BlockContent;
 using actionet::backed::DecodedBlock;
 namespace bd = actionet::backed::detail;
 using bd::RawType;
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name, const std::string& details = "") {
-    ++g_tests_run;
-    if (ok) {
-        std::fprintf(stderr, "  PASS  %s\n", name.c_str());
-    } else {
-        ++g_tests_failed;
-        std::fprintf(stderr, "  FAIL  %s\n", name.c_str());
-        if (!details.empty()) {
-            std::fprintf(stderr, "        %s\n", details.c_str());
-        }
-    }
-}
 
 std::string thrown_by(const std::function<void()>& call) {
     try {

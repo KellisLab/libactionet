@@ -8,6 +8,8 @@
 #include "utils_internal/utils_active_set.hpp"
 #include "utils_internal/utils_small_dense.hpp"
 
+#include "test_common.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -23,20 +25,6 @@ namespace policy = actionet::utils_internal::action_numeric_policy;
 
 constexpr double kLambda = policy::simplex_l2_regularization;
 constexpr double kEpsilon = policy::simplex_optimality_tolerance;
-
-int g_tests_run = 0;
-int g_tests_failed = 0;
-
-void report(bool ok, const std::string& name) {
-    ++g_tests_run;
-    if (!ok) ++g_tests_failed;
-    std::fprintf(stderr, "  %s  %s\n", ok ? "PASS" : "FAIL", name.c_str());
-}
-
-bool bitwise_equal(const arma::mat& a, const arma::mat& b) {
-    return a.n_rows == b.n_rows && a.n_cols == b.n_cols &&
-           std::memcmp(a.memptr(), b.memptr(), a.n_elem * sizeof(double)) == 0;
-}
 
 // Oversized for every problem below, with every value poisoned.
 ActiveSetWorkspace poisoned_workspace() {
@@ -85,9 +73,9 @@ void test_poisoned_workspace() {
             ActiveSetWorkspace poisoned = poisoned_workspace();
             for (ActiveSetWorkspace* ws : {&poisoned, &reused}) {
                 actionet::activeSet_arma(p.A, b.memptr(), kLambda, kEpsilon, *ws, x.memptr());
-                plain_ok &= bitwise_equal(x, actionet::activeSet_arma(p.A, b, kLambda, kEpsilon));
+                plain_ok &= bitwise(x, actionet::activeSet_arma(p.A, b, kLambda, kEpsilon));
                 actionet::activeSetS_arma(p.A, b.memptr(), G, kLambda, kEpsilon, *ws, x.memptr());
-                gram_ok &= bitwise_equal(x, actionet::activeSetS_arma(p.A, b, G, kLambda, kEpsilon));
+                gram_ok &= bitwise(x, actionet::activeSetS_arma(p.A, b, G, kLambda, kEpsilon));
             }
             max_active = std::max(max_active, static_cast<int>(arma::accu(x > 1e-6)));
         }
@@ -107,12 +95,12 @@ void test_regression_overloads() {
         ws.solvers.push_back(poisoned_workspace());
         for (int threads : {1, 4}) {
             const actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(threads);
-            report(bitwise_equal(actionet::runSimplexRegression(p.A, p.B, gram, pol), expected),
+            report(bitwise(actionet::runSimplexRegression(p.A, p.B, gram, pol), expected),
                    kind + ": policy overload, " + std::to_string(threads) + " threads");
             arma::mat X(15, 300, arma::fill::value(arma::datum::nan));
             const double* memory = X.memptr();
             actionet::runSimplexRegression(p.A, p.B, gram, pol, ws, X);
-            report(bitwise_equal(X, expected) && X.memptr() == memory,
+            report(bitwise(X, expected) && X.memptr() == memory,
                    kind + ": workspace overload writes in place, " + std::to_string(threads) + " threads");
         }
     }
@@ -138,7 +126,7 @@ void test_regression_blocks() {
             bool same = true;
             for (int threads : {1, 4, 8}) {
                 const actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(threads);
-                same &= bitwise_equal(actionet::runSimplexRegression(p.A, p.B, gram, pol), expected);
+                same &= bitwise(actionet::runSimplexRegression(p.A, p.B, gram, pol), expected);
 
                 // Inside a region, on one of its threads, with and without help from the others.
                 for (bool share : {false, true}) {
@@ -156,7 +144,7 @@ void test_regression_blocks() {
                         worker.finish(/*help=*/share);
                     }
                     guard.rethrow();
-                    same &= bitwise_equal(X, expected);
+                    same &= bitwise(X, expected);
                 }
             }
             report(same, std::to_string(shape[0]) + " x " + std::to_string(shape[1]) + ", " + std::to_string(shape[2]) +
@@ -178,7 +166,7 @@ void test_failure_leaves_workspace_usable() {
             threw = true;
         }
         actionet::runSimplexRegression(p.A, p.B, false, pol, ws, X);
-        report(threw && bitwise_equal(X, actionet::runSimplexRegression(p.A, p.B, false)),
+        report(threw && bitwise(X, actionet::runSimplexRegression(p.A, p.B, false)),
                "a full active set throws and the workspace stays usable, " + std::to_string(threads) + " threads");
     }
 }
@@ -203,7 +191,7 @@ void test_screen_does_not_change_results() {
             const arma::vec b = weight * start + (1 - weight) * end;
             actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, x.memptr(), &screen);
             actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, expected.memptr());
-            same &= bitwise_equal(x, expected);
+            same &= bitwise(x, expected);
         }
         const std::string counts = std::to_string(screen.n_scans) + " scans, " + std::to_string(screen.n_skipped) + " skipped";
         report(same, "p = " + std::to_string(p) + ": a screened solve equals an unscreened one");
@@ -215,7 +203,7 @@ void test_screen_does_not_change_results() {
             const arma::vec b = arma::randn(m);
             actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, x.memptr(), &screen);
             actionet::activeSet_arma(M, b.memptr(), kLambda, kEpsilon, ws, expected.memptr());
-            same &= bitwise_equal(x, expected);
+            same &= bitwise(x, expected);
         }
         report(same, "p = " + std::to_string(p) + ": the same for unrelated targets");
     }
@@ -230,7 +218,7 @@ void test_normalize_large_columns() {
     arma::mat expected = arma::clamp(M, 0.0, 1.0);
     expected = arma::normalise(expected, 1);
     actionet::utils_internal::small_dense::clamp_and_normalize_columns(M);
-    report(bitwise_equal(M, expected), "clamp_and_normalize_columns equals clamp and normalise");
+    report(bitwise(M, expected), "clamp_and_normalize_columns equals clamp and normalise");
 }
 
 } // anonymous namespace

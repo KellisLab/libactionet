@@ -38,6 +38,12 @@ For sparse-backed operators, the new controls are:
 - `n_threads` (`int`, default `0`; `0` = auto, `1` = serial)
 - `resident_budget_bytes` (`size_t`, default `0`): bytes of decoded blocks the
   operator may keep; see "Resident mode" below.
+- `fuse_normal` (`bool`, default `true`); see "Fused normal product and side
+  products" below.
+- `prefetch` (`bool`, default `true`); see "Prefetch" below.
+
+They are the last six parameters of the constructor and of
+`createBackedOperator`, in this order, so `prefetch` is the last one.
 
 Behavior:
 
@@ -137,9 +143,8 @@ outer range and its entry range in the file).
 A sparse operator can keep every block it decodes, so that only the first
 pass over the matrix reads the file.
 
-- `resident_budget_bytes` is the last parameter of the constructor and of
-  `createBackedOperator` (`_core.create_backed_operator(...,
-  resident_budget_bytes=0)`). The operator is *resident-capable* when the
+- `resident_budget_bytes` (`_core.create_backed_operator(...,
+  resident_budget_bytes=0)` in Python) is the budget. The operator is *resident-capable* when the
   decoded size of all planned blocks is at most the budget:
   `residentDecodedBytes() <= resident_budget_bytes`. `0` keeps nothing.
 - The library has no policy for the budget and does not look at the memory of
@@ -154,7 +159,7 @@ pass over the matrix reads the file.
 - `residentCapable()`, `residentBytes()` (bytes of the blocks kept now) and
   `residentDecodedBytes()` are the `resident_capable`, `resident_bytes` and
   `resident_decoded_bytes` properties in Python; `blockProfile()` and
-  `_core.backed_block_profile` report them with the number of kept blocks and
+  `_core._debug.backed_block_profile` report them with the number of kept blocks and
   of blocks that came from the store.
 
 What is kept, and when:
@@ -182,8 +187,9 @@ What is kept, and when:
   read through the streaming buffers, so the running pass sees every block
   once.
 - Column takes of a CSR file use the kept blocks. Where a block is not kept, the
-  sparse take of all rows (or of more than 4,096) reads it whole and keeps it;
-  the other takes read what they need from the file and keep nothing.
+  sparse take of all rows (or of more than 4,096) reads it whole and keeps it.
+  The other takes read what they need from the file. They keep a block only if
+  they had to decode it because a row is not canonical.
 - Requests that are not planned blocks (every column of a CSC take) read the
   file as without a store.
 - `close()` frees the store. A moved-from operator has none.
@@ -220,13 +226,12 @@ scanned there. A block with a scanned row that is not canonical is decoded, and
 the take is made from the decoded block. Rows that are not selected are not
 checked: a take does not report an invalid index in them.
 
-A CSC file is read column by column, each requested column once for sparse
-output.
+A CSC file is read column by column. A column that is requested more than once is
+read once, for dense and for sparse output.
 
 ## Prefetch
 
-`prefetch` (the last parameter of the constructor and of `createBackedOperator`;
-`_core.create_backed_operator(..., prefetch=...)`) is on by default
+`prefetch` (`_core.create_backed_operator(..., prefetch=...)` in Python) is on by default
 (`backed::kPrefetchDefault`). A pass over all blocks then reads block `i+1` on
 an I/O thread while the calling thread decodes and visits block `i`. Every
 result is bitwise that of `prefetch = false`.
@@ -248,9 +253,9 @@ result is bitwise that of `prefetch = false`.
 - **The team.** If the operator's team would take every CPU of the process,
   `execution_policy()` is one thread smaller, for all regions of the operator
   and of a solve on it. Such a pass reads ahead only while its own work is at
-  least `backed::kPrefetchMinWorkShare` (15%) of its read time. With fewer than
-  `backed::kPrefetchMinFullTeam` (6) threads, or with a resident store, a full
-  team keeps its size and does not read ahead.
+  least `backed::kPrefetchMinWorkShare` (15%) of its read time. If the threads or
+  the CPUs are fewer than `backed::kPrefetchMinFullTeam` (6), or with a resident
+  store, a full team keeps its size and does not read ahead.
 - **Memory.** One more raw block during a pass, kept with the other buffers
   until `close()`. The block plan does not count it, so the blocks are the same
   with and without `prefetch`.
@@ -273,9 +278,8 @@ The default makes the two products, which are two passes over a backed file.
   so `Y` and `Z` have the bits of `matmat(P, Y)` followed by `rmatmat(Y, Z)`,
   for every block size and thread count and with or without a resident store.
   `Y` and `Z` may be `P`.
-- **`fuse_normal`** (the last parameter of the constructor and of
-  `createBackedOperator`; `_core.create_backed_operator(..., fuse_normal=...)`)
-  is on by default (`backed::kFuseNormalDefault`). `false` turns the fused
+- **`fuse_normal`** (`_core.create_backed_operator(..., fuse_normal=...)` in
+  Python) is on by default (`backed::kFuseNormalDefault`). `false` turns the fused
   pass off for every file. `true` cannot turn it on where the rule below says
   no.
 - **`normal_matmat_is_fused()`** (virtual of `MatrixOperator`, `false` by
@@ -316,7 +320,7 @@ The default makes the two products, which are two passes over a backed file.
   with one pass fewer, for both solvers and independently of `fuse_normal`.
   The history check of a correction runs when that first product returns.
   Operators that multiply in BLAS (`products_use_blas()`) keep the separate
-  product.
+  product. `SideProductOperator::applies_to(S)` holds this rule.
 
 ## Why default fraction is 0.5
 
@@ -326,10 +330,6 @@ A coarse sweep on
 - `0.75 * cap` reduced memory, but left substantial avoidable RSS.
 - `0.5 * cap` preserved practical backed SVD throughput while reducing peak RSS
   much more aggressively.
-
-Integrated benchmark summary artifact:
-
-- `tests/_tmp_chunk_target_integration_summary.json`
 
 On that dataset, relative to prior backed defaults:
 
@@ -354,14 +354,15 @@ The dense operator uses a distinct chunking model:
   per slab.  The effective slab height (`effectiveChunkSize()`) is
   `min(chunk_size, floor(slab_byte_budget / (n_var * sizeof(double))))`,
   clamped to at least 1 row.
-- The transposed slab (`n_var x rows_in_slab`) is cached with LRU-1 semantics;
-  a repeated request within the same slab reuses the cached buffer.
+- The operator keeps no slab between calls. Every pass, and every column take,
+  reads its slabs from the file, converted to double by HDF5, and transposes
+  them.
 - `slab_byte_budget` protects wide (n_var-heavy) datasets from unbounded RSS
   when the caller asks for a large `chunk_size`.
 
-`n_threads` has the same semantics as for the sparse operator: it controls the
-OpenMP thread count used by the internal compute loops (per-row scaling,
-log1p pass, gather/scatter for `matmat`/`rmatmat`).  `0` = auto, `1` = serial.
+`n_threads` (`0` = auto, `1` = serial) applies to the only OpenMP region of the
+operator, the `log1p` pass over a slab. Row scaling and column takes run on the
+calling thread, and the products run in BLAS, which has its own threads.
 
 Both sparse and dense operators apply the lazy transform in memory, to the
 decoded block or slab (never to the on-disk data), so switching `row_scale` or
@@ -391,7 +392,8 @@ regions). LLVM and Intel OpenMP cap the team by the work.
 
 Every pass calls `cancellation_point()` once per block (per slab for a dense
 matrix), outside the HDF5 sections and the OpenMP regions, so a cancelled call
-throws `Cancelled` within about one block.
+throws `Cancelled` within about one block. The transfers of `h5ad_matrix_io.hpp`
+(subset, copy, transform) have no cancellation point.
 
 ## Lifetime and open errors
 
@@ -403,8 +405,9 @@ closed") from every method that reads the matrix; `rows()`, `cols()`,
 A read-only open that fails because another handle holds the file throws
 `actionet::h5::FileLockError` (`include/io/backed_h5ad/file_lock_error.hpp`,
 `_core.BackedFileLockError` in Python); callers may retry it. Every other
-open failure throws `std::runtime_error`. Both messages end with HDF5's
-reason.
+open failure throws `std::runtime_error`, a lock that failed because the file
+system has no locks included. Both messages end with HDF5's reason, and HDF5
+prints no error stack.
 
 ## Thread-safety contract
 
@@ -413,8 +416,8 @@ Both backed operators (sparse and dense) follow the same rule:
 - All `const` methods are safe to call on **different** operator instances
   concurrently.
 - A **single** operator instance is not re-entrant across host threads
-  because its block buffers and its resident store (the slab, for a dense
-  operator) are mutable.
+  because its block buffers and its resident store are mutable. The dense
+  operator keeps no state between calls, but has the same contract.
 - Internal OpenMP parallelism is applied only after a block or slab has been
   read; no HDF5 call is made from an OpenMP region.
 - Callers must serialise access to a given operator instance across host

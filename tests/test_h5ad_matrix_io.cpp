@@ -5,6 +5,8 @@
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
 #include "io/backed_h5ad/lazy_transform.hpp"
 
+#include "h5_fixtures.hpp"
+
 #include <hdf5.h>
 
 #include <algorithm>
@@ -21,40 +23,6 @@
 #include <vector>
 
 namespace {
-
-void require(bool condition, const std::string& message) {
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-void write_string_attr(hid_t object, const char* name, const char* value) {
-    hid_t type = H5Tcopy(H5T_C_S1);
-    H5Tset_size(type, H5T_VARIABLE);
-    H5Tset_cset(type, H5T_CSET_UTF8);
-    hid_t space = H5Screate(H5S_SCALAR);
-    hid_t attr = H5Acreate2(
-        object, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
-    require(attr >= 0, "failed to create string attribute");
-    require(H5Awrite(attr, type, &value) >= 0, "failed to write string attribute");
-    H5Aclose(attr);
-    H5Sclose(space);
-    H5Tclose(type);
-}
-
-void write_shape_attr(hid_t group, std::uint64_t rows, std::uint64_t cols) {
-    const long long values[2] = {
-        static_cast<long long>(rows), static_cast<long long>(cols)};
-    const hsize_t dims[1] = {2};
-    hid_t space = H5Screate_simple(1, dims, nullptr);
-    hid_t attr = H5Acreate2(
-        group, "shape", H5T_STD_I64LE, space, H5P_DEFAULT, H5P_DEFAULT);
-    require(attr >= 0, "failed to create shape attribute");
-    require(H5Awrite(attr, H5T_NATIVE_LLONG, values) >= 0,
-            "failed to write shape attribute");
-    H5Aclose(attr);
-    H5Sclose(space);
-}
 
 hid_t create_dcpl(const std::vector<hsize_t>& chunks, bool gzip) {
     hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);

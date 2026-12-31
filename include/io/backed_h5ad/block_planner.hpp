@@ -2,8 +2,7 @@
 #define ACTIONET_IO_BACKED_H5AD_BLOCK_PLANNER_HPP
 
 // The blocks in which a backed matrix is read and processed: consecutive runs of the outer slices
-// of a sparse matrix (rows of a CSR file, columns of a CSC file), sized by their nonzeros, and
-// slabs of rows of a dense matrix, sized by their bytes.
+// of a sparse matrix (rows of a CSR file, columns of a CSC file), sized by their nonzeros.
 //
 // No HDF5 and no Armadillo, so it also compiles in builds without HDF5.  Header-only.
 
@@ -19,7 +18,7 @@
 namespace actionet::backed {
 
 // Outer slices [outer_begin, outer_end) and their nonzeros [nnz_begin, nnz_end), as positions in
-// the indices and data arrays.  For a dense slab: its rows and their elements in row-major order.
+// the indices and data arrays.
 struct Block {
     std::uint64_t outer_begin = 0;
     std::uint64_t outer_end = 0;
@@ -137,46 +136,6 @@ inline std::uint64_t decode_bytes_per_nnz(std::size_t file_value_bytes, std::siz
         return static_cast<std::uint64_t>(file_bytes == decoded_bytes ? file_bytes : file_bytes + decoded_bytes);
     };
     return array_bytes(file_value_bytes, decoded_value_bytes) + array_bytes(file_index_bytes, decoded_index_bytes);
-}
-
-// Rows per slab of a dense matrix: as many as fit byte_budget at n_cols * bytes_per_value bytes
-// per row, at least one and at most chunk_size (one for a matrix without columns).  With
-// align_rows > 0 (the height of an HDF5 chunk) that number is rounded down to a multiple of
-// align_rows, but not below align_rows: slabs then start and end on chunk boundaries, and no
-// chunk is read twice.
-// Throws std::invalid_argument for chunk_size == 0 or bytes_per_value == 0.
-inline std::uint64_t dense_slab_rows(std::uint64_t n_cols, std::uint64_t chunk_size, std::uint64_t bytes_per_value,
-                                     std::uint64_t byte_budget, std::uint64_t align_rows) {
-    if (chunk_size == 0) throw std::invalid_argument("dense_slab_rows: chunk_size must be >= 1");
-    if (bytes_per_value == 0) throw std::invalid_argument("dense_slab_rows: bytes_per_value must be > 0");
-    std::uint64_t rows_by_budget = 1;
-    if (n_cols > 0) {
-        const std::uint64_t max = std::numeric_limits<std::uint64_t>::max();
-        const std::uint64_t bytes_per_row = n_cols > max / bytes_per_value ? max : n_cols * bytes_per_value;
-        rows_by_budget = std::max<std::uint64_t>(1, byte_budget / bytes_per_row);
-    }
-    std::uint64_t rows = std::min(chunk_size, rows_by_budget);
-    if (align_rows > 0) rows = std::max(align_rows, rows - rows % align_rows);
-    return rows;
-}
-
-// The slabs of a dense n_rows x n_cols matrix, in order: dense_slab_rows() rows each, the last one
-// shorter.  nnz_begin and nnz_end count elements in row-major order.
-// Throws std::invalid_argument as dense_slab_rows() does, and when n_rows * n_cols overflows.
-inline std::vector<Block> plan_dense_slabs(std::uint64_t n_rows, std::uint64_t n_cols, std::uint64_t chunk_size,
-                                           std::uint64_t bytes_per_value, std::uint64_t byte_budget,
-                                           std::uint64_t align_rows) {
-    const std::uint64_t rows = dense_slab_rows(n_cols, chunk_size, bytes_per_value, byte_budget, align_rows);
-    if (n_cols > 0 && n_rows > std::numeric_limits<std::uint64_t>::max() / n_cols) {
-        throw std::invalid_argument("plan_dense_slabs: n_rows * n_cols overflows");
-    }
-    std::vector<Block> slabs;
-    for (std::uint64_t start = 0; start < n_rows;) {
-        const std::uint64_t end = rows < n_rows - start ? start + rows : n_rows;
-        slabs.push_back({start, end, start * n_cols, end * n_cols});
-        start = end;
-    }
-    return slabs;
 }
 
 } // namespace actionet::backed
