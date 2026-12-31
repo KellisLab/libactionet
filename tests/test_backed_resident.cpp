@@ -7,7 +7,7 @@
 // Also the fused normal product ("Fused normal product"): its bits, and the
 // rule by which an operator fuses (CSR, rows >= columns, fuse_normal), which
 // must not depend on the store.  And the row statistics, against the in-memory
-// kernels.
+// kernels, and the statistics of a filter, against a plain loop.
 //
 // All of it runs twice: without and with read-ahead ("Prefetch"), which must not change what a
 // pass hands out, reads, keeps or counts.
@@ -959,6 +959,128 @@ void check_row_stats_are_the_kernels(const std::string& path) {
     std::filesystem::remove(file_path);
 }
 
+// ---- the statistics of a filter ----------------------------------------------------------
+
+// filterStats against a plain loop over the selected rows and columns: explicit zeros, slices
+// stored backwards, sums that depend on the order of the additions, an infinite value in a
+// column that is not selected, empty selections; for every blocking and team, from the file and
+// from the store.  A file with duplicates is reported.
+void check_filter_stats(const std::string& path) {
+    constexpr std::size_t rows = 1200;
+    constexpr std::size_t cols = 700;
+    arma::arma_rng::set_seed(13);
+    arma::mat dense = arma::exp(4.0 * arma::randn<arma::mat>(rows, cols)) % arma::sign(arma::randn<arma::mat>(rows, cols));
+    arma::umat stored = arma::randu<arma::mat>(rows, cols) < 0.2;
+    stored.row(3).zeros();
+    stored.col(8).zeros();
+    dense.elem(arma::find(arma::randu<arma::mat>(rows, cols) < 0.1)).zeros();  // half of them explicit
+    dense(6, 4) = arma::datum::inf;
+    stored(6, 4) = 1;
+
+    arma::uvec some_rows(rows), some_cols(cols);
+    for (std::size_t r = 0; r < rows; ++r) some_rows(r) = r % 5 != 2 ? 1 + r : 0;  // any nonzero element selects
+    for (std::size_t c = 0; c < cols; ++c) some_cols(c) = c % 4 != 0 ? 1 : 0;
+    const arma::uvec all_rows(rows, arma::fill::ones), all_cols(cols, arma::fill::ones);
+    const arma::uvec no_rows(rows, arma::fill::zeros), no_cols(cols, arma::fill::zeros);
+    const std::pair<const arma::uvec*, const arma::uvec*> selections[] = {
+        {&all_rows, &all_cols}, {&some_rows, &some_cols}, {&all_rows, &some_cols},
+        {&some_rows, &all_cols}, {&no_rows, &all_cols},   {&some_rows, &no_cols}};
+    std::vector<Sparse::FilterStats> expected;
+    for (const auto& [row_mask, col_mask] : selections) {
+        Sparse::FilterStats want;
+        want.row_sum.zeros(rows);
+        want.row_count.zeros(rows);
+        want.col_count.zeros(cols);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c = 0; c < cols; ++c) {
+                if (!stored(r, c) || (*row_mask)(r) == 0 || (*col_mask)(c) == 0) continue;
+                want.row_sum(r) += dense(r, c);
+                want.row_count(r) += 1.0;
+                want.col_count(c) += 1.0;
+            }
+        }
+        expected.push_back(want);
+    }
+    require(std::isinf(expected[0].row_sum(6)) && std::isfinite(expected[1].row_sum(6)), "the infinite value of the fixture");
+
+    const std::string file_path = path + ".filter_stats";
+    for (const bool csr : {true, false}) {
+        Compressed<double> m;
+        m.indptr.push_back(0);
+        for (std::size_t a = 0; a < (csr ? rows : cols); ++a) {
+            for (std::size_t b = csr ? cols : rows; b-- > 0;) {
+                const std::size_t r = csr ? a : b;
+                const std::size_t c = csr ? b : a;
+                if (!stored(r, c)) continue;
+                m.indices.push_back(static_cast<long long>(b));
+                m.data.push_back(dense(r, c));
+            }
+            m.indptr.push_back(static_cast<long long>(m.data.size()));
+        }
+        const hid_t file = H5Fcreate(file_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+        require(file >= 0, "failed to create the file of the filter statistics");
+        write_sparse(file, "/X", csr, rows, cols, m);
+        H5Fclose(file);
+
+        for (const arma::uword chunk : {arma::uword{1}, arma::uword{77}, arma::uword{100000}}) {
+            for (const int n_threads : {1, 3, 0}) {
+                for (const std::size_t budget : {std::size_t{0}, kKeep}) {
+                    const std::string what = std::string("filterStats of a ") + (csr ? "CSR" : "CSC") + " file, chunk " +
+                                             std::to_string(chunk) + ", " + std::to_string(n_threads) + " threads" +
+                                             (budget > 0 ? ", with a store" : "");
+                    Sparse op(file_path, "/X", chunk, {}, false, 1.0, 1u << 30, 0.5, n_threads, budget, true, g_prefetch);
+                    op.setPrefetchMinBytes(0);
+                    for (const bool with_sums : {false, true}) {
+                        op.resetBlockProfile();
+                        for (std::size_t i = 0; i < expected.size(); ++i) {
+                            const auto got = op.filterStats(*selections[i].first, *selections[i].second, with_sums);
+                            require(!got.has_duplicates && bitwise(got.row_count, expected[i].row_count) &&
+                                        bitwise(got.col_count, expected[i].col_count) &&
+                                        (with_sums ? bitwise(got.row_sum, expected[i].row_sum) : got.row_sum.is_empty()),
+                                    what + ": selection " + std::to_string(i) + " differs from the plain loop");
+                        }
+                        // One pass each; values are read only for the sums, and nothing twice with a store.
+                        const auto profile = op.blockProfile();
+                        const std::uint64_t n_blocks = op.blocks().size();
+                        require(profile.blocks_loaded == expected.size() * n_blocks &&
+                                    profile.value_reads == (with_sums ? profile.blocks_read : 0) &&
+                                    (budget == 0 || profile.blocks_read == n_blocks),
+                                what + ": the passes over the file");
+                    }
+                }
+            }
+        }
+    }
+    std::filesystem::remove(file_path);
+
+    const arma::uvec row_mask(kRows, arma::fill::ones), col_mask(kCols, arma::fill::ones);
+    for (const char* group : {"/messy", "/messy_csc"}) {
+        for (const arma::uword chunk : kChunks) {
+            for (const std::size_t budget : {std::size_t{0}, kKeep}) {
+                const Sparse op = open(path, group, chunk, budget);
+                for (const bool with_sums : {false, true, true}) {
+                    const auto got = op.filterStats(row_mask, col_mask, with_sums);
+                    require(got.has_duplicates && got.row_sum.is_empty() && got.row_count.is_empty() && got.col_count.is_empty(),
+                            label(group, chunk) + ": filterStats did not report the duplicates");
+                }
+            }
+        }
+    }
+
+    Sparse op = open(path, "/csr", 5, 0);
+    for (const auto& [n_row_mask, n_col_mask] : {std::pair{kRows - 1, kCols}, std::pair{kRows, kCols + 1}, std::pair{kCols, kRows}}) {
+        bool threw = false;
+        try {
+            op.filterStats(arma::uvec(n_row_mask, arma::fill::ones), arma::uvec(n_col_mask, arma::fill::ones));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "filterStats took a mask of the wrong length");
+    }
+    op.close();
+    expect_closed("filterStats", [&] { op.filterStats(row_mask, col_mask); });
+}
+
 // ---- the fused normal product -----------------------------------------------------------
 
 // normal_matmat of a CSR file with rows >= columns and fuse_normal (the default) is one pass
@@ -1154,6 +1276,7 @@ int main() {
             check_prefetch_plan(path);
             check_prefetch_work_rule(path);
             check_row_stats_are_the_kernels(path);
+            check_filter_stats(path);
             check_fused_normal(path);
             check_fuse_rule(path);
             check_allocation_failure(path);

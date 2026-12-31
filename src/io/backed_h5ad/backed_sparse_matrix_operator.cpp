@@ -816,4 +816,59 @@ namespace actionet {
         });
     }
 
+    BackedSparseMatrixOperator::FilterStats BackedSparseMatrixOperator::filterStats(
+        const arma::uvec& row_mask, const arma::uvec& col_mask, bool with_sums) const {
+        ensure_open_("filterStats");
+        if (row_mask.n_elem != n_obs_ || col_mask.n_elem != n_var_) {
+            throw std::invalid_argument("BackedSparseMatrixOperator::filterStats: the masks have " +
+                                        std::to_string(row_mask.n_elem) + " and " + std::to_string(col_mask.n_elem) +
+                                        " elements for a " + std::to_string(n_obs_) + " x " + std::to_string(n_var_) +
+                                        " matrix");
+        }
+        // Sums over one group that holds the selected columns (or rows). The kernel skips negative
+        // labels, so an infinite value in a column that is not selected does not reach a sum.
+        const auto labels_of = [](const arma::uvec& mask) {
+            arma::ivec labels(mask.n_elem, arma::fill::value(-1));
+            labels.elem(arma::find(mask)).zeros();
+            return labels;
+        };
+        const arma::ivec row_labels = labels_of(row_mask);
+        const arma::ivec col_labels = labels_of(col_mask);
+        const ExecutionPolicy pol = block_execution_policy();
+
+        FilterStats out;
+        if (with_sums) out.row_sum.zeros(n_obs_);
+        out.row_count.zeros(n_obs_);
+        out.col_count.zeros(n_var_);
+
+        struct DuplicateIndices {};
+        try {
+            for_each_block_(with_sums ? BlockContent::Values : BlockContent::Indices, [&](const DecodedBlock& block) {
+                const SparseView pattern = block.pattern();
+                if (static_cast<std::uint64_t>(pattern.nnz) != block.range().nnz()) throw DuplicateIndices{};
+                // Per row (axis 1) or per column (axis 0). A block writes the outputs that are its
+                // slices, and adds to the others, block after block.
+                const auto add = [&](const SparseView& view, int axis, const arma::ivec& labels, arma::vec& y) {
+                    const bool own_slices = is_csr_ == (axis == 1);
+                    const auto first = static_cast<std::ptrdiff_t>(block.outer_begin());
+                    kernels::group_sum_block(view, labels.memptr() + (own_slices ? 0 : first), 1, axis,
+                                             kernels::BlockOutput{y.memptr() + (own_slices ? first : 0), 1, 1}, pol);
+                };
+                if (with_sums) add(block.view(), 1, col_labels, out.row_sum);
+                add(pattern, 1, col_labels, out.row_count);
+                add(pattern, 0, row_labels, out.col_count);
+            });
+        } catch (const DuplicateIndices&) {
+            out = FilterStats{};
+            out.has_duplicates = true;
+            return out;
+        }
+
+        const arma::uvec other_rows = arma::find(row_mask == 0);
+        if (with_sums) out.row_sum.elem(other_rows).zeros();
+        out.row_count.elem(other_rows).zeros();
+        out.col_count.elem(arma::find(col_mask == 0)).zeros();
+        return out;
+    }
+
 } // namespace actionet

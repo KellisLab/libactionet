@@ -515,6 +515,36 @@ namespace actionet {
         void rowStats(arma::vec& row_sum, arma::vec& row_sum_sq,
                       arma::vec& nnz) const;
 
+        /// @brief What @c filterStats returns.
+        struct FilterStats {
+            /// Sum of the (transformed) values per row; empty without @c with_sums.
+            arma::vec row_sum;
+            /// Stored entries per row and per column, explicit zeros included.
+            arma::vec row_count;
+            arma::vec col_count;
+            /// The file has duplicate indices, so the counts of stored entries
+            /// are not known here; the vectors are then empty.
+            bool has_duplicates = false;
+        };
+
+        /// @brief Row sums, and stored entries per row and per column, of the
+        /// submatrix of the selected rows and columns.
+        ///
+        /// One pass over the blocks through @c kernels::group_sum_block.  A
+        /// sum adds the values of its row in column order, in double.  Results
+        /// do not depend on the block size, the thread count or the resident
+        /// store.
+        ///
+        /// Blocks are canonical, with duplicates merged: a block that has fewer
+        /// entries than its range in the file ends the pass, and
+        /// @c has_duplicates is set.  Unsorted indices do not matter.
+        ///
+        /// @param row_mask   One element per row; nonzero: selected.
+        /// @param col_mask   One element per column; nonzero: selected.
+        /// @param with_sums  Compute @c row_sum.  If false, the values are not read.
+        /// @return  Vectors over all rows and all columns, 0 where not selected.
+        FilterStats filterStats(const arma::uvec& row_mask, const arma::uvec& col_mask, bool with_sums = true) const;
+
     private:
         // createBackedOperator (create_backed_operator.hpp) opens the file to
         // find out what the path holds and hands it on, inside the reader, so
