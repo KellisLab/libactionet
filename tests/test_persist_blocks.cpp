@@ -60,7 +60,10 @@ extern "C" ssize_t pwrite64(int fd, const void* buffer, size_t bytes, off64_t of
     return static_cast<ssize_t>(syscall(SYS_pwrite64, fd, buffer, bytes, offset));
 }
 
-extern "C" ssize_t pwrite(int fd, const void* buffer, size_t bytes, off_t offset) {
+// The symbol is named explicitly: with _FILE_OFFSET_BITS=64 (the flags of conda-forge's HDF5) glibc's
+// headers turn a function called pwrite into a second definition of pwrite64.
+extern "C" ssize_t replaced_pwrite(int fd, const void* buffer, size_t bytes, off64_t offset) __asm__("pwrite");
+extern "C" ssize_t replaced_pwrite(int fd, const void* buffer, size_t bytes, off64_t offset) {
     return pwrite64(fd, buffer, bytes, offset);
 }
 
