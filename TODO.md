@@ -1,6 +1,6 @@
 ## Primary
-* Replace remaining GPL-3 `include/extern/uwot/` and `include/extern/umappp/` layout headers before public MIT release (tracked in `plans/core_cleanup/PL_umap_layout.md`; dead unused GPL/LGPL headers `uwot/rng.h`, `uwot/rparallel.h`, `uwot/smooth_knn.h`, `RcppPerpendicular.h`, and `_EXCLUDE/extern/asa241.cc` were removed in `880be74`).
-* Submit the hnswlib race fixes upstream (draft: actionet-python `plans/core_cleanup/HNSWLIB_UPSTREAM_PR.md`), then drop the patches in `vendor/patches/hnswlib/` that a release makes unnecessary.
+* Replace the remaining GPL-3 layout code (`include/extern/uwot/`, and the files in `src/visualization/` and `include/visualization/` derived from uwot and umappp) before public MIT release (tracked in `plans/core_cleanup/PL_umap_layout.md`; dead unused GPL/LGPL headers `uwot/rng.h`, `uwot/rparallel.h`, `uwot/smooth_knn.h`, `RcppPerpendicular.h`, and `_EXCLUDE/extern/asa241.cc` were removed in `880be74`).
+* hnswlib race fixes: submitted upstream as nmslib/hnswlib#724 (2026-12-31; see actionet-python `plans/core_cleanup/HNSWLIB_UPSTREAM_PR.md`). When a release contains them, drop patches 1 and 2 of `vendor/patches/hnswlib/`.
 * Legacy arma::field vs typed structs
   * dual return system across frontends
   * inconsistent return types
