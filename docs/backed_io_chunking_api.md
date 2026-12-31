@@ -392,8 +392,8 @@ regions). LLVM and Intel OpenMP cap the team by the work.
 
 Every pass calls `cancellation_point()` once per block (per slab for a dense
 matrix), outside the HDF5 sections and the OpenMP regions, so a cancelled call
-throws `Cancelled` within about one block. The transfers of `h5ad_matrix_io.hpp`
-(subset, copy, transform) have no cancellation point.
+throws `Cancelled` within about one block. `h5ad::subset_matrix` and `h5ad::copy_matrix`
+have one before every read, `h5ad::transform_matrix` has none.
 
 ## Lifetime and open errors
 

@@ -5,21 +5,29 @@
 #include "io/backed_h5ad/h5ad_matrix_io.hpp"
 #include "io/backed_h5ad/lazy_transform.hpp"
 
+#include "core/parallel.hpp"
 #include "h5_fixtures.hpp"
 
 #include <hdf5.h>
+#include <omp.h>
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <limits>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -536,6 +544,393 @@ void check_open_errors(const std::string& source_path) {
     H5Eset_auto2(H5E_DEFAULT, printer, printer_data);
 }
 
+// ---------------------------------------------------------------------------
+// Transfers against a plain reference, array by array
+// ---------------------------------------------------------------------------
+
+template <class T>
+hid_t native_type() {
+    if constexpr (std::is_same_v<T, float>) return H5T_NATIVE_FLOAT;
+    else if constexpr (std::is_same_v<T, double>) return H5T_NATIVE_DOUBLE;
+    else if constexpr (std::is_same_v<T, std::int16_t>) return H5T_NATIVE_INT16;
+    else if constexpr (std::is_same_v<T, std::uint8_t>) return H5T_NATIVE_UINT8;
+    else if constexpr (std::is_same_v<T, std::int32_t>) return H5T_NATIVE_INT32;
+    else if constexpr (std::is_same_v<T, std::uint32_t>) return H5T_NATIVE_UINT32;
+    else if constexpr (std::is_same_v<T, std::int64_t>) return H5T_NATIVE_INT64;
+    else return H5T_NATIVE_UINT64;
+}
+
+// How a dataset is stored. Chunk 0: contiguous.
+struct Storage {
+    hsize_t chunk = 0;
+    bool gzip = false;
+};
+
+template <class T>
+void store(hid_t parent, const char* name, const std::vector<T>& values, Storage storage) {
+    const hsize_t dims[1] = {values.size()};
+    const hid_t space = H5Screate_simple(1, dims, nullptr);
+    const hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    if (storage.chunk > 0) H5Pset_chunk(dcpl, 1, &storage.chunk);
+    if (storage.gzip) {
+        H5Pset_shuffle(dcpl);
+        H5Pset_deflate(dcpl, 1);
+    }
+    const hid_t dataset = H5Dcreate2(parent, name, native_type<T>(), space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+    require(dataset >= 0 && H5Dwrite(dataset, native_type<T>(), H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0,
+            std::string("failed to store ") + name);
+    H5Dclose(dataset);
+    H5Pclose(dcpl);
+    H5Sclose(space);
+}
+
+template <class T>
+std::vector<T> load(hid_t file, const std::string& path) {
+    const hid_t dataset = H5Dopen2(file, path.c_str(), H5P_DEFAULT);
+    require(dataset >= 0, "missing dataset " + path);
+    const hid_t space = H5Dget_space(dataset);
+    std::vector<T> values(static_cast<std::size_t>(H5Sget_simple_extent_npoints(space)));
+    require(values.empty() || H5Dread(dataset, native_type<T>(), H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0,
+            "failed to load " + path);
+    H5Sclose(space);
+    H5Dclose(dataset);
+    return values;
+}
+
+template <class Value, class Index>
+struct Slices {
+    std::vector<Value> data;
+    std::vector<Index> indices;
+    std::vector<std::int64_t> indptr{0};
+};
+
+// `n_major` slices, some empty and one full, with values that no conversion to another type keeps.
+template <class Value, class Index>
+Slices<Value, Index> random_slices(std::size_t n_major, std::size_t n_minor, double density, std::uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<double> uniform;
+    Slices<Value, Index> out;
+    for (std::size_t major = 0; major < n_major; ++major) {
+        const double keep = major % 11 == 3 ? 0.0 : major == n_major / 2 ? 1.0 : density;
+        for (std::size_t minor = 0; minor < n_minor; ++minor) {
+            if (uniform(rng) >= keep) continue;
+            out.data.push_back(std::is_same_v<Value, double> || std::is_same_v<Value, float>
+                                   ? static_cast<Value>(uniform(rng))
+                                   : static_cast<Value>(rng()));
+            out.indices.push_back(static_cast<Index>(minor));
+        }
+        out.indptr.push_back(static_cast<std::int64_t>(out.indices.size()));
+    }
+    return out;
+}
+
+template <class Value, class Index>
+void store_slices(hid_t file, const std::string& path, bool csr, std::size_t n_major, std::size_t n_minor,
+                  const Slices<Value, Index>& m, Storage storage) {
+    const hid_t group = H5Gcreate2(file, path.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    require(group >= 0, "failed to create " + path);
+    write_string_attr(group, "encoding-type", csr ? "csr_matrix" : "csc_matrix");
+    write_string_attr(group, "encoding-version", "0.1.0");
+    write_shape_attr(group, csr ? n_major : n_minor, csr ? n_minor : n_major);
+    store(group, "data", m.data, storage);
+    store(group, "indices", m.indices, storage);
+    store(group, "indptr", m.indptr, {});
+    H5Gclose(group);
+}
+
+// Slices in the order of `majors`; within a slice the stored order, and a repeated minor index
+// gives its value once per position, in ascending order.
+template <class Value, class Index>
+Slices<Value, std::int32_t> reference_subset(const Slices<Value, Index>& m, std::size_t n_minor,
+                                             const std::vector<std::uint64_t>& majors,
+                                             const std::vector<std::uint64_t>& minors) {
+    std::vector<std::vector<std::int32_t>> positions(n_minor);
+    for (std::size_t i = 0; i < minors.size(); ++i) positions[minors[i]].push_back(static_cast<std::int32_t>(i));
+    Slices<Value, std::int32_t> out;
+    for (const auto major : majors) {
+        for (std::int64_t p = m.indptr[major]; p < m.indptr[major + 1]; ++p) {
+            for (const auto position : positions[static_cast<std::size_t>(m.indices[static_cast<std::size_t>(p)])]) {
+                out.data.push_back(m.data[static_cast<std::size_t>(p)]);
+                out.indices.push_back(position);
+            }
+        }
+        out.indptr.push_back(static_cast<std::int64_t>(out.indices.size()));
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, std::vector<std::uint64_t>>> selections(std::size_t n, std::uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::vector<std::uint64_t> all(n);
+    std::iota(all.begin(), all.end(), std::uint64_t{0});
+    std::vector<std::uint64_t> half;
+    for (const auto i : all) {
+        if (rng() % 2 == 0) half.push_back(i);
+    }
+    auto shuffled = half;
+    std::shuffle(shuffled.begin(), shuffled.end(), rng);
+    std::vector<std::uint64_t> drawn(n);
+    for (auto& i : drawn) i = rng() % n;
+    auto ascending = drawn;
+    std::sort(ascending.begin(), ascending.end());
+    return {{"all", all}, {"ordered", half}, {"reversed", {half.rbegin(), half.rend()}}, {"shuffled", shuffled},
+            {"drawn", drawn}, {"ascending with repeats", ascending}, {"one repeated", std::vector<std::uint64_t>(40, n / 2)},
+            {"none", {}}};
+}
+
+struct TransferFiles {
+    std::string source = (std::filesystem::temp_directory_path() / "actionet_h5ad_transfer_source.h5").string();
+    std::string destination = (std::filesystem::temp_directory_path() / "actionet_h5ad_transfer_destination.h5").string();
+    TransferFiles() {
+        for (const auto& path : {source, destination}) {
+            H5Fclose(H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT));
+        }
+    }
+    ~TransferFiles() {
+        std::filesystem::remove(source);
+        std::filesystem::remove(destination);
+    }
+};
+
+template <class Value>
+void require_slices(const std::string& file_path, const std::string& path, const Slices<Value, std::int32_t>& expected,
+                    const std::string& what) {
+    const HeldFile file{H5Fopen(file_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT)};
+    require(load<std::int64_t>(file.id, path + "/indptr") == expected.indptr, what + ": indptr differs");
+    require(load<std::int64_t>(file.id, path + "/indices") ==
+                std::vector<std::int64_t>(expected.indices.begin(), expected.indices.end()), what + ": indices differ");
+    // Bytes: every value must be the stored one.
+    require(load<Value>(file.id, path + "/data") == expected.data, what + ": data differ");
+}
+
+// Every selection on both axes of one matrix, under every thread count and budget given.
+template <class Value, class Index>
+void check_selections(const std::string& name, std::size_t n_major, std::size_t n_minor, double density, Storage storage,
+                      const std::vector<int>& threads, const std::vector<std::size_t>& budgets,
+                      const std::vector<std::size_t>& batch_rows) {
+    const TransferFiles files;
+    const auto m = random_slices<Value, Index>(n_major, n_minor, density, 7);
+    const int team = omp_get_max_threads();
+    for (const bool csr : {true, false}) {
+        const std::string path = csr ? "/csr" : "/csc";
+        {
+            const HeldFile file{H5Fopen(files.source.c_str(), H5F_ACC_RDWR, H5P_DEFAULT)};
+            store_slices(file.id, path, csr, n_major, n_minor, m, storage);
+        }
+        for (const auto& [major_name, majors] : selections(n_major, 11)) {
+            for (const auto& [minor_name, minors] : selections(n_minor, 13)) {
+                const auto expected = reference_subset(m, n_minor, majors, minors);
+                for (const int count : threads) {
+                    for (const std::size_t budget : budgets) {
+                        for (const std::size_t max_rows : batch_rows) {
+                            omp_set_num_threads(count > 0 ? count : team);
+                            actionet::h5ad::TransferOptions options;
+                            options.max_buffer_bytes = budget;
+                            options.max_rows_per_batch = max_rows;
+                            options.gap_merge_bytes = std::min<std::size_t>(budget, 4096);
+                            options.collect_span_stats = true;
+                            const auto slices = actionet::h5ad::AxisSelection::from_indices(majors);
+                            const auto others = actionet::h5ad::AxisSelection::from_indices(minors);
+                            const auto stats = actionet::h5ad::subset_matrix(
+                                files.source, path, files.destination, "/out", csr ? slices : others,
+                                csr ? others : slices, options);
+                            const std::string what = name + " " + path + ", slices " + major_name + ", others " + minor_name +
+                                                     ", " + std::to_string(count) + " threads, " + std::to_string(budget) +
+                                                     " bytes, " + std::to_string(max_rows) + " slices per batch";
+                            require_slices(files.destination, "/out", expected, what);
+                            require(stats.destination.nnz == expected.data.size() &&
+                                        stats.destination.data_item_size == sizeof(Value) &&
+                                        stats.destination.datasets[0].dtype == stats.source.datasets[0].dtype &&
+                                        stats.destination.datasets[1].dtype == "int32" &&
+                                        stats.destination.datasets[2].dtype == "int32",
+                                    what + ": unexpected dtypes");
+                            // Beyond the budget: a slice that does not fit its half, or one value with all its copies.
+                            const std::size_t width = sizeof(Value) + sizeof(std::int64_t);
+                            require(stats.peak_buffer_bytes <=
+                                        std::max(budget / 2, n_minor * width) + std::max(budget / 2, minors.size() * width),
+                                    what + ": the buffers exceed the budget");
+                            std::uint64_t bytes = 0;
+                            double packing = 0.0;
+                            for (const auto& span : stats.spans) {
+                                bytes += span.source_bytes;
+                                packing += span.packing_seconds;
+                                require(span.major_start < span.major_end && span.major_end <= n_major &&
+                                            span.selected_major_entries <= max_rows, what + ": unexpected span");
+                            }
+                            require(stats.spans.size() == stats.span_count && bytes == stats.source_bytes_read &&
+                                        2 * stats.span_count == stats.hdf5_read_calls &&
+                                        std::abs(packing - stats.packing_seconds) <= 1e-6,
+                                    what + ": the spans do not add up");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    omp_set_num_threads(team);
+}
+
+void check_transfers() {
+    const std::vector<std::size_t> small = {1, 600, 5000, 128u << 20};
+    // Value and index types, on few values.
+    check_selections<float, std::int32_t>("float, int32, contiguous", 60, 45, 0.2, {}, {0}, small, {16384});
+    check_selections<double, std::uint32_t>("double, uint32, chunks", 60, 45, 0.2, {37}, {0}, small, {3, 16384});
+    check_selections<std::int64_t, std::int64_t>("int64, int64, gzip", 60, 45, 0.2, {37, true}, {0}, small, {16384});
+    check_selections<std::uint8_t, std::uint64_t>("uint8, uint64, chunks", 60, 45, 0.2, {37}, {0}, small, {16384});
+    check_selections<std::int16_t, std::int16_t>("int16, int16, gzip", 60, 45, 0.2, {37, true}, {0}, small, {16384});
+    // Batches that the team works on: more than 65536 values.
+    const std::vector<std::size_t> large = {300000, 5000000};
+    check_selections<double, std::int32_t>("double, int32, chunks", 700, 400, 0.6, {1000}, {1, 2, 0}, large, {16384});
+    check_selections<std::int32_t, std::int64_t>("int32, int64, gzip", 700, 400, 0.6, {20000, true}, {0}, large, {16384});
+}
+
+void store_dense(hid_t file, const char* path, const std::vector<double>& values, hsize_t rows, hsize_t cols,
+                 const std::vector<hsize_t>& chunks, bool gzip) {
+    const hsize_t dims[2] = {rows, cols};
+    const hid_t space = H5Screate_simple(2, dims, nullptr);
+    const hid_t dcpl = create_dcpl(chunks, gzip);
+    const hid_t dataset = H5Dcreate2(file, path, H5T_NATIVE_DOUBLE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+    require(dataset >= 0 && H5Dwrite(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0,
+            "failed to store a dense matrix");
+    write_string_attr(dataset, "encoding-type", "array");
+    write_string_attr(dataset, "encoding-version", "0.2.0");
+    H5Dclose(dataset);
+    H5Pclose(dcpl);
+    H5Sclose(space);
+}
+
+void check_dense_transfers() {
+    const TransferFiles files;
+    constexpr std::size_t kRows = 60;
+    constexpr std::size_t kCols = 45;
+    std::vector<double> values(kRows * kCols);
+    std::iota(values.begin(), values.end(), 0.5);
+    {
+        const HeldFile file{H5Fopen(files.source.c_str(), H5F_ACC_RDWR, H5P_DEFAULT)};
+        store_dense(file.id, "/contiguous", values, kRows, kCols, {}, false);
+        store_dense(file.id, "/chunks", values, kRows, kCols, {7, 11}, false);
+        store_dense(file.id, "/gzip", values, kRows, kCols, {7, 45}, true);
+    }
+    for (const auto& [row_name, rows] : selections(kRows, 11)) {
+        for (const auto& [col_name, cols] : selections(kCols, 13)) {
+            std::vector<double> expected;
+            for (const auto row : rows) {
+                for (const auto col : cols) expected.push_back(values[row * kCols + col]);
+            }
+            const std::size_t one_row = (kCols + cols.size()) * sizeof(double);
+            for (const std::string path : {"/contiguous", "/chunks", "/gzip"}) {
+                for (const std::size_t budget : {one_row, 7 * one_row + 13, std::size_t{1} << 20}) {
+                    actionet::h5ad::TransferOptions options;
+                    options.max_buffer_bytes = budget;
+                    options.gap_merge_bytes = kCols * sizeof(double);
+                    const auto stats = actionet::h5ad::subset_matrix(
+                        files.source, path, files.destination, "/out", actionet::h5ad::AxisSelection::from_indices(rows),
+                        actionet::h5ad::AxisSelection::from_indices(cols), options);
+                    const std::string what = "dense " + path + ", rows " + row_name + ", columns " + col_name + ", " +
+                                             std::to_string(budget) + " bytes";
+                    require(stats.peak_buffer_bytes <= budget, what + ": the buffers exceed the budget");
+                    // Rows of one row of chunks are read together, or each read would load all its chunks.
+                    require(path == "/contiguous" || budget < (std::size_t{1} << 20) || stats.span_count <= (kRows + 6) / 7,
+                            what + ": " + std::to_string(stats.span_count) + " reads");
+                    const HeldFile file{H5Fopen(files.destination.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT)};
+                    require(load<double>(file.id, "/out") == expected, what + ": values differ");
+                }
+            }
+        }
+    }
+}
+
+std::string error_of(const std::function<void()>& call) {
+    try {
+        call();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return "";
+}
+
+// Bad indices are errors, except where whole slices are copied in order and as they are.
+template <class Index>
+void check_bad_index(Index bad, bool converted, std::int64_t stored, const std::string& message) {
+    const TransferFiles files;
+    Slices<double, Index> m;
+    m.data = {1, 2, 3, 4};
+    m.indices = {0, 1, bad, 2};
+    m.indptr = {0, 2, 4};
+    {
+        const HeldFile file{H5Fopen(files.source.c_str(), H5F_ACC_RDWR, H5P_DEFAULT)};
+        store_slices(file.id, "/csr", true, 2, 3, m, {});
+    }
+    const auto subset = [&](std::vector<std::uint64_t> rows, std::vector<std::uint64_t> cols) {
+        return error_of([&] {
+            actionet::h5ad::subset_matrix(files.source, "/csr", files.destination, "/out",
+                                          actionet::h5ad::AxisSelection::from_indices(std::move(rows)),
+                                          actionet::h5ad::AxisSelection::from_indices(std::move(cols)));
+        });
+    };
+    require(subset({1, 0}, {0, 1, 2}) == message, "a bad index in whole slices out of order: " + message);
+    require(subset({0, 1}, {0, 2}) == message && subset({1}, {2, 2}) == message, "a bad index in a part of a slice: " + message);
+    require(subset({0}, {0, 2}).empty(), "a slice without the bad index");
+    const std::string ordered = subset({0, 1}, {0, 1, 2});
+    require(ordered == (converted ? message : ""), "whole slices in order: " + ordered);
+    if (!converted) {
+        const HeldFile file{H5Fopen(files.destination.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT)};
+        require(load<std::int64_t>(file.id, "/out/indices")[2] == stored, "whole slices are not copied as they are");
+    }
+}
+
+void check_bad_indices() {
+    const std::string outside = "H5AD sparse index exceeds minor-axis bounds";
+    const std::string negative = "Sparse indices contain a negative value";
+    check_bad_index<std::int32_t>(3, false, 3, outside);
+    check_bad_index<std::int32_t>(-1, false, -1, negative);
+    check_bad_index<std::uint32_t>(3000000000u, false, std::numeric_limits<std::int32_t>::max(), outside);
+    check_bad_index<std::int64_t>(std::int64_t{1} << 32, true, 0, outside);
+    check_bad_index<std::int64_t>(-1, true, 0, negative);
+    check_bad_index<std::uint64_t>(std::uint64_t{1} << 63, true, 0, outside);
+}
+
+// A transfer that is cancelled stops at the next read and leaves no HDF5 identifier open.
+void check_interrupts() {
+    const TransferFiles files;
+    const auto m = random_slices<double, std::int32_t>(400, 50, 0.5, 3);
+    {
+        const HeldFile file{H5Fopen(files.source.c_str(), H5F_ACC_RDWR, H5P_DEFAULT)};
+        store_slices(file.id, "/csr", true, 400, 50, m, {64, true});
+        store_dense(file.id, "/dense", std::vector<double>(400 * 50, 1.5), 400, 50, {}, false);
+    }
+    actionet::h5ad::TransferOptions options;
+    options.max_buffer_bytes = 4000;
+    const auto odd = [] {
+        std::vector<std::uint64_t> out;
+        for (std::uint64_t i = 1; i < 400; i += 2) out.push_back(i);
+        return actionet::h5ad::AxisSelection::from_indices(out);
+    }();
+    const auto subset = [&](const std::string& path) {
+        return [&, path] {
+            actionet::h5ad::subset_matrix(files.source, path, files.destination, "/out", odd,
+                                          actionet::h5ad::AxisSelection::all(), options);
+        };
+    };
+    for (const auto& run : std::vector<std::function<void()>>{subset("/csr"), subset("/dense")}) {
+        for (const int polls : {1, 5}) {
+            int polled = 0;
+            const actionet::CancellationToken token([&] { return ++polled == polls; }, std::chrono::milliseconds(0));
+            const actionet::CancellationScope scope(&token);
+            bool cancelled = false;
+            try {
+                run();
+            } catch (const actionet::Cancelled&) {
+                cancelled = true;
+            }
+            require(cancelled && polled == polls, "a transfer did not stop at the next read");
+            require(H5Fget_obj_count(static_cast<hid_t>(H5F_OBJ_ALL), H5F_OBJ_ALL) == 0,
+                    "an interrupted transfer left HDF5 identifiers open");
+        }
+        run();  // no cancellation state is left, and the destination can be written
+    }
+}
+
 } // namespace
 
 int main() {
@@ -827,6 +1222,11 @@ int main() {
 
     std::filesystem::remove(source_path);
     std::filesystem::remove(destination_path);
+
+    check_transfers();
+    check_dense_transfers();
+    check_bad_indices();
+    check_interrupts();
     std::cout << "h5ad native matrix I/O tests passed\n";
     return 0;
 }

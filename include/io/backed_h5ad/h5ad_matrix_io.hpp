@@ -14,13 +14,16 @@
 //
 // - HDF5 calls are serialized for the whole process. Each open, read, write,
 //   flush and close runs in a guarded section (io/h5_guard.hpp); planning,
-//   packing and the transform of the values run between the sections. A
-//   transfer therefore blocks other HDF5 users for one read or one write at a
-//   time, not for its whole duration. fsync runs outside the sections.
+//   packing and the transform of the values run between the sections, on the
+//   thread team. A transfer therefore blocks other HDF5 users for one read or
+//   one write at a time, not for its whole duration. fsync runs outside the
+//   sections.
 // - Files are not protected from each other's writers: two transfers must not
 //   write the same destination file at the same time. Python gives each
 //   rewrite a private temporary destination.
-// - The functions have no cancellation point.
+// - subset_matrix and copy_matrix have a cancellation point
+//   (core/parallel.hpp) before every read. A cancelled transfer closes its
+//   files and leaves an incomplete destination. The other functions have none.
 
 namespace actionet::h5ad {
 
@@ -113,7 +116,11 @@ struct SpanStats {
 };
 
 struct TransferOptions {
+    // For the buffers of one batch. A longer slice (a row of a CSR matrix, a
+    // column of a CSC matrix) is still read as a whole.
     std::size_t max_buffer_bytes = 128ULL * 1024ULL * 1024ULL;
+    // Bytes that take as long to read as another read call: a gap of at most
+    // this size between two selected slices is read with them.
     std::size_t gap_merge_bytes = 64ULL * 1024ULL;
     std::size_t max_rows_per_batch = 16384;
     LayoutPolicy layout_policy = LayoutPolicy::Preserve;
@@ -175,9 +182,12 @@ ValidationReport validate_matrix(const std::string& file_path,
 ///
 /// The destination file must already exist. Parent groups are created as
 /// needed and an existing object at ``destination_group_path`` is replaced.
-/// Sparse orientation and exact selector order/duplicates are preserved.
-/// Sequential-scan performance guarantees apply to ordered unique selectors;
-/// general selectors use bounded fallback reads.
+/// Sparse orientation and exact selector order/duplicates are preserved: a
+/// slice keeps its stored order, and an index that is selected several times
+/// gives its value once per position, in ascending order.
+/// Every selector takes the same loop. A batch follows the order of the
+/// selector and reads each slice once, in file order. So the cost of an
+/// unordered selector is one read per slice instead of one per range.
 TransferStats subset_matrix(const std::string& source_file_path,
                             const std::string& source_group_path,
                             const std::string& destination_file_path,

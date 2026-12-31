@@ -50,28 +50,32 @@ namespace actionet::detail::h5 {
         return static_cast<float>(value);
     }
 
-    /// Run `body(begin, end)` over disjoint blocks that cover `[0, n)`: on the calling thread
-    /// for few values, else on the team of @p pol.  With GNU OpenMP that is the whole team,
-    /// never a part of it (`DECISIONS.md`, "Sparse SVD runs in one thread pool").
+    /// Run `body(block)` for the blocks `[0, n_blocks)`, which hold @p n_values values together:
+    /// on the calling thread for few values, else on the team of @p pol.  With GNU OpenMP that is
+    /// the whole team, never a part of it (`DECISIONS.md`, "Sparse SVD runs in one thread pool").
     ///
-    /// No HDF5 call and no H5Guard inside @p body.  The result must not depend on the blocks.
-    /// To report an error of the data, set a flag and throw after the loop, so that the message
-    /// does not depend on the threads.
+    /// No HDF5 call and no H5Guard inside @p body.  To report an error of the data, set a flag
+    /// and throw after the loop, so that the message does not depend on the threads.
     template <class Body>
-    void for_value_blocks(std::uint64_t n, const ExecutionPolicy& pol, Body&& body) {
-        if (n == 0) return;
-        if (n < kMinParallelValues || pol.resolved_threads() <= 1) {
-            body(std::uint64_t{0}, n);
+    void for_blocks(std::uint64_t n_blocks, std::uint64_t n_values, const ExecutionPolicy& pol, Body&& body) {
+        if (n_blocks < 2 || n_values < kMinParallelValues || pol.resolved_threads() <= 1) {
+            for (std::uint64_t block = 0; block < n_blocks; ++block) body(block);
             return;
         }
-        const std::uint64_t n_blocks = (n + kValueBlock - 1) / kValueBlock;
         ExecutionPolicy team = pol;
 #if defined(ACTIONET_OPENMP_RUNTIME_LLVM) || defined(ACTIONET_OPENMP_RUNTIME_INTEL)
         team.n_threads = pol.resolved_threads(static_cast<std::int64_t>(n_blocks));
 #endif
-        parallel_for_safe(0, static_cast<std::ptrdiff_t>(n_blocks), team, Schedule::Static(), [&](std::ptrdiff_t b) {
-            const std::uint64_t begin = static_cast<std::uint64_t>(b) * kValueBlock;
-            body(begin, std::min(n, begin + kValueBlock));
+        parallel_for_safe(0, static_cast<std::ptrdiff_t>(n_blocks), team, Schedule::Static(),
+                          [&](std::ptrdiff_t block) { body(static_cast<std::uint64_t>(block)); });
+    }
+
+    /// Run `body(begin, end)` over disjoint blocks that cover `[0, n)`, as `for_blocks` does.
+    /// The result must not depend on the blocks.
+    template <class Body>
+    void for_value_blocks(std::uint64_t n, const ExecutionPolicy& pol, Body&& body) {
+        for_blocks((n + kValueBlock - 1) / kValueBlock, n, pol, [&](std::uint64_t block) {
+            body(block * kValueBlock, std::min(n, (block + 1) * kValueBlock));
         });
     }
 
