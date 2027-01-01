@@ -112,6 +112,11 @@
   * `networkCentrality(algorithm = "local_pagerank")` takes the largest score over all groups; Python now takes that of the cell's own group. Consider the same in R.
 * `actionet-r` after bumping past D17 (node colors, 2026-12-31; see `context/DECISIONS.md` "Node colors use an oriented SVD"):
   * **Output change (T3):** `C_computeNodeColors` (`computeNodeColors` in `R/r_visualization.R`, called by `runACTIONet`) orients the left singular vectors of the coordinates. Colors change wherever LAPACK returned a vector with the other sign, then agree between platforms and with Python for the same coordinates. Regenerate R references and snapshots that store node colors, and note it in NEWS. No signature changed.
+* `actionet-r` and the new layout engine `layoutUmap` (D24, 2027-01-01; see `context/DECISIONS.md` "A second layout engine beside uwot"):
+  * **Until uwot is removed, nothing changes for R.** `layoutNetwork` and its R glue are unchanged. Build libactionet with `LIBACTIONET_WITH_UWOT=ON` (the default): an `OFF` build has no `layoutNetwork`.
+  * **At the removal (PL Stage 3):** `wr_visualization.cpp` and `r_visualization.R` call `layoutUmap`, through the `layoutNetwork(G, init, UmapLayoutParams, ExecutionPolicy)` overload that forwards to it, and `RcppExports` is regenerated. Layouts change (T3): regenerate R references and snapshots that store layouts or node colors, and note it in NEWS.
+  * Arguments at the removal: `leopold`, `leopold2`, `ai` and `aj` go; `pcg_rand`, `rng_type`, `grain_size` and `approx_pow` become deprecated no-ops; `opt_method = "sgd"` with `batch = TRUE` is an error (batch SGD fails at the default step size in both engines). `batch = FALSE` stays SGD in place.
+  * Consider R's default epochs: Python's `run_actionet` runs 200 epochs in 2D with the new engine, because 100 leave batch layouts of large datasets unconverged.
 
 ## Secondary
 * Compile to Windows x86
