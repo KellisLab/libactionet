@@ -677,6 +677,23 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 
 ---
 
+## Visualization
+
+### Node colors use an oriented SVD (D17, 2026-12-31)
+
+- `computeNodeColors` orients the three left singular vectors of the coordinates with `orient_columns`
+  (`utils_internal/utils_decomp.hpp`) before the Lab mapping: each is negated when its negative entries carry more of
+  its norm. U is oriented alone, not with V as `orient_svd` does, because the colors use only U.
+- The colors therefore do not depend on LAPACK's signs, which differed between Linux and macOS, and each node keeps
+  its color when the coordinates are reflected, rotated or reordered (up to rounding, for distinct singular values).
+  Orienting U with V would tie the colors to the orientation of the axes.
+- `orient_columns` is the private rule of `orthogonalization.cpp`'s correction basis, now shared; corrections are bitwise
+  unchanged.
+- T3 for the colors wherever a vector is flipped, in R too. Decision and evidence: the parent's `context/DECISIONS.md`,
+  "Node colors use an oriented SVD".
+
+---
+
 ## Annotation
 
 ### Feature specificity shifts by the minimum, in every path (2026-12-31)

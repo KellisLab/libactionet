@@ -488,6 +488,17 @@ void orient_svd(arma::mat& U, arma::mat& V) {
     }
 }
 
+void orient_columns(arma::mat& U) {
+    for (arma::uword i = 0; i < U.n_cols; ++i) {
+        double balance = 0.0;
+        for (arma::uword r = 0; r < U.n_rows; ++r) {
+            const double val = U(r, i);
+            balance += val > 0.0 ? val * val : -val * val;
+        }
+        if (balance < 0.0) U.col(i) *= -1.0;
+    }
+}
+
 void check_svd_axis_dimensions(arma::uword rows, arma::uword cols, const char* label) {
     constexpr arma::uword INT_MAX_UW = static_cast<arma::uword>(std::numeric_limits<int>::max());
     if (rows <= INT_MAX_UW && cols <= INT_MAX_UW) {
