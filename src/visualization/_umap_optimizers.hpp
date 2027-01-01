@@ -1,13 +1,11 @@
 #ifndef ACTIONET_VISUALIZATION_UMAP_OPTIMIZERS_HPP
 #define ACTIONET_VISUALIZATION_UMAP_OPTIMIZERS_HPP
 
-// The optimizer step of batch mode (spec §9), per coordinate, in float. g is the batch gradient
-// accumulator, the negative gradient of the epoch objective, so both steps add to y.
-//
-//   SGD:  y <- y + alpha_e g
-//   Adam (Kingma and Ba 2015, Algorithm 1, on the loss gradient -g), with step count tau = e + 1:
-//         m1 <- beta1 m1 + (1 - beta1) g,   m2 <- beta2 m2 + (1 - beta2) g^2,
-//         y  <- y + alpha_e (m1 c1) / (sqrt(m2 c2) + eps),   c1 = 1 / (1 - beta1^tau), c2 = 1 / (1 - beta2^tau).
+// The optimizer step of batch mode (spec §9.3), per coordinate, in float: Adam (Kingma and Ba 2015,
+// Algorithm 1, on the loss gradient -g). g is the batch gradient accumulator, the negative gradient of the
+// epoch objective, so the step adds to y. With step count tau = e + 1:
+//     m1 <- beta1 m1 + (1 - beta1) g,   m2 <- beta2 m2 + (1 - beta2) g^2,
+//     y  <- y + alpha_e (m1 c1) / (sqrt(m2 c2) + eps),   c1 = 1 / (1 - beta1^tau), c2 = 1 / (1 - beta2^tau).
 
 #include <cmath>
 
@@ -58,9 +56,6 @@ inline void adam_step(float& y, float g, float& m1, float& m2, float alpha_e, co
     const float m2_hat = m2 * k.c2;
     y = y + alpha_e * (m1_hat / (std::sqrt(m2_hat) + k.eps));
 }
-
-/// One SGD step of coordinate y.
-inline void sgd_step(float& y, float g, float alpha_e) noexcept { y = y + alpha_e * g; }
 
 } // namespace actionet::umap_internal
 

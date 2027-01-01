@@ -82,9 +82,7 @@ struct EpochContext {
 void batch_gradient(PreparedEdges& E, const float* Y, int d, const EpochContext& ctx, float eta, float* grad,
                     const ExecutionPolicy& pol);
 
-/// Pass B of a batch epoch: one SGD step, or one Adam step (with its moments m1, m2), of each of the
-/// `count` coordinates.
-void sgd_pass(float* Y, const float* grad, std::int64_t count, float alpha_e, const ExecutionPolicy& pol);
+/// Pass B of a batch epoch: one Adam step (with its moments m1, m2) of each of the `count` coordinates.
 void adam_pass(float* Y, const float* grad, float* m1, float* m2, std::int64_t count, float alpha_e,
                const AdamStepConstants& k, const ExecutionPolicy& pol);
 

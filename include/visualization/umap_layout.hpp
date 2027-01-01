@@ -20,12 +20,11 @@
 namespace actionet {
 
 enum class UmapMethod : std::uint8_t { Umap = 0, Tumap = 1, LargeVis = 2 };
-enum class UmapOptimizer : std::uint8_t { Adam = 0, Sgd = 1 };
 
 /// @brief Default weight of the attractive terms against the repulsive ones in batch mode.
 ///
 /// 2 gives the balance of the in-place mode on a symmetric graph, where every due undirected edge
-/// moves each of its endpoints twice.
+/// moves each of its endpoints twice. The Python front-end always uses it.
 constexpr double kBatchAttractionScale = 2.0;
 
 /// @brief Parameters of layoutUmap. A plain value type; the defaults are those of the Python
@@ -41,14 +40,12 @@ struct UmapLayoutParams {
     double learning_rate = 1.0;       // (0, 1e6]
     double repulsion_strength = 1.0;  // gamma: 0, or [1e-30, 1e6]
     double negative_sample_rate = 3.0;  // [1e-6, 100]
-    bool approx_pow = true;           // Umap: s^(b-1) as exp2f((b-1) log2f(s))
-    bool batch = true;                // batch mode (deterministic); false: in place (Hogwild SGD)
-    UmapOptimizer optimizer = UmapOptimizer::Adam;  // batch mode only; in place is always SGD
+    bool batch = true;                // batch mode: Adam, deterministic; false: in place (Hogwild SGD)
     double alpha = -1.0;              // step size; negative: learning_rate; positive: <= 1e6
-    double beta1 = 0.5;               // Adam, [0, 1)
-    double beta2 = 0.9;               // Adam, [0, 1)
-    double eps = 1e-7;                // Adam, [FLT_MIN, 1]
-    double batch_attraction_scale = kBatchAttractionScale;  // batch mode, (0, 1e6]
+    double beta1 = 0.5;               // Adam (batch mode), [0, 1)
+    double beta2 = 0.9;               // Adam (batch mode), [0, 1)
+    double eps = 1e-7;                // Adam (batch mode), [FLT_MIN, 1]
+    double batch_attraction_scale = kBatchAttractionScale;  // batch mode, (0, 1e6]; 2 from Python
     std::uint64_t seed = 0;           // the seed of the draws (ExecutionPolicy::seed is not used)
     bool verbose = true;              // ANDed with ExecutionPolicy::verbose
 };
@@ -79,10 +76,12 @@ UmapLayoutResolved resolveUmapLayout(const UmapLayoutParams& params, std::int64_
 ///             `deterministic` forces the in-place mode onto one thread; batch mode is bitwise
 ///             identical for every thread count. `seed` is not used: see UmapLayoutParams::seed.
 ///
+/// Batch mode takes one Adam step per epoch; the in-place mode is plain SGD. The power s^(b-1) of
+/// the umap terms is computed exactly (std::pow in float).
+///
 /// Throws std::invalid_argument for invalid input, Cancelled when cancelled, and
 /// std::runtime_error when the optimization diverged (non-finite coordinates; lower alpha or
-/// learning_rate). In batch mode the clip bounds each term and not the summed step, so batch SGD
-/// needs a smaller step size than in-place SGD.
+/// learning_rate).
 void layoutUmap(const SparseView& G, const DenseView& init, DenseView out, const UmapLayoutParams& params,
                 const ExecutionPolicy& pol);
 

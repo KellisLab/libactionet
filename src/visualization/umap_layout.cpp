@@ -335,13 +335,6 @@ void batch_gradient(PreparedEdges& E, const float* Y, int d, const EpochContext&
     }
 }
 
-void sgd_pass(float* Y, const float* grad, std::int64_t count, float alpha_e, const ExecutionPolicy& pol) {
-    parallel_for_safe(0, n_tasks(count, kCoordsPerTask), pol, Schedule::Static(), [&](std::ptrdiff_t t) {
-        const std::int64_t x1 = std::min(count, (t + 1) * kCoordsPerTask);
-        for (std::int64_t x = t * kCoordsPerTask; x < x1; ++x) sgd_step(Y[x], grad[x], alpha_e);
-    });
-}
-
 void adam_pass(float* Y, const float* grad, float* m1, float* m2, std::int64_t count, float alpha_e,
                const AdamStepConstants& k, const ExecutionPolicy& pol) {
     parallel_for_safe(0, n_tasks(count, kCoordsPerTask), pol, Schedule::Static(), [&](std::ptrdiff_t t) {
@@ -377,8 +370,6 @@ const char* method_name(UmapMethod m) {
 void check_params(const UmapLayoutParams& p) {
     throw_if(static_cast<unsigned>(p.method) > static_cast<unsigned>(UmapMethod::LargeVis),
              "layoutUmap: method must be Umap, Tumap or LargeVis, got value ", static_cast<unsigned>(p.method));
-    throw_if(static_cast<unsigned>(p.optimizer) > static_cast<unsigned>(UmapOptimizer::Sgd),
-             "layoutUmap: optimizer must be Adam or Sgd, got value ", static_cast<unsigned>(p.optimizer));
     throw_if(p.n_components < 1, "layoutUmap: n_components must be at least 1, got ", p.n_components);
     throw_if(!(p.spread >= kMinSpread && p.spread <= kMaxSpread), "layoutUmap: spread must lie in [", kMinSpread,
              ", ", kMaxSpread, "], got ", p.spread);
@@ -565,18 +556,16 @@ void write_out(const float* Y, std::int64_t n, int d, DenseView out, const Execu
 
 void print_header(const UmapLayoutParams& p, const UmapLayoutResolved& R, std::int64_t n, std::uint64_t m,
                   std::int64_t nnz) {
-    const char* opt = !p.batch ? "sgd" : p.optimizer == UmapOptimizer::Adam ? "adam" : "sgd";
     if (p.batch) {
         stderr_printf("layoutUmap: %s, %lld vertices, %llu of %lld stored edges kept, %d dimensions, a = %.6g, "
-                      "b = %.6g, %d epochs, %s in batch mode (attraction scale %g)\n",
+                      "b = %.6g, %d epochs, adam in batch mode (attraction scale %g)\n",
                       method_name(p.method), static_cast<long long>(n), static_cast<unsigned long long>(m),
-                      static_cast<long long>(nnz), p.n_components, R.a, R.b, R.n_epochs, opt,
-                      p.batch_attraction_scale);
+                      static_cast<long long>(nnz), p.n_components, R.a, R.b, R.n_epochs, p.batch_attraction_scale);
     } else {
         stderr_printf("layoutUmap: %s, %lld vertices, %llu of %lld stored edges kept, %d dimensions, a = %.6g, "
-                      "b = %.6g, %d epochs, %s in place\n",
+                      "b = %.6g, %d epochs, sgd in place\n",
                       method_name(p.method), static_cast<long long>(n), static_cast<unsigned long long>(m),
-                      static_cast<long long>(nnz), p.n_components, R.a, R.b, R.n_epochs, opt);
+                      static_cast<long long>(nnz), p.n_components, R.a, R.b, R.n_epochs);
     }
     FLUSH;
 }
@@ -647,12 +636,11 @@ void layoutUmap(const SparseView& G, const DenseView& init, DenseView out, const
         EpochContext ctx;
         ctx.rate = static_cast<float>(params.negative_sample_rate);
         ctx.key = stream_key(params.seed);
-        ctx.terms = make_term_constants(params.method, R.a, R.b, params.repulsion_strength, params.approx_pow);
-        const bool adam = params.batch && params.optimizer == UmapOptimizer::Adam;
+        ctx.terms = make_term_constants(params.method, R.a, R.b, params.repulsion_strength);
         const auto eta = static_cast<float>(params.batch_attraction_scale);
-        std::vector<float> grad, m1, m2;
-        if (params.batch) grad.assign(static_cast<std::size_t>(count), 0.0f);
-        if (adam) {
+        std::vector<float> grad, m1, m2;  // batch mode: the gradient and Adam's moments
+        if (params.batch) {
+            grad.assign(static_cast<std::size_t>(count), 0.0f);
             m1.assign(static_cast<std::size_t>(count), 0.0f);
             m2.assign(static_cast<std::size_t>(count), 0.0f);
         }
@@ -667,11 +655,7 @@ void layoutUmap(const SparseView& G, const DenseView& init, DenseView out, const
             const auto alpha_e = static_cast<float>(R.alpha * (1.0 - static_cast<double>(e) / N));
             if (params.batch) {
                 batch_gradient(E, Y.data(), d, ctx, eta, grad.data(), pol);
-                if (adam) {
-                    adam_pass(Y.data(), grad.data(), m1.data(), m2.data(), count, alpha_e, moments.next(), pol);
-                } else {
-                    sgd_pass(Y.data(), grad.data(), count, alpha_e, pol);
-                }
+                adam_pass(Y.data(), grad.data(), m1.data(), m2.data(), count, alpha_e, moments.next(), pol);
             } else {
                 inplace_epoch(E, Y.data(), d, ctx, alpha_e, pol);
             }

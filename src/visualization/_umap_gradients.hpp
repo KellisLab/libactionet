@@ -8,7 +8,7 @@
 // kappa = -2 l'(s) for the term's potential l, so h is the negative gradient of l(|y_i - y_t|^2)
 // with respect to y_i. All arithmetic is in float.
 //
-//   umap:     Q = s^(b-1), P = Q s, D = 1 + a P;
+//   umap:     Q = s^(b-1) (std::pow in float), P = Q s, D = 1 + a P;
 //             kappa_att = -(2ab Q) / D,   kappa_rep = 2 gamma b / ((eps + s) D),  eps = 0.001
 //   tumap:    umap with a = b = 1: kappa_att = -2 / (1 + s), kappa_rep = 2 gamma / ((eps + s)(1 + s))
 //   largevis: kappa_att = -2 / (1 + s),  kappa_rep = 2 gamma / ((1 + s)(eps + s)),  eps = 0.1
@@ -40,14 +40,12 @@ struct TermConstants {
     float c_rep = 2.0f;       // umap: 2 gamma b; tumap and largevis: 2 gamma
     float pole = kUmapPoleOffset;  // eps of the repulsive coefficient (0 in the tests' closed forms)
     float clip = kTermClip;   // +infinity removes the clip (tests)
-    bool approx_pow = true;   // umap: Q = exp2f((b - 1) log2f(s))
 };
 
 /// The constants of a call: a and b as resolved (ignored except for umap), gamma = repulsion_strength.
-inline TermConstants make_term_constants(UmapMethod method, double a, double b, double gamma, bool approx_pow) {
+inline TermConstants make_term_constants(UmapMethod method, double a, double b, double gamma) {
     TermConstants k;
     k.method = method;
-    k.approx_pow = approx_pow;
     if (method == UmapMethod::Umap) {
         const float b_f = static_cast<float>(b);
         k.a = static_cast<float>(a);
@@ -73,11 +71,8 @@ inline float clip_component(float x, float bound) noexcept {
     return y;
 }
 
-/// Q = s^(b-1) for umap.
-inline float umap_power(float s, const TermConstants& k) noexcept {
-    if (k.approx_pow) return std::exp2(k.b_minus_1 * std::log2(s));
-    return std::pow(s, k.b_minus_1);
-}
+/// Q = s^(b-1) for umap: the float overload of std::pow.
+inline float umap_power(float s, const TermConstants& k) noexcept { return std::pow(s, k.b_minus_1); }
 
 // Coefficients for s > 0, one per method, so the per-row loops can be specialized.
 template <UmapMethod M>

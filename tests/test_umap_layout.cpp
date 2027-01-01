@@ -46,7 +46,6 @@ using actionet::SparseFormat;
 using actionet::SparseView;
 using actionet::UmapLayoutParams;
 using actionet::UmapMethod;
-using actionet::UmapOptimizer;
 namespace ui = actionet::umap_internal;
 
 constexpr UmapMethod kMethods[] = {UmapMethod::Umap, UmapMethod::Tumap, UmapMethod::LargeVis};
@@ -358,25 +357,23 @@ void test_u2_terms() {
                                              {0.09567094608, 3.891458008}};
     bool fd_ok = true;
     std::string details;
-    for (const bool approx : {true, false}) {
-        for (const UmapMethod m : kMethods) {
-            for (const auto& [a, b] : ab) {
-                if (m != UmapMethod::Umap && a != ab[0].first) continue;
-                for (const double gamma : {1.0, 0.5}) {
-                    ui::TermConstants k = ui::make_term_constants(m, a, b, gamma, approx);
-                    k.clip = std::numeric_limits<float>::infinity();
-                    const double af = m == UmapMethod::Umap ? static_cast<float>(a) : 1.0;
-                    const double bf = m == UmapMethod::Umap ? static_cast<float>(b) : 1.0;
-                    const double real_eps = k.pole;
-                    for (const int d : {2, 3}) {
-                        for (const double s : ss) {
-                            fd_ok &= term_matches_fd(k, true, af, bf, gamma, 0.0, d, s, rng, details);
-                            ui::TermConstants k0 = k;
-                            k0.pole = 0.0f;
-                            fd_ok &= term_matches_fd(k0, false, af, bf, gamma, 0.0, d, s, rng, details);
-                            if (m != UmapMethod::Umap) {
-                                fd_ok &= term_matches_fd(k, false, af, bf, gamma, real_eps, d, s, rng, details);
-                            }
+    for (const UmapMethod m : kMethods) {
+        for (const auto& [a, b] : ab) {
+            if (m != UmapMethod::Umap && a != ab[0].first) continue;
+            for (const double gamma : {1.0, 0.5}) {
+                ui::TermConstants k = ui::make_term_constants(m, a, b, gamma);
+                k.clip = std::numeric_limits<float>::infinity();
+                const double af = m == UmapMethod::Umap ? static_cast<float>(a) : 1.0;
+                const double bf = m == UmapMethod::Umap ? static_cast<float>(b) : 1.0;
+                const double real_eps = k.pole;
+                for (const int d : {2, 3}) {
+                    for (const double s : ss) {
+                        fd_ok &= term_matches_fd(k, true, af, bf, gamma, 0.0, d, s, rng, details);
+                        ui::TermConstants k0 = k;
+                        k0.pole = 0.0f;
+                        fd_ok &= term_matches_fd(k0, false, af, bf, gamma, 0.0, d, s, rng, details);
+                        if (m != UmapMethod::Umap) {
+                            fd_ok &= term_matches_fd(k, false, af, bf, gamma, real_eps, d, s, rng, details);
                         }
                     }
                 }
@@ -386,33 +383,29 @@ void test_u2_terms() {
     report(fd_ok, "U2(1) unclipped terms match central differences of their potentials (rtol 1e-4)", details);
 
     bool pole_ok = true;
-    for (const bool approx : {true, false}) {
-        for (const UmapMethod m : kMethods) {
-            const ui::TermConstants k = ui::make_term_constants(m, 0.58, 1.33, 0.7, approx);
-            ui::TermConstants k0 = k;
-            k0.pole = 0.0f;
-            for (const double s : ss) {
-                const auto sf = static_cast<float>(s);
-                const double lhs = static_cast<double>(ui::repulsion_coefficient(sf, k)) * (k.pole + sf) / sf;
-                const double rhs = ui::repulsion_coefficient(sf, k0);
-                pole_ok &= close_rel(lhs, rhs, 1e-6);
-            }
+    for (const UmapMethod m : kMethods) {
+        const ui::TermConstants k = ui::make_term_constants(m, 0.58, 1.33, 0.7);
+        ui::TermConstants k0 = k;
+        k0.pole = 0.0f;
+        for (const double s : ss) {
+            const auto sf = static_cast<float>(s);
+            const double lhs = static_cast<double>(ui::repulsion_coefficient(sf, k)) * (k.pole + sf) / sf;
+            const double rhs = ui::repulsion_coefficient(sf, k0);
+            pole_ok &= close_rel(lhs, rhs, 1e-6);
         }
     }
     report(pole_ok, "U2(2) kappa_rep(s; eps) (eps + s) / s equals kappa_rep(s; 0) to float precision");
 
     bool zero_ok = true;
-    for (const bool approx : {true, false}) {
-        for (const UmapMethod m : kMethods) {
-            const ui::TermConstants k = ui::make_term_constants(m, 1.93, 0.79, 1.0, approx);
-            const float y[3] = {0.5f, -1.0f, 2.0f};
-            float g[3] = {0, 0, 0}, scratch[3];
-            ui::add_attraction<UmapMethod::Umap, 3>(y, y, 3, k, 2.0f, g, scratch);
-            ui::add_repulsion<UmapMethod::Umap, 3>(y, y, 3, k, g, scratch);
-            ui::add_attraction<UmapMethod::Tumap, 0>(y, y, 3, k, 1.0f, g, scratch);
-            ui::add_repulsion<UmapMethod::LargeVis, 0>(y, y, 3, k, g, scratch);
-            zero_ok &= g[0] == 0.0f && g[1] == 0.0f && g[2] == 0.0f && !std::signbit(g[0]);
-        }
+    for (const UmapMethod m : kMethods) {
+        const ui::TermConstants k = ui::make_term_constants(m, 1.93, 0.79, 1.0);
+        const float y[3] = {0.5f, -1.0f, 2.0f};
+        float g[3] = {0, 0, 0}, scratch[3];
+        ui::add_attraction<UmapMethod::Umap, 3>(y, y, 3, k, 2.0f, g, scratch);
+        ui::add_repulsion<UmapMethod::Umap, 3>(y, y, 3, k, g, scratch);
+        ui::add_attraction<UmapMethod::Tumap, 0>(y, y, 3, k, 1.0f, g, scratch);
+        ui::add_repulsion<UmapMethod::LargeVis, 0>(y, y, 3, k, g, scratch);
+        zero_ok &= g[0] == 0.0f && g[1] == 0.0f && g[2] == 0.0f && !std::signbit(g[0]);
     }
     report(zero_ok, "U2(3) a term with s = 0 contributes nothing");
 
@@ -516,7 +509,7 @@ void test_u3_batch_fd() {
                         ui::EpochContext ctx;
                         ctx.rate = 3.0f;
                         ctx.key = ui::stream_key(11);
-                        ctx.terms = ui::make_term_constants(m, a, b, gamma, true);
+                        ctx.terms = ui::make_term_constants(m, a, b, gamma);
                         ctx.terms.clip = std::numeric_limits<float>::infinity();
                         if (!real_eps) ctx.terms.pole = 0.0f;
                         const double eps = ctx.terms.pole;
@@ -916,23 +909,19 @@ void test_u7_determinism() {
     bool batch_ok = true;
     std::string details;
     for (const UmapMethod m : kMethods) {
-        for (const UmapOptimizer opt : {UmapOptimizer::Adam, UmapOptimizer::Sgd}) {
-            for (const int d : {2, 3}) {
-                UmapLayoutParams p = quiet_params();
-                p.method = m;
-                p.optimizer = opt;
-                p.n_components = d;
-                p.n_epochs = 20;
-                p.seed = 5;
-                if (opt == UmapOptimizer::Sgd) p.learning_rate = 0.05;
-                const arma::mat ref = run(csr.view(), init, p, quiet(1));
-                bool same = ref.is_finite();
-                for (const int threads : {2, 4, 8}) same &= bitwise(ref, run(csr.view(), init, p, quiet(threads)));
-                same &= bitwise(ref, run(csc.view(), init, p, quiet(4)));
-                same &= bitwise(ref, run(csr64.view(), init, p, quiet(8)));
-                if (!same) details += std::string(name_of(m)) + (opt == UmapOptimizer::Adam ? " adam" : " sgd") + "; ";
-                batch_ok &= same;
-            }
+        for (const int d : {2, 3}) {
+            UmapLayoutParams p = quiet_params();
+            p.method = m;
+            p.n_components = d;
+            p.n_epochs = 20;
+            p.seed = 5;
+            const arma::mat ref = run(csr.view(), init, p, quiet(1));
+            bool same = ref.is_finite();
+            for (const int threads : {2, 4, 8}) same &= bitwise(ref, run(csr.view(), init, p, quiet(threads)));
+            same &= bitwise(ref, run(csc.view(), init, p, quiet(4)));
+            same &= bitwise(ref, run(csr64.view(), init, p, quiet(8)));
+            if (!same) details += std::string(name_of(m)) + " " + std::to_string(d) + "D; ";
+            batch_ok &= same;
         }
     }
     report(batch_ok && g.n * 2 >= 4 * 16384 && (g.n * 2) % 16384 != 0 && (g.n * 3) % 16384 != 0,
@@ -952,7 +941,7 @@ void test_u7_determinism() {
             }
             ui::EpochContext ctx;
             ctx.key = ui::stream_key(9);
-            ctx.terms = ui::make_term_constants(m, 0.58, 1.33, 1.0, true);
+            ctx.terms = ui::make_term_constants(m, 0.58, 1.33, 1.0);
             std::vector<float> grad(Y.size());
             std::vector<float> all;
             for (int e = 0; e < 5; ++e) {
@@ -1120,7 +1109,6 @@ void test_u10_validation() {
     };
     std::vector<std::pair<std::string, std::function<void(UmapLayoutParams&)>>> cases = {
         {"method cast", [](auto& p) { p.method = static_cast<UmapMethod>(3); }},
-        {"optimizer cast", [](auto& p) { p.optimizer = static_cast<UmapOptimizer>(2); }},
         {"n_components 0", [](auto& p) { p.n_components = 0; }},
         {"spread 0", [](auto& p) { p.spread = 0; }},
         {"spread 1e-4", [](auto& p) { p.spread = 1e-4; }},
@@ -1189,7 +1177,8 @@ void test_u10_validation() {
             [](auto& p) { p.repulsion_strength = 1e-30; },
             [](auto& p) { p.method = UmapMethod::Tumap; p.min_dist = 2.5; },
             [](auto& p) { p.alpha = -1e300; },
-            [](auto& p) { p.alpha = 1e6; p.optimizer = UmapOptimizer::Sgd; p.learning_rate = 1e6; },
+            [](auto& p) { p.alpha = 1e6; p.learning_rate = 1e6; },
+            [](auto& p) { p.alpha = 1e6; p.learning_rate = 1e6; p.batch = false; },
             [](auto& p) { p.eps = std::numeric_limits<float>::min(); p.beta1 = 0; p.beta2 = 0; },
             [](auto& p) { p.negative_sample_rate = 1e-6; },
             [](auto& p) { p.negative_sample_rate = 100; },
@@ -1316,7 +1305,7 @@ void test_u10_validation() {
            "U10 invalid backend, graph, init and out raise invalid_argument before any work", input_failed);
 }
 
-// ---- U11: optimizers ------------------------------------------------------------------------------
+// ---- U11: the Adam step ---------------------------------------------------------------------------
 
 // |out - ref| <= 4 FLT_EPSILON * sigma, with sigma the sum of the absolute values of the expression's terms
 // (spec §16.1, U11). It holds whether the compiler fuses a multiply-add or not. A bound in ulp of the
@@ -1326,21 +1315,9 @@ bool within_term_bound(float out, double ref, double sigma) {
     return std::fabs(static_cast<double>(out) - ref) <= 4.0 * std::numeric_limits<float>::epsilon() * sigma;
 }
 
-void test_u11_optimizers() {
+void test_u11_adam() {
     std::mt19937_64 rng(11);
     std::normal_distribution<double> normal;
-    bool sgd_ok = true;
-    for (int trial = 0; trial < 1000; ++trial) {
-        const auto y = static_cast<float>(normal(rng));
-        const auto g = static_cast<float>(normal(rng));
-        const auto alpha = static_cast<float>(std::fabs(normal(rng)));
-        float out = y;
-        ui::sgd_step(out, g, alpha);
-        const double step = static_cast<double>(alpha) * g;
-        sgd_ok &= within_term_bound(out, static_cast<double>(y) + step, std::fabs(y) + std::fabs(step));
-    }
-    report(sgd_ok, "U11 the SGD step y + alpha g, within 4 eps (|y| + |alpha g|)");
-
     bool adam_ok = true, first_ok = true, zero_beta_ok = true;
     struct Betas {
         double beta1, beta2, eps;
@@ -1639,16 +1616,7 @@ void test_u13_output() {
             diverged = std::string(err.what()).find("diverged") != std::string::npos;
         }
         report(diverged && bitwise(out, before),
-               "U13(6a) a diverging Adam run throws runtime_error and leaves out unchanged");
-        q.optimizer = UmapOptimizer::Sgd;
-        q.learning_rate = 1.0;
-        q.alpha = 1e6;
-        bool finite_sgd = false;
-        try {
-            finite_sgd = run(arrays.view(), init4, q, quiet(2)).is_finite();
-        } catch (...) {
-        }
-        report(finite_sgd, "U13(6b) batch SGD at alpha = 1e6 stays finite");
+               "U13(6) a diverging Adam run throws runtime_error and leaves out unchanged");
     }
 }
 
@@ -1781,20 +1749,16 @@ void test_u14_quality() {
     bool ok = true;
     std::string details = "init " + std::to_string(init_purity) + " / " + std::to_string(init_np) + "; ";
     for (const UmapMethod m : kMethods) {
-        for (int mode = 0; mode < 3; ++mode) {
+        for (const bool batch : {true, false}) {
             UmapLayoutParams p = quiet_params();
             p.method = m;
-            if (mode == 1) {
-                p.optimizer = UmapOptimizer::Sgd;
-                p.learning_rate = 0.1;
-            }
-            if (mode == 2) p.batch = false;
-            const arma::mat Y = run(csr.view(), data.init, p, quiet(mode == 2 ? 1 : 4));
+            p.batch = batch;
+            const arma::mat Y = run(csr.view(), data.init, p, quiet(batch ? 4 : 1));
             const auto [purity, np] = quality(data, Y);
             const bool pass = purity >= 0.9 && np >= 0.2 && np >= 10 * init_np;
             ok &= pass;
-            details += std::string(name_of(m)) + (mode == 0 ? " adam " : mode == 1 ? " sgd " : " in-place ") +
-                       std::to_string(purity) + " / " + std::to_string(np) + "; ";
+            details += std::string(name_of(m)) + (batch ? " adam " : " in-place ") + std::to_string(purity) + " / " +
+                       std::to_string(np) + "; ";
         }
     }
     report(ok, "U14 quality floors on the ring of clusters (purity >= 0.9, preservation >= 0.2 and >= 10x the init)",
@@ -1852,7 +1816,7 @@ void test_u16_inplace() {
             const arma::mat out = run(csr.view(), init, p, quiet(1));
 
             const actionet::UmapLayoutResolved R = actionet::resolveUmapLayout(p, 2);
-            const ui::TermConstants k = ui::make_term_constants(m, R.a, R.b, p.repulsion_strength, p.approx_pow);
+            const ui::TermConstants k = ui::make_term_constants(m, R.a, R.b, p.repulsion_strength);
             float Y[2][2] = {{static_cast<float>(init(0, 0)), static_cast<float>(init(0, 1))},
                              {static_cast<float>(init(1, 0)), static_cast<float>(init(1, 1))}};
             const float rate = static_cast<float>(p.negative_sample_rate);
@@ -1922,7 +1886,7 @@ void test_u17_schedule_across_epochs() {
         ui::EpochContext ctx;
         ctx.rate = static_cast<float>(rate);
         ctx.key = ui::stream_key(3);
-        ctx.terms = ui::make_term_constants(UmapMethod::Umap, 0.58, 1.33, 0.0, true);
+        ctx.terms = ui::make_term_constants(UmapMethod::Umap, 0.58, 1.33, 0.0);
         ExecutionPolicy pol = quiet(batch ? 4 : 1);
         pol.deterministic = true;
         try {
@@ -2001,7 +1965,7 @@ void test_u18_clip_placement() {
         ui::PreparedEdges E = ui::prepare_edges(csr.view(), 10, 3.0, quiet());
         ui::EpochContext ctx;
         ctx.key = ui::stream_key(1);
-        ctx.terms = ui::make_term_constants(UmapMethod::Umap, a, 1.0, 0.0, true);  // clip bound 4
+        ctx.terms = ui::make_term_constants(UmapMethod::Umap, a, 1.0, 0.0);  // clip bound 4
         std::vector<float> grad(Y.size());
         ui::batch_gradient(E, Y.data(), d, ctx, 2.0f, grad.data(), quiet(2));
         std::vector<float> x;  // the x-gradient of each head
@@ -2048,7 +2012,7 @@ int main() {
     test_u8_cancellation();
     test_u9_offsets();
     test_u10_validation();
-    test_u11_optimizers();
+    test_u11_adam();
     test_u12_verbose();
     test_u13_output();
     test_u14_quality();
