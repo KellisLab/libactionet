@@ -1,4 +1,4 @@
-// Tests of the UMAP / t-UMAP / LargeVis layout engine layoutUmap: the obligations U1-U16 of
+// Tests of the UMAP / t-UMAP / LargeVis layout engine layoutUmap: the obligations U1-U18 of
 // plans/core_cleanup/PL_umap_layout_spec.md (python repository), §16.1.
 //
 // Build with -DLIBACTIONET_BUILD_TESTS=ON. Run: ./test_umap_layout
@@ -907,7 +907,8 @@ void test_u6_prepare() {
 // ---- U7: determinism ----------------------------------------------------------------------------
 
 void test_u7_determinism() {
-    const Graph g = random_symmetric_graph(3000, 8, 7);
+    // n d >= 4 x 16384 for d = 2 and 3, so that pass B runs several of its fixed blocks, the last one partial.
+    const Graph g = random_symmetric_graph(33000, 8, 7);
     const auto csr = csr_arrays<std::int32_t, float>(g);
     const auto csr64 = csr_arrays<std::int32_t, double>(g);
     const auto csc = csc_arrays<std::int64_t, float>(g);
@@ -921,7 +922,7 @@ void test_u7_determinism() {
                 p.method = m;
                 p.optimizer = opt;
                 p.n_components = d;
-                p.n_epochs = 30;
+                p.n_epochs = 20;
                 p.seed = 5;
                 if (opt == UmapOptimizer::Sgd) p.learning_rate = 0.05;
                 const arma::mat ref = run(csr.view(), init, p, quiet(1));
@@ -934,7 +935,9 @@ void test_u7_determinism() {
             }
         }
     }
-    report(batch_ok, "U7 batch output is bitwise equal at 1, 2, 4 and 8 threads, for CSR and CSC, float32 and float64",
+    report(batch_ok && g.n * 2 >= 4 * 16384 && (g.n * 2) % 16384 != 0 && (g.n * 3) % 16384 != 0,
+           "U7 batch output is bitwise equal at 1, 2, 4 and 8 threads, for CSR and CSC, float32 and float64 "
+           "(n d >= 4 x 16384: several pass-B blocks, the last one partial)",
            details);
 
     bool grad_ok = true;
@@ -1272,6 +1275,14 @@ void test_u10_validation() {
                "out strides whose products overflow");
         expect(out_rejected(actionet::dense_view(buf.data(), 3, 2, -huge, huge), actionet::view_of(init), G, quiet()),
                "out negative strides whose products overflow");
+        // Distinct elements, but an extent beyond 64 bits: no view of real memory looks like this.
+        expect(out_rejected(actionet::dense_view(buf.data(), 3, 2, huge, 1), actionet::view_of(init), G, quiet()),
+               "out whose extent overflows");
+        expect(out_rejected(actionet::dense_view(buf.data(), 3, 2, -huge, 1), actionet::view_of(init), G, quiet()),
+               "out whose negative extent overflows");
+        expect(out_rejected(writable_f(out), actionet::dense_view(static_cast<const double*>(buf.data()), 3, 3, huge, 1),
+                            G, quiet()),
+               "init whose extent overflows");
         arma::mat shared(3, 4, arma::fill::randn);
         const DenseView shared_init = actionet::view_of(shared);
         expect(out_rejected(actionet::dense_view_f(shared.colptr(2), 3, 2), shared_init, G, quiet()), "out overlaps init");
@@ -1282,11 +1293,38 @@ void test_u10_validation() {
         expect(out_rejected(actionet::dense_view_f(values.data(), 3, 2), actionet::view_of(init), on_values, quiet()),
                "out overlaps the graph's values");
     }
+    {
+        // A length-1 axis ignores its stride, but the other axis still needs a nonzero one.
+        std::vector<double> buf(8, 0.0);
+        UmapLayoutParams p1 = p0;
+        p1.n_components = 1;
+        expect(throws_invalid_argument([&] {
+                   actionet::layoutUmap(G, actionet::view_of(init), actionet::dense_view(buf.data(), 3, 1, 0, 1), p1,
+                                        quiet());
+               }),
+               "n x 1 out with rs = 0");
+        const Graph one = from_rows({{}});
+        const auto single = csr_arrays<std::int32_t, float>(one);
+        const arma::mat init1 = random_init(1, 2, 3);
+        expect(throws_invalid_argument([&] {
+                   actionet::layoutUmap(single.view(), actionet::view_of(init1),
+                                        actionet::dense_view(buf.data(), 1, 2, 1, 0), p0, quiet());
+               }),
+               "1 x d out with cs = 0");
+    }
     report(inputs_ok && bitwise(out, before),
            "U10 invalid backend, graph, init and out raise invalid_argument before any work", input_failed);
 }
 
 // ---- U11: optimizers ------------------------------------------------------------------------------
+
+// |out - ref| <= 4 FLT_EPSILON * sigma, with sigma the sum of the absolute values of the expression's terms
+// (spec §16.1, U11). It holds whether the compiler fuses a multiply-add or not. A bound in ulp of the
+// result does not: without fusing, y + alpha g is rounded twice, and when the terms nearly cancel, the small
+// result can be many ulp from a once-rounded reference.
+bool within_term_bound(float out, double ref, double sigma) {
+    return std::fabs(static_cast<double>(out) - ref) <= 4.0 * std::numeric_limits<float>::epsilon() * sigma;
+}
 
 void test_u11_optimizers() {
     std::mt19937_64 rng(11);
@@ -1298,9 +1336,10 @@ void test_u11_optimizers() {
         const auto alpha = static_cast<float>(std::fabs(normal(rng)));
         float out = y;
         ui::sgd_step(out, g, alpha);
-        sgd_ok &= ulp_distance(out, static_cast<float>(static_cast<double>(y) + static_cast<double>(alpha) * g)) <= 4;
+        const double step = static_cast<double>(alpha) * g;
+        sgd_ok &= within_term_bound(out, static_cast<double>(y) + step, std::fabs(y) + std::fabs(step));
     }
-    report(sgd_ok, "U11 the SGD step y + alpha g, within 4 ulp");
+    report(sgd_ok, "U11 the SGD step y + alpha g, within 4 eps (|y| + |alpha g|)");
 
     bool adam_ok = true, first_ok = true, zero_beta_ok = true;
     struct Betas {
@@ -1321,28 +1360,31 @@ void test_u11_optimizers() {
             const double m2d = static_cast<double>(k.beta2) * m2 + static_cast<double>(k.one_minus_beta2) * g * g;
             const double step = m1d * k.c1 / (std::sqrt(m2d * k.c2) + k.eps);
             const double yd = static_cast<double>(y) + alpha * step;
-            const float y_before = y;
+            const float y_before = y, m1_before = m1, m2_before = m2;
             ui::adam_step(y, g, m1, m2, alpha, k);
-            adam_ok &= ulp_distance(m1, static_cast<float>(m1d)) <= 4 && ulp_distance(m2, static_cast<float>(m2d)) <= 4;
-            // Compare the step itself: y may be much larger than it.
-            const float moved_by = y - y_before;
-            adam_ok &= std::fabs(static_cast<double>(moved_by) - alpha * step) <=
-                       4 * std::numeric_limits<float>::epsilon() * (std::fabs(alpha * step) + std::fabs(yd));
+            adam_ok &= within_term_bound(m1, m1d,
+                                         std::fabs(static_cast<double>(k.beta1) * m1_before) +
+                                             std::fabs(static_cast<double>(k.one_minus_beta1) * g));
+            adam_ok &= within_term_bound(m2, m2d,
+                                         std::fabs(static_cast<double>(k.beta2) * m2_before) +
+                                             std::fabs(static_cast<double>(k.one_minus_beta2) * g * g));
+            adam_ok &= within_term_bound(y, yd, std::fabs(y_before) + std::fabs(alpha * step));
             if (tau == 1) {
+                // y starts at 0, so the step is alpha g / (|g| + eps).
                 const double expected = alpha * static_cast<double>(g) / (std::fabs(static_cast<double>(g)) + k.eps);
-                first_ok &= ulp_distance(y, static_cast<float>(expected)) <= 4;
+                first_ok &= within_term_bound(y, expected, std::fabs(expected));
             }
             if (bt.beta1 == 0.0 && bt.beta2 == 0.0) {
                 // The moments do not matter: every step starts afresh.
                 float y0 = 0.0f, n1 = 123.0f, n2 = 456.0f;
                 ui::adam_step(y0, g, n1, n2, alpha, k);
                 const double expected = alpha * static_cast<double>(g) / (std::fabs(static_cast<double>(g)) + k.eps);
-                zero_beta_ok &= ulp_distance(y0, static_cast<float>(expected)) <= 4 && k.c1 == 1.0f && k.c2 == 1.0f;
+                zero_beta_ok &= within_term_bound(y0, expected, std::fabs(expected)) && k.c1 == 1.0f && k.c2 == 1.0f;
             }
         }
     }
-    report(adam_ok, "U11 Adam steps and moments match a double replay of the float constants, within 4 ulp");
-    report(first_ok, "U11 at tau = 1 Adam moves by alpha g / (|g| + eps), within 4 ulp");
+    report(adam_ok, "U11 Adam steps and moments match a double replay of the float constants, within 4 eps of their terms");
+    report(first_ok, "U11 at tau = 1 Adam moves by alpha g / (|g| + eps), within 4 eps of the step");
     report(zero_beta_ok, "U11 beta1 = beta2 = 0: c = 1 and every step is alpha g / (|g| + eps)");
 
     UmapLayoutParams p = quiet_params();
@@ -1523,6 +1565,46 @@ void test_u13_output() {
                              writable_f(out32), p, quiet(3));
         ok &= bitwise(out32, run(csr.view(), widened, p, quiet(1))) && bitwise(out32, ref);
         report(ok, "U13(4) strided and negative-stride init and out, and float32 init, give the same layout");
+    }
+    {
+        // V4: the stride of a length-1 axis is ignored, and an empty out is accepted whatever its strides
+        // and data pointer.
+        bool ok = true;
+        UmapLayoutParams p1 = p;
+        p1.n_components = 1;
+        const arma::mat ref1 = run(csr.view(), init, p1, quiet(3));
+        for (const std::int64_t cs : {std::int64_t(0), std::int64_t(1000000000)}) {
+            std::vector<double> obuf(static_cast<std::size_t>(n), -1.0);
+            actionet::layoutUmap(csr.view(), actionet::view_of(init), actionet::dense_view(obuf.data(), n, 1, 1, cs), p1,
+                                 quiet(3));
+            for (std::int64_t i = 0; i < n; ++i) ok &= obuf[i] == ref1(i, 0);
+        }
+        const Graph one = from_rows({{}});
+        const auto single = csr_arrays<std::int32_t, float>(one);
+        const arma::mat init1 = random_init(1, 3, 4);
+        UmapLayoutParams p3 = p;
+        p3.n_components = 3;
+        for (const std::int64_t rs : {std::int64_t(0), std::int64_t(1000000000), std::int64_t(2)}) {
+            std::vector<double> obuf(3, -1.0);
+            actionet::layoutUmap(single.view(), actionet::view_of(init1), actionet::dense_view(obuf.data(), 1, 3, rs, 1),
+                                 p3, quiet());
+            for (int c = 0; c < 3; ++c) ok &= obuf[c] == static_cast<double>(static_cast<float>(init1(0, c)));
+        }
+        const Graph empty;
+        const auto none = csr_arrays<std::int32_t, float>(empty);
+        const arma::mat init0(0, 2);
+        const std::int64_t strides[][2] = {{1, 0}, {0, 0}, {-5, 1000000000}};
+        for (const auto& st : strides) {
+            for (double* data : {static_cast<double*>(nullptr), reinterpret_cast<double*>(std::uintptr_t(8))}) {
+                try {
+                    actionet::layoutUmap(none.view(), actionet::view_of(init0), actionet::dense_view(data, 0, 2, st[0], st[1]),
+                                         quiet_params(), quiet());
+                } catch (...) {
+                    ok = false;
+                }
+            }
+        }
+        report(ok, "U13(4) an out with a length-1 axis of any stride, and an empty out with any strides, are accepted");
     }
     bool finite = true;
     for (const UmapMethod m : kMethods) {
@@ -1781,9 +1863,10 @@ void test_u16_inplace() {
                 ui::EdgeRecord rec{static_cast<std::uint32_t>(1 - i), period, period, period / rate};
                 const unsigned n_draws = ui::schedule_step(rec, 1.0f, rate);
                 const int j = 1 - i;
-                float delta[2] = {Y[i][0] - Y[j][0], Y[i][1] - Y[j][1]};
-                float s = delta[0] * delta[0];
-                s += delta[1] * delta[1];
+                // Through the engine's squared-distance seam: a sum written in another shape can be fused
+                // differently (GCC contracts across statements).
+                float delta[2];
+                const float s = ui::squared_distance<0>(Y[i], Y[j], 2, delta);
                 if (s > 0) {
                     const float kappa = ui::attraction_coefficient(s, k);
                     for (int c = 0; c < 2; ++c) {
@@ -1794,9 +1877,8 @@ void test_u16_inplace() {
                 }
                 for (unsigned sigma = 0; sigma < n_draws; ++sigma) {
                     const std::uint32_t neg = ui::bounded_draw(ui::draw64(key, ui::draw_counter(0, i, sigma)), 2);
-                    float dk[2] = {Y[i][0] - Y[neg][0], Y[i][1] - Y[neg][1]};
-                    float sk = dk[0] * dk[0];
-                    sk += dk[1] * dk[1];
+                    float dk[2];
+                    const float sk = ui::squared_distance<0>(Y[i], Y[neg], 2, dk);
                     if (!(sk > 0)) continue;
                     const float kappa = ui::repulsion_coefficient(sk, k);
                     for (int c = 0; c < 2; ++c) Y[i][c] = ui::moved(Y[i][c], alpha_e, ui::clip_component(kappa * dk[c], k.clip));
@@ -1808,6 +1890,147 @@ void test_u16_inplace() {
         }
     }
     report(ok, "U16 the in-place mode moves the head by +alpha h and the tail by -alpha h, negatives the head only");
+}
+
+// ---- U17: the schedule advances across engine epochs ------------------------------------------------
+
+void test_u17_schedule_across_epochs() {
+    // 40 edges whose periods spread over [1, 195], most of them not integers: edge k has weight 1 / T_k.
+    constexpr int kEdges = 40;
+    constexpr int N = 200;
+    std::vector<std::vector<std::pair<std::int64_t, float>>> rows(kEdges + 1);
+    for (int k = 0; k < kEdges; ++k) {
+        const double T = 1.0 + 194.0 * std::pow(k / (kEdges - 1.0), 1.7);
+        rows[k].emplace_back(kEdges, static_cast<float>(1.0 / T));
+    }
+    const Graph g = from_rows(rows);
+    const auto csr = csr_arrays<std::int32_t, float>(g);
+    std::mt19937_64 rng(17);
+    std::normal_distribution<float> normal;
+    std::vector<float> Y0(2 * (kEdges + 1));
+    for (auto& y : Y0) y = normal(rng);
+    const double rate = UmapLayoutParams{}.negative_sample_rate;
+
+    bool kept = true, next_s_ok = true, counts_ok = true, next_n_ok = true, totals_ok = true, varied = false;
+    std::string details;
+    for (const bool batch : {true, false}) {
+        ui::PreparedEdges E = ui::prepare_edges(csr.view(), N, rate, quiet(2));
+        kept &= E.m == kEdges;
+        const std::vector<ui::EdgeRecord> initial(E.edges.get(), E.edges.get() + E.m);
+        std::vector<float> Y = Y0;
+        std::vector<float> grad(Y.size());
+        ui::EpochContext ctx;
+        ctx.rate = static_cast<float>(rate);
+        ctx.key = ui::stream_key(3);
+        ctx.terms = ui::make_term_constants(UmapMethod::Umap, 0.58, 1.33, 0.0, true);
+        ExecutionPolicy pol = quiet(batch ? 4 : 1);
+        pol.deterministic = true;
+        try {
+            for (int e = 0; e < N; ++e) {
+                ctx.epoch = static_cast<std::uint64_t>(e);
+                ctx.time = static_cast<float>(e + 1);
+                if (batch) {
+                    ui::batch_gradient(E, Y.data(), 2, ctx, 2.0f, grad.data(), pol);
+                } else {
+                    ui::inplace_epoch(E, Y.data(), 2, ctx, static_cast<float>(1.0 - static_cast<double>(e) / N), pol);
+                }
+            }
+        } catch (const std::exception& err) {
+            kept = false;  // e.g. the 255-draw guard of a schedule that is never written back
+            details = std::string(batch ? "batch: " : "in place: ") + err.what();
+            continue;
+        }
+        for (std::uint64_t q = 0; q < E.m; ++q) {
+            // U4's replay of the schedule step on the same period, N and r.
+            ui::EdgeRecord rec = initial[q];
+            const float T = rec.period;
+            int samples = 0;
+            double negatives = 0;
+            for (int e = 0; e < N; ++e) {
+                const auto t = static_cast<float>(e + 1);
+                if (!(rec.next_s <= t)) continue;
+                negatives += ui::schedule_step(rec, t, ctx.rate);
+                ++samples;
+            }
+            const ui::EdgeRecord& got = E.edges[q];
+            varied |= T != std::floor(T);
+            next_s_ok &= got.next_s == rec.next_s;
+            const auto implied = static_cast<int>(std::lround(got.next_s / T)) - 1;
+            counts_ok &= implied == samples && std::fabs(samples - std::floor(N / static_cast<double>(T))) <= 1.0;
+            const double neg_period = static_cast<double>(T / ctx.rate);
+            next_n_ok &= std::fabs(static_cast<double>(got.next_n) - rec.next_n) <= neg_period;
+            const double implied_neg = std::round((got.next_n - initial[q].next_n) / neg_period);
+            totals_ok &= std::fabs(implied_neg - negatives) <= 1.0;
+            if (implied != samples) {
+                details = std::string(batch ? "batch" : "in place") + " edge " + std::to_string(q) + ": " +
+                          std::to_string(implied) + " samples, replay " + std::to_string(samples);
+            }
+        }
+    }
+    report(kept && varied && next_s_ok,
+           "U17(1) after N epochs of batch_gradient and of inplace_epoch, next_s equals the replay's exactly", details);
+    report(counts_ok, "U17(2) every edge's sample count equals the replay's and lies within floor(N / T) +- 1", details);
+    report(next_n_ok && totals_ok, "U17(3) next_n is within one negative period of the replay's, negative totals within 1");
+}
+
+// ---- U18: where the clip goes --------------------------------------------------------------------------
+
+void test_u18_clip_placement() {
+    // umap with given a and b = 1: kappa_att(s) = -2a / (1 + a s). gamma = 0, so negatives add nothing.
+    // Heads sit at x = dx from their tails, far apart in y from the other pairs.
+    auto gradients = [](double a, const std::vector<std::pair<float, int>>& heads, int d) {
+        // heads: (dx, number of edges to tails at x = 0); every head has its own tails.
+        std::vector<std::vector<std::pair<std::int64_t, float>>> rows;
+        std::vector<float> Y;
+        for (std::size_t h = 0; h < heads.size(); ++h) {
+            const std::int64_t head = static_cast<std::int64_t>(rows.size());
+            const int tails = heads[h].second;
+            std::vector<std::pair<std::int64_t, float>> edges;
+            for (int t = 0; t < tails; ++t) edges.emplace_back(head + 1 + t, 1.0f);
+            rows.push_back(edges);
+            for (int t = 0; t < tails; ++t) rows.emplace_back();
+            const auto y = static_cast<float>(100.0 * h);
+            for (int v = 0; v <= tails; ++v) {
+                Y.push_back(v == 0 ? heads[h].first : 0.0f);
+                Y.push_back(y);
+                if (d == 3) Y.push_back(0.0f);
+            }
+        }
+        const Graph g = from_rows(rows);
+        const auto csr = csr_arrays<std::int32_t, float>(g);
+        ui::PreparedEdges E = ui::prepare_edges(csr.view(), 10, 3.0, quiet());
+        ui::EpochContext ctx;
+        ctx.key = ui::stream_key(1);
+        ctx.terms = ui::make_term_constants(UmapMethod::Umap, a, 1.0, 0.0, true);  // clip bound 4
+        std::vector<float> grad(Y.size());
+        ui::batch_gradient(E, Y.data(), d, ctx, 2.0f, grad.data(), quiet(2));
+        std::vector<float> x;  // the x-gradient of each head
+        std::int64_t row = 0;
+        for (const auto& h : heads) {
+            x.push_back(grad[static_cast<std::size_t>(row) * d]);
+            row += 1 + h.second;
+        }
+        return x;
+    };
+    bool ok = true;
+    std::string details;
+    for (const int d : {2, 3}) {
+        // a = 9: dx = 1/3 gives kappa dx = -3; two such terms; dx = 1/6 gives -2.4; dx = 0.05 gives -0.88.
+        const std::vector<float> x = gradients(9.0, {{1.0f / 3, 1}, {1.0f / 3, 2}, {1.0f / 6, 1}, {0.05f, 1}}, d);
+        const bool eta_after_clip = std::fabs(x[0] + 6.0f) <= 1e-5f;
+        const bool no_sum_clip = std::fabs(x[1] + 12.0f) <= 2e-5f;
+        const bool unclipped = std::fabs(x[2] + 4.8f) <= 1e-5f && std::fabs(x[3] + 2 * 0.9f / 1.0225f) <= 1e-5f;
+        // a = 36: dx = 1/6 gives kappa dx = -6, clipped to -4 before eta.
+        const std::vector<float> y = gradients(36.0, {{1.0f / 6, 1}}, d);
+        const bool clipped = y[0] == -8.0f;
+        ok &= eta_after_clip && no_sum_clip && unclipped && clipped;
+        details += "d = " + std::to_string(d) + ": " + std::to_string(x[0]) + ", " + std::to_string(x[1]) + ", " +
+                   std::to_string(x[2]) + ", " + std::to_string(x[3]) + ", " + std::to_string(y[0]) + "; ";
+    }
+    report(ok,
+           "U18 each term is clipped at 4 before eta, and the summed row gradient is not clipped "
+           "(-3 gives -6, two give -12, -6 gives -8)",
+           details);
 }
 
 } // namespace
@@ -1831,6 +2054,8 @@ int main() {
     test_u14_quality();
     test_u15_resolved();
     test_u16_inplace();
+    test_u17_schedule_across_epochs();
+    test_u18_clip_placement();
 
     std::fprintf(stderr, "\n%d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
