@@ -692,6 +692,22 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 - T3 for the colors wherever a vector is flipped, in R too. Decision and evidence: the parent's `context/DECISIONS.md`,
   "Node colors use an oriented SVD".
 
+### A second layout engine beside uwot (D24, 2026-12-31; draft until uwot is removed)
+
+- `layoutUmap` (`include/visualization/umap_layout.hpp`, `UmapLayoutParams`) is an independent UMAP, t-UMAP and
+  LargeVis layout, written clean-room from the parent's `plans/core_cleanup/PL_umap_layout_spec.md`. It runs beside
+  the uwot-derived `layoutNetwork`, which is unchanged and stays the default of the Python and R front-ends until it is
+  removed.
+- `LIBACTIONET_WITH_UWOT` (CMake option, default `ON`): `OFF` leaves out `uwot_actionet.cpp`, `find_ab.cpp` and
+  `layout_network.cpp` and defines `LIBACTIONET_NO_UWOT` (public), so `libactionet.hpp` no longer includes
+  `layout_network.hpp`. It rehearses the removal.
+- Contract of `layoutUmap`: batch mode bitwise identical for every thread count, counter-based random numbers (the
+  same stream on every platform), the graph read in place through views, float32 state, 64-bit edge offsets,
+  cancellation through the execution policy. Batch mode uses Adam; in-place mode is SGD.
+- R keeps `layoutNetwork` until the removal, when `layoutNetwork(G, init, UmapLayoutParams, ExecutionPolicy)` forwards
+  to `layoutUmap` (`TODO.md`, R follow-ups). Decision and evidence: the parent's `context/DECISIONS.md`, "A second
+  layout engine beside uwot".
+
 ---
 
 ## Annotation
