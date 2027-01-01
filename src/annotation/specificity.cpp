@@ -34,6 +34,13 @@ actionet::ExecutionPolicy column_policy(arma::uword k, actionet::ExecutionPolicy
     return pol;
 }
 
+// A progress message, if the policy asks for them.
+void say(const actionet::ExecutionPolicy& pol, const char* message) {
+    if (!pol.verbose) return;
+    stdout_printf("%s", message);
+    FLUSH;
+}
+
 // Shared Bernstein tail-bound computation used by all paths.
 // Inputs:
 //   Obs        — genes x k observed co-occurrence
@@ -196,7 +203,8 @@ static void getProbsObs_dense(const arma::mat& S, const arma::mat& H_norm, doubl
 
 // Statistics and Obs of the sparse matrix S with `shift` added to its stored values, without a
 // copy of S.
-static void getProbsObs_sparse(const arma::sp_mat& S, const arma::mat& H_norm, double shift, int thread_no,
+static void getProbsObs_sparse(const arma::sp_mat& S, const arma::mat& H_norm, double shift,
+                                const actionet::ExecutionPolicy& pol,
                                 arma::vec& row_factor, arma::vec& row_p,
                                 arma::vec& col_p, arma::mat& Obs) {
     const arma::uword n_rows = S.n_rows;
@@ -221,7 +229,6 @@ static void getProbsObs_sparse(const arma::sp_mat& S, const arma::mat& H_norm, d
     row_p = gene_nnz / n_rows;
     col_p = cell_nnz / n_cols;
 
-    const actionet::ExecutionPolicy pol = actionet::policy_from_thread_no(thread_no);
     actionet::SparseView view = actionet::view_of(S);
     actionet::kernels::spmm_t(view, H_norm, Obs, pol);
     if (shift != 0.0) {
@@ -237,8 +244,8 @@ namespace actionet {
     // In-memory dense path
     template <>
     arma::field<arma::mat> computeFeatureSpecificity<arma::mat>(
-            const arma::mat& S, const arma::mat& H, int thread_no) {
-        stdout_printf("Computing feature specificity ... ");
+            const arma::mat& S, const arma::mat& H, const ExecutionPolicy& pol) {
+        say(pol, "Computing feature specificity ... ");
 
         const arma::mat H_norm = normalise_H(H);
         const double min_val = S.min();
@@ -247,36 +254,55 @@ namespace actionet {
         arma::mat Obs;
         getProbsObs_dense(S, H_norm, min_val != 0.0 ? -min_val : 0.0, row_factor, row_p, col_p, Obs);
 
-        stdout_printf("done\n");
-        FLUSH;
-        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, S.n_rows, policy_from_thread_no(thread_no),
+        say(pol, "done\n");
+        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, S.n_rows, pol,
                                      /*whole_team=*/false);
     }
 
     // In-memory sparse path: no copy, no densification.
     template <>
     arma::field<arma::mat> computeFeatureSpecificity<arma::sp_mat>(
-            const arma::sp_mat& S, const arma::mat& H, int thread_no) {
-        stdout_printf("Computing feature specificity ... ");
+            const arma::sp_mat& S, const arma::mat& H, const ExecutionPolicy& pol) {
+        say(pol, "Computing feature specificity ... ");
 
         const arma::mat H_norm = normalise_H(H);
         const double min_val = S.min();
 
         arma::vec row_factor, row_p, col_p;
         arma::mat Obs;
-        getProbsObs_sparse(S, H_norm, min_val < 0.0 ? -min_val : 0.0, thread_no, row_factor, row_p, col_p, Obs);
+        getProbsObs_sparse(S, H_norm, min_val < 0.0 ? -min_val : 0.0, pol, row_factor, row_p, col_p, Obs);
 
-        stdout_printf("done\n");
-        FLUSH;
-        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, S.n_rows, policy_from_thread_no(thread_no),
+        say(pol, "done\n");
+        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, S.n_rows, pol,
                                      /*whole_team=*/true);
     }
 
     // Label-based overloads: build H from labels and delegate.
     template <typename T>
-    arma::field<arma::mat> computeFeatureSpecificity(const T& S, const arma::uvec& labels, int thread_no) {
+    arma::field<arma::mat> computeFeatureSpecificity(const T& S, const arma::uvec& labels, const ExecutionPolicy& pol) {
         arma::mat H = build_H_from_labels(S.n_rows, labels);
-        return computeFeatureSpecificity(S, H, thread_no);
+        return computeFeatureSpecificity(S, H, pol);
+    }
+
+    template arma::field<arma::mat> computeFeatureSpecificity<arma::mat>(
+        const arma::mat& S, const arma::uvec& labels, const ExecutionPolicy& pol);
+    template arma::field<arma::mat> computeFeatureSpecificity<arma::sp_mat>(
+        const arma::sp_mat& S, const arma::uvec& labels, const ExecutionPolicy& pol);
+
+    // Overloads with a thread count (R): they print progress.
+    template <typename T>
+    arma::field<arma::mat> computeFeatureSpecificity(const T& S, const arma::mat& H, int thread_no) {
+        return computeFeatureSpecificity(S, H, policy_from_thread_no(thread_no));
+    }
+
+    template arma::field<arma::mat> computeFeatureSpecificity<arma::mat>(
+        const arma::mat& S, const arma::mat& H, int thread_no);
+    template arma::field<arma::mat> computeFeatureSpecificity<arma::sp_mat>(
+        const arma::sp_mat& S, const arma::mat& H, int thread_no);
+
+    template <typename T>
+    arma::field<arma::mat> computeFeatureSpecificity(const T& S, const arma::uvec& labels, int thread_no) {
+        return computeFeatureSpecificity(S, labels, policy_from_thread_no(thread_no));
     }
 
     template arma::field<arma::mat> computeFeatureSpecificity<arma::mat>(
@@ -428,11 +454,11 @@ namespace actionet {
         }, backed::BlockContent::Values);
     }
 
-    // The thread count is that of the operator.
+    // The thread count is that of the operator; `pol` only decides about messages.
     arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
-                                                     const arma::mat& H, int /*thread_no*/) {
+                                                     const arma::mat& H, const ExecutionPolicy& pol) {
         check_membership_rows(H, op.rows());
-        stdout_printf("Computing feature specificity (backed sparse) ... ");
+        say(pol, "Computing feature specificity (backed sparse) ... ");
 
         const arma::uword n_obs = op.rows();
         const arma::uword n_var = op.cols();
@@ -460,15 +486,24 @@ namespace actionet {
         arma::vec row_p = row_count / static_cast<double>(n_obs);
         arma::vec col_p = col_count / static_cast<double>(n_var);
 
-        stdout_printf("done\n");
-        FLUSH;
+        say(pol, "done\n");
         return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, n_obs, op.execution_policy(), /*whole_team=*/true);
     }
 
     arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
-                                                     const arma::uvec& labels, int thread_no) {
+                                                     const arma::uvec& labels, const ExecutionPolicy& pol) {
         arma::mat H = build_H_from_labels(op.rows(), labels);
-        return computeFeatureSpecificity(op, H, thread_no);
+        return computeFeatureSpecificity(op, H, pol);
+    }
+
+    arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
+                                                     const arma::mat& H, int thread_no) {
+        return computeFeatureSpecificity(op, H, policy_from_thread_no(thread_no));
+    }
+
+    arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
+                                                     const arma::uvec& labels, int thread_no) {
+        return computeFeatureSpecificity(op, labels, policy_from_thread_no(thread_no));
     }
 
 } // namespace actionet
@@ -545,9 +580,9 @@ namespace actionet {
     }
 
     arma::field<arma::mat> computeFeatureSpecificity(BackedDenseMatrixOperator& op,
-                                                     const arma::mat& H, int thread_no) {
+                                                     const arma::mat& H, const ExecutionPolicy& pol) {
         check_membership_rows(H, op.rows());
-        stdout_printf("Computing feature specificity (backed dense) ... ");
+        say(pol, "Computing feature specificity (backed dense) ... ");
 
         const arma::uword n_obs = op.rows();
         const arma::uword n_var = op.cols();
@@ -573,16 +608,25 @@ namespace actionet {
         arma::vec row_p = row_count / static_cast<double>(n_obs);
         arma::vec col_p = col_count / static_cast<double>(n_var);
 
-        stdout_printf("done\n");
-        FLUSH;
-        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, n_obs, policy_from_thread_no(thread_no),
+        say(pol, "done\n");
+        return bernstein_tail_bounds(Obs, row_p, row_factor, col_p, H_norm, n_obs, pol,
                                      /*whole_team=*/false);
     }
 
     arma::field<arma::mat> computeFeatureSpecificity(BackedDenseMatrixOperator& op,
-                                                     const arma::uvec& labels, int thread_no) {
+                                                     const arma::uvec& labels, const ExecutionPolicy& pol) {
         arma::mat H = build_H_from_labels(op.rows(), labels);
-        return computeFeatureSpecificity(op, H, thread_no);
+        return computeFeatureSpecificity(op, H, pol);
+    }
+
+    arma::field<arma::mat> computeFeatureSpecificity(BackedDenseMatrixOperator& op,
+                                                     const arma::mat& H, int thread_no) {
+        return computeFeatureSpecificity(op, H, policy_from_thread_no(thread_no));
+    }
+
+    arma::field<arma::mat> computeFeatureSpecificity(BackedDenseMatrixOperator& op,
+                                                     const arma::uvec& labels, int thread_no) {
+        return computeFeatureSpecificity(op, labels, policy_from_thread_no(thread_no));
     }
 
 } // namespace actionet

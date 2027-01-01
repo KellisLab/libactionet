@@ -43,12 +43,13 @@ namespace actionet {
     /// @param max_it    Maximum SVD iterations (0 = solver default).
     /// @param seed      Random seed.
     /// @param tol       Convergence tolerance of Lanczos (see kLanczosTol). Halko ignores it.
+    /// @param verbose   Print the correction rank and the progress of the solve.
     ///
     /// @return Corrected reduction in the same layout, with the SVD diagnostics.
     /// @throws std::invalid_argument if the stored history does not match S.
     KernelReductionResult orthogonalize(const MatrixOperator& S, const KernelReductionResult& reduction,
                                         const arma::mat& Z_raw, int svd_alg, int max_it = 0, int seed = 0,
-                                        double tol = kLanczosTol);
+                                        double tol = kLanczosTol, bool verbose = true);
 
     // ---- Field-returning entry points (R): update of the truncated reduction --------------
 

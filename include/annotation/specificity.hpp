@@ -2,6 +2,7 @@
 #define ACTIONET_SPECIFICITY_HPP
 
 #include "libactionet_config.hpp"
+#include "core/execution_policy.hpp"
 
 // Exported
 namespace actionet {
@@ -118,6 +119,24 @@ namespace actionet {
     /// @return Same field layout as the in-memory overloads.
     arma::field<arma::mat> computeFeatureSpecificity(BackedDenseMatrixOperator& op,
                                                      const arma::uvec& labels, int thread_no = 0);
+
+    /// @name Overloads with an execution policy
+    /// The same functions with the thread count of @p pol. They print progress only if
+    /// @c pol.verbose is set; the overloads with a thread count always do.
+    /// @{
+    template <typename T>
+    arma::field<arma::mat> computeFeatureSpecificity(const T& S, const arma::mat& H, const ExecutionPolicy& pol);
+    template <typename T>
+    arma::field<arma::mat> computeFeatureSpecificity(const T& S, const arma::uvec& labels, const ExecutionPolicy& pol);
+    arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
+                                                     const arma::mat& H, const ExecutionPolicy& pol);
+    arma::field<arma::mat> computeFeatureSpecificity(BackedSparseMatrixOperator& op,
+                                                     const arma::uvec& labels, const ExecutionPolicy& pol);
+    arma::field<arma::mat> computeFeatureSpecificity(BackedDenseMatrixOperator& op,
+                                                     const arma::mat& H, const ExecutionPolicy& pol);
+    arma::field<arma::mat> computeFeatureSpecificity(BackedDenseMatrixOperator& op,
+                                                     const arma::uvec& labels, const ExecutionPolicy& pol);
+    /// @}
 } // namespace actionet
 
 #endif //ACTIONET_SPECIFICITY_HPP
