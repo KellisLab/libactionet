@@ -111,6 +111,14 @@ arma::mat randNorm(arma::uword l, arma::uword m, std::uint64_t seed);
 /// `X^+` / `X^-` are the positive / negative entries. `U diag(s) V'` is unchanged.
 void orient_svd(arma::mat& U, arma::mat& V);
 
+/// @brief Negate the columns of @p U whose negative entries carry more of the norm.
+///
+/// The rule of `orient_svd` for a factor that is used without its partner: column i is
+/// negated when `||U_i^+|| < ||U_i^-||`. The result depends on each column only up to sign,
+/// so left singular vectors of `X` oriented this way depend only on `X X'` (for distinct singular
+/// values), not on the signs LAPACK returns or on the orientation of the columns of `X`.
+void orient_columns(arma::mat& U);
+
 /// @brief Guard that both per-axis dimensions fit in `INT_MAX`.
 ///
 /// All SVD algorithms in libactionet (Lanczos, Halko) narrow the row/col

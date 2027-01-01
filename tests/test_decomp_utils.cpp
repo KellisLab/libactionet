@@ -1,5 +1,5 @@
 // Decomposition utilities: the portable sketch RNG, CholeskyQR2 and Gram-Schmidt
-// orthonormalization, the small SVD and SVD sign orientation (utils_decomp.hpp), the orientation of perturbedSVD outputs, the
+// orthonormalization, the small SVD and SVD and column sign orientation (utils_decomp.hpp), the orientation of perturbedSVD outputs, the
 // Halko driver (halko_driver.hpp), RightFilteredOperator, SideProductOperator and the choice of
 // Halko's fused variant by the operator.
 //
@@ -580,6 +580,40 @@ void test_orient_svd() {
     report(arma::approx_equal(U * V.t(), product, "absdiff", 1e-13), "orient_svd keeps U V'");
 }
 
+void test_orient_columns() {
+    arma::mat U = actionet::randNorm(40, 5, 5);
+    U.col(2) = -arma::abs(U.col(2));
+    arma::mat oriented = U;
+    actionet::orient_columns(oriented);
+
+    bool positive_major = true;
+    for (arma::uword i = 0; i < oriented.n_cols; ++i) {
+        const double up = arma::norm(arma::clamp(oriented.col(i), 0.0, arma::datum::inf));
+        const double un = arma::norm(arma::clamp(oriented.col(i), -arma::datum::inf, 0.0));
+        positive_major = positive_major && up >= un;
+    }
+    report(positive_major, "orient_columns leaves the larger part of every column's norm positive");
+    report(arma::all(oriented.col(2) >= 0.0), "orient_columns flips a negative column");
+    bool sign_only = true;
+    for (arma::uword i = 0; i < U.n_cols; ++i) {
+        sign_only = sign_only && (arma::approx_equal(oriented.col(i), U.col(i), "absdiff", 0.0) ||
+                                  arma::approx_equal(oriented.col(i), -U.col(i), "absdiff", 0.0));
+    }
+    report(sign_only, "orient_columns changes only signs");
+
+    // Every sign pattern of the input gives the same output.
+    bool same = true;
+    for (unsigned mask = 1; mask < (1u << U.n_cols); ++mask) {
+        arma::mat flipped = U;
+        for (arma::uword i = 0; i < U.n_cols; ++i) {
+            if (mask & (1u << i)) flipped.col(i) *= -1.0;
+        }
+        actionet::orient_columns(flipped);
+        same = same && arma::approx_equal(flipped, oriented, "absdiff", 0.0);
+    }
+    report(same, "orient_columns does not depend on the input's signs");
+}
+
 void test_perturbed_svd_orientation() {
     const arma::mat S = with_singular_values(60, arma::linspace<arma::vec>(10, 1, 8), 41) +
                         1e-3 * actionet::randNorm(60, 8, 43) * actionet::randNorm(8, 8, 44);
@@ -1105,6 +1139,7 @@ int main() {
     test_cpu_operator_backend();
     test_gram_schmidt_basis();
     test_orient_svd();
+    test_orient_columns();
     test_perturbed_svd_orientation();
     test_halko_driver();
     test_svd_request_validation();

@@ -102,6 +102,8 @@
   * `BackedSparseMatrixOperator::filterStats` gives the sums and counts of a masked submatrix in one pass (for the cell and gene filter).
   * `h5ad::MatrixReadAhead` asks the disk for a whole matrix while other code loads it. The transfers and the operators do this for their own reads (Linux only, no option).
   * Each dataset of a native output has no limit on the axes on which its source has none, as AnnData writes sparse arrays, so it can be appended to. Unsigned indices that the output's type cannot hold are an error instead of being stored as its largest value.
+* `actionet-r` after bumping past D17 (node colors, 2026-12-31; see `context/DECISIONS.md` "Node colors use an oriented SVD"):
+  * **Output change (T3):** `C_computeNodeColors` (`computeNodeColors` in `R/r_visualization.R`, called by `runACTIONet`) orients the left singular vectors of the coordinates. Colors change wherever LAPACK returned a vector with the other sign, then agree between platforms and with Python for the same coordinates. Regenerate R references and snapshots that store node colors, and note it in NEWS. No signature changed.
 
 ## Secondary
 * Compile to Windows x86

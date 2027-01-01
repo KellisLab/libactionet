@@ -1,5 +1,6 @@
 #include "visualization/color_map.hpp"
 #include "tools/matrix_transform.hpp"
+#include "utils_internal/utils_decomp.hpp"
 #include "utils_internal/utils_parallel.hpp"
 #include "colorspace.h"
 
@@ -20,7 +21,13 @@ namespace actionet {
         arma::mat V;
         arma::svd_econ(U, s, V, coordinates, "left", "std");
 
-        arma::mat Z = normalize_scores(U.cols(0, 2), 1, threads_use);
+        // LAPACK's signs are arbitrary and differ between platforms. U is oriented alone, not
+        // with V as orient_svd does, so the colors depend only on the rows' geometry: each node
+        // keeps its color when the coordinates are reflected, rotated or reordered.
+        arma::mat U3 = U.cols(0, 2);
+        orient_columns(U3);
+
+        arma::mat Z = normalize_scores(U3, 1, threads_use);
 
         arma::vec a = 75 * Z.col(0);
         arma::vec b = 75 * Z.col(1);

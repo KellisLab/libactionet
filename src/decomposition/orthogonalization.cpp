@@ -92,17 +92,6 @@ namespace {
         return actionet::orthonormal_basis(prior, 0.0, actionet::kRankRelTol, pol);
     }
 
-    // Negate the columns whose negative entries carry more of the norm (the rule of orient_svd).
-    void orient_columns_(arma::mat& Z) {
-        for (arma::uword i = 0; i < Z.n_cols; ++i) {
-            double balance = 0.0;
-            for (arma::uword r = 0; r < Z.n_rows; ++r) {
-                balance += Z(r, i) > 0.0 ? Z(r, i) * Z(r, i) : -Z(r, i) * Z(r, i);
-            }
-            if (balance < 0.0) Z.col(i) *= -1.0;
-        }
-    }
-
     // Orthonormal basis for span(Z_raw) after projecting out the prior gene-space
     // directions. Projecting first guarantees K * Z == S * Z for the current kernel K, so
     // the deflation never re-removes a direction (re-removing the gene-mean direction
@@ -129,7 +118,7 @@ namespace {
         // Z is orthonormal up to rounding. Gram-Schmidt stays next to it, while an SVD, whose
         // singular values would all be 1, returns an arbitrary rotation.
         actionet::gram_schmidt(Z, pol);
-        orient_columns_(Z);
+        actionet::orient_columns(Z);
         return Z;
     }
 
