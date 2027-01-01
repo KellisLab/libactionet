@@ -55,11 +55,13 @@ namespace actionet {
             int idx = 0;
             arma::vec w = arma::zeros(marker_count);
             arma::vec baseline = arma::zeros(marker_count);
-            arma::sp_mat raw_expression(S.n_rows, marker_count);
+            // Dense, as the diffusion needs it: assigning a column with stored zeros to a column of an
+            // arma::sp_mat fails ("spglue_merge::subview_merge(): count != merge_n_nonzero").
+            arma::mat raw_expression(S.n_rows, marker_count, arma::fill::zeros);
             for (arma::sp_mat::const_col_iterator it = X.begin_col(i);
                  it != X.end_col(i); ++it) {
                 // S is cells x genes: gene it.row() is S.col(it.row())
-                raw_expression.col(idx) = S.col(it.row());
+                for (auto s = S.begin_col(it.row()); s != S.end_col(it.row()); ++s) raw_expression(s.row(), idx) = *s;
                 w(idx) = (*it);
                 baseline(idx) = arma::accu(raw_expression.col(idx));
                 idx++;
