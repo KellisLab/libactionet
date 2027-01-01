@@ -393,7 +393,7 @@ void check_exact_log1p_transform(
         }
     }
 
-    // Persisted: log1p at pseudocount 1, log(x + pseudocount) otherwise.
+    // Persisted: log1p at pseudocount 1, otherwise log(x + pseudocount), and 0 for zeros.
     actionet::h5ad::TransformOptions transform;
     transform.row_scale = row_scale;
     transform.apply_log = true;
@@ -411,8 +411,8 @@ void check_exact_log1p_transform(
             require(persisted[row * 4 + col] == actionet::lazy_log1p(scaled, log_scale) &&
                         persisted[row * 4 + col] == expected(row, col),
                     "persisted transform at pseudocount 1 differs from the lazy transform");
-            require(shifted[row * 4 + col] == std::log(scaled + 0.5) * log_scale,
-                    "persisted transform at pseudocount 0.5 is not log(x + 0.5)");
+            require(shifted[row * 4 + col] == (scaled == 0.0 ? 0.0 : std::log(scaled + 0.5) * log_scale),
+                    "persisted transform at pseudocount 0.5 is not log(x + 0.5), and 0 for zeros");
         }
     }
     // Row 4 is scaled by 1e-9: log(1 + x) would lose most digits there.
