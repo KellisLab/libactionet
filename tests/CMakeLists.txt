@@ -87,6 +87,16 @@ add_executable(test_block_planner test_block_planner.cpp)
 target_link_libraries(test_block_planner PRIVATE actionet)
 add_test(NAME block_planner COMMAND test_block_planner)
 
+# The UMAP layout engine (layoutUmap). Includes its private headers in src/visualization, and
+# utils_internal for the test data's normal draws.
+add_executable(test_umap_layout test_umap_layout.cpp)
+target_link_libraries(test_umap_layout PRIVATE actionet)
+target_include_directories(test_umap_layout
+    PRIVATE
+        $<TARGET_PROPERTY:actionet,INCLUDE_DIRECTORIES>
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/visualization)
+add_test(NAME umap_layout COMMAND test_umap_layout)
+
 # Benchmark, not a test: ./bench_sparse_kernels --help
 add_executable(bench_sparse_kernels bench_sparse_kernels.cpp)
 target_link_libraries(bench_sparse_kernels PRIVATE actionet)
