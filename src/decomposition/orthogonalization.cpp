@@ -128,9 +128,12 @@ namespace {
     arma::mat directions_to_remove_(const actionet::MatrixOperator& S,
                                     const actionet::KernelReductionResult& reduction,
                                     const arma::mat& Z_raw,
-                                    const char* label) {
-        stdout_printf("Orthogonalizing %s:\n", label);
-        FLUSH;
+                                    const char* label,
+                                    bool verbose) {
+        if (verbose) {
+            stdout_printf("Orthogonalizing %s:\n", label);
+            FLUSH;
+        }
 
         check_reduction_(reduction);
         if (Z_raw.n_rows != reduction.U.n_rows || Z_raw.n_rows != S.cols()) {
@@ -143,13 +146,15 @@ namespace {
         const actionet::ExecutionPolicy pol = S.execution_policy();
         const auto engine = S.products_use_blas() ? actionet::kernels::Engine::Blas : actionet::kernels::Engine::Team;
         arma::mat Z = correction_basis_(Z_raw, prior_gene_basis_(reduction, pol), engine, pol);
-        stdout_printf("\tCorrection rank: %llu of %llu requested directions\n",
-                      static_cast<unsigned long long>(Z.n_cols),
-                      static_cast<unsigned long long>(Z_raw.n_cols));
-        if (Z.n_cols == 0) {
-            stdout_printf("\tNo directions remain outside the prior perturbation terms; reduction unchanged.\n");
+        if (verbose) {
+            stdout_printf("\tCorrection rank: %llu of %llu requested directions\n",
+                          static_cast<unsigned long long>(Z.n_cols),
+                          static_cast<unsigned long long>(Z_raw.n_cols));
+            if (Z.n_cols == 0) {
+                stdout_printf("\tNo directions remain outside the prior perturbation terms; reduction unchanged.\n");
+            }
+            FLUSH;
         }
-        FLUSH;
         return Z;
     }
 
@@ -223,7 +228,7 @@ namespace {
                                                           const actionet::KernelReductionResult& reduction,
                                                           const arma::mat& Z_raw,
                                                           const char* label) {
-        const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, label);
+        const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, label, true);
         if (Z.n_cols == 0) {
             return reduction;
         }
@@ -270,8 +275,9 @@ namespace actionet {
     // appended to the history, solved from scratch: an update of the current truncated
     // reduction would put the removed directions back through the part it discarded.
     KernelReductionResult orthogonalize(const MatrixOperator& S, const KernelReductionResult& reduction,
-                                        const arma::mat& Z_raw, int svd_alg, int max_it, int seed, double tol) {
-        const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, "reduction");
+                                        const arma::mat& Z_raw, int svd_alg, int max_it, int seed, double tol,
+                                        bool verbose) {
+        const arma::mat Z = directions_to_remove_(S, reduction, Z_raw, "reduction", verbose);
         const arma::mat C_prior = historyFilter(reduction.A);
         const arma::uword p = C_prior.n_cols;
         const arma::uword q = Z.n_cols;
@@ -324,8 +330,10 @@ namespace actionet {
         out.A = p > 0 ? arma::mat(arma::join_rows(reduction.A, Z)) : Z;
         const arma::mat C = p > 0 ? arma::mat(arma::join_rows(C_prior, -Z)) : arma::mat(-Z);
 
-        stdout_printf("\tSolving for the corrected reduction ... ");
-        FLUSH;
+        if (verbose) {
+            stdout_printf("\tSolving for the corrected reduction ... ");
+            FLUSH;
+        }
         const arma::uword k = reduction.sigma.n_elem;
         SVDResult svd;
         if (side_products) {
@@ -336,8 +344,10 @@ namespace actionet {
             } catch (...) {
                 // The history check runs inside the solve here, after the message above, where
                 // the separate product makes it before.  End that line before the error leaves.
-                stdout_printf("\n");
-                FLUSH;
+                if (verbose) {
+                    stdout_printf("\n");
+                    FLUSH;
+                }
                 throw;
             }
             projected = with_side.take_side();
@@ -345,8 +355,10 @@ namespace actionet {
             const RightFilteredOperator corrected(S, out.A, C);
             svd = runSVD_Operator(corrected, static_cast<int>(k), max_it, seed, svd_alg, false, tol);
         }
-        stdout_printf("done\n");
-        FLUSH;
+        if (verbose) {
+            stdout_printf("done\n");
+            FLUSH;
+        }
         arma::mat B_new = new_history(std::move(projected));
         out.B = p > 0 ? arma::mat(arma::join_rows(reduction.B, B_new)) : std::move(B_new);
 

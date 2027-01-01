@@ -27,7 +27,8 @@ void check_index_batch(IndexMemory memory, const void* buffer, std::uint64_t cou
 // transform of the backed operators (lazy_transform.hpp), so persisted and
 // lazy values are the same doubles, and both match numpy's log1p, which the
 // in-memory and Python-engine paths use.  Other pseudocounts have no log1p
-// form and keep log(x + pseudocount).
+// form and use log(x + pseudocount), except that zeros stay zero, stored or
+// not, so that sparse and dense storage give the same matrix.
 double transform_value(
     double value,
     double scale,
@@ -39,7 +40,7 @@ double transform_value(
     if (options.pseudocount == 1.0) {
         return actionet::lazy_log1p(output, options.log_scale);
     }
-    return std::log(output + options.pseudocount) * options.log_scale;
+    return output == 0.0 ? 0.0 : std::log(output + options.pseudocount) * options.log_scale;
 }
 
 // A transformed value in the type of the output.  float32 gets the value that

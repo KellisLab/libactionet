@@ -1,4 +1,5 @@
 #include "network/label_propagation.hpp"
+#include "core/checks.hpp"
 #include "core/parallel.hpp"
 #include "tools/enrichment.hpp"
 #include "tools/matrix_transform.hpp"
@@ -37,6 +38,7 @@ namespace actionet {
                      arma::uvec fixed_labels, const ExecutionPolicy& pol) {
         const CancellationScope scope(effective_token(pol));
         int n = G.n_rows;
+        throw_if(!arma::any(labels >= 0), "runLPA: no cell has a label (all labels are negative)");
 
         arma::vec updated_labels = labels;
 

@@ -104,8 +104,9 @@ public:
     Diffusion(const PreparedGraph& P, const double* x0, arma::uword k, const ExecutionPolicy& pol)
         : P_(P), x0_(x0), k_(k), n_(P.G.rows), pol_(pol), scaled_(k, static_cast<arma::uword>(n_), arma::fill::none) {}
 
-    // Power iteration on scores scaled to sum to 1 per feature.
-    arma::mat power(double alpha, int max_it) {
+    // Power iteration on scores scaled to sum to 1 per feature. Stops early once a step changes the
+    // scores by less than tol (Frobenius norm), like chebyshev().
+    arma::mat power(double alpha, int max_it, double tol) {
         arma::vec norm = sum_cells(n_, k_, pol_, [&](std::int64_t i, double* sums) {
             const double* x = x0_ + i * k_;
             for (arma::uword c = 0; c < k_; ++c) sums[c] += std::abs(x[c]);
@@ -141,7 +142,13 @@ public:
                     for (arma::uword c = 0; c < k_; ++c) y[c] += x[c] * restart[c];
                 }
             });
+            const arma::vec squares = sum_cells(n_, 1, pol_, [&](std::int64_t i, double* sum) {
+                const double* x = X.colptr(static_cast<arma::uword>(i));
+                const double* y = Y.colptr(static_cast<arma::uword>(i));
+                for (arma::uword c = 0; c < k_; ++c) sum[0] += (y[c] - x[c]) * (y[c] - x[c]);
+            });
             X.swap(Y);
+            if (std::sqrt(squares[0]) < tol) break;
         }
         return X;
     }
@@ -287,7 +294,7 @@ namespace actionet {
         }
         Diffusion iteration(P, x0, k, pol);
         return params.approx ? iteration.chebyshev(params.alpha, params.max_it, params.tol)
-                             : iteration.power(params.alpha, params.max_it);
+                             : iteration.power(params.alpha, params.max_it, params.tol);
     }
 
     namespace {

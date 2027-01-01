@@ -425,9 +425,16 @@ namespace actionet::detail::h5 {
     /// @throws std::runtime_error when the object exists but cannot be opened.
     inline H5I_type_t probe_object_type(hid_t file_id, const std::string& path) {
         const H5Guard guard;
-        const Handle<H5Oclose> object(H5Oopen(file_id, path.c_str(), H5P_DEFAULT));
+        hid_t opened = H5I_INVALID_HID;
+        htri_t exists = 0;
+        // Without HDF5's error stack on stderr: callers report a missing path themselves.
+        H5E_BEGIN_TRY {
+            opened = H5Oopen(file_id, path.c_str(), H5P_DEFAULT);
+            if (opened < 0) exists = H5Oexists_by_name(file_id, path.c_str(), H5P_DEFAULT);
+        } H5E_END_TRY
+        const Handle<H5Oclose> object(opened);
         if (object) return H5Iget_type(object.get());
-        if (H5Oexists_by_name(file_id, path.c_str(), H5P_DEFAULT) > 0) {
+        if (exists > 0) {
             throw std::runtime_error("Failed to open the HDF5 object at '" + path + "'");
         }
         return H5I_BADID;

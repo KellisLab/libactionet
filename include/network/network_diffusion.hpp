@@ -34,7 +34,7 @@ namespace actionet {
         double alpha = 0.85;    ///< damping factor in [0, 1]; 0 returns the scores
         int max_it = 5;
         bool approx = false;    ///< true: Chebyshev acceleration. false: power iteration on scores scaled to sum to 1
-        double tol = 1e-8;      ///< Chebyshev only: stop when an iteration changes the scores by less (Frobenius norm)
+        double tol = 1e-8;      ///< stop when an iteration changes the scores by less (Frobenius norm)
     };
 
     /// @brief Diffuse scores over a prepared graph.
