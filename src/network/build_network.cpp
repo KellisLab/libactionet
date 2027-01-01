@@ -75,7 +75,7 @@ inline arma::uword checked_arma_uword(std::uint64_t value, const char* name) {
 
 inline std::size_t checked_hnsw_dim(std::size_t dim) {
     if (dim > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        throw std::runtime_error("Feature dimensionality exceeds supported HNSW range");
+        throw std::invalid_argument("Feature dimensionality exceeds supported HNSW range");
     }
     return dim;
 }
@@ -140,13 +140,13 @@ struct ResolvedHnswParams {
 // Returns 0 for "auto"; throws on negative, non-finite, or non-integral input.
 inline std::size_t checked_hnsw_param(double value, const char* name) {
     if (!std::isfinite(value) || value < 0.0) {
-        throw std::runtime_error(std::string(name) + " must be a non-negative integer (0 = auto)");
+        throw std::invalid_argument(std::string(name) + " must be a non-negative integer (0 = auto)");
     }
     if (std::floor(value) != value) {
-        throw std::runtime_error(std::string(name) + " must be an integer");
+        throw std::invalid_argument(std::string(name) + " must be an integer");
     }
     if (value > static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
-        throw std::runtime_error(std::string(name) + " exceeds the supported HNSW range");
+        throw std::invalid_argument(std::string(name) + " exceeds the supported HNSW range");
     }
     return static_cast<std::size_t>(value);
 }
@@ -160,7 +160,7 @@ inline ResolvedHnswParams resolve_hnsw_params(const actionet::BuildNetworkParams
     if (r.M == 0) {
         r.M = kDefaultHnswM;
     } else if (r.M < 2) {
-        throw std::runtime_error("M must be at least 2");
+        throw std::invalid_argument("M must be at least 2");
     }
 
     if (p.algorithm == "k*nn") {
@@ -381,29 +381,29 @@ const char* jsdSimdLevel() { return hnswlib::jsd_kernel().level; }
 CSRGraph buildNetworkCore(const DenseView& X, const BuildNetworkParams& params, const ExecutionPolicy& pol)
 {
     if (distance_metrics.find(params.distance_metric) == distance_metrics.end()) {
-        throw std::runtime_error("Invalid distance metric specified for hnswlib; must be one of jsd, l2, ip");
+        throw std::invalid_argument("Invalid distance metric specified for hnswlib; must be one of jsd, l2, ip");
     }
     if (nn_approaches.find(params.algorithm) == nn_approaches.end()) {
-        throw std::runtime_error("Invalid nearest neighbors approach specified;  must be one of k*nn or knn");
+        throw std::invalid_argument("Invalid nearest neighbors approach specified; must be one of k*nn or knn");
     }
     if (params.k < 0) {
-        throw std::runtime_error("k must be non-negative");
+        throw std::invalid_argument("k must be non-negative");
     }
     if (X.cols == 0 && X.rows > 0) {
-        throw std::runtime_error("buildNetworkCore requires a positive feature dimension");
+        throw std::invalid_argument("buildNetworkCore requires a positive feature dimension");
     }
     if (X.data == nullptr && X.rows > 0) {
-        throw std::runtime_error("buildNetworkCore received a null data pointer");
+        throw std::invalid_argument("buildNetworkCore received a null data pointer");
     }
     validate(X, "buildNetworkCore");
     throw_if(!is_floating(X.dtype), "buildNetworkCore: needs float32 or float64 input, got ", dtype_name(X.dtype));
     if (X.rows > static_cast<int64_t>(std::numeric_limits<int>::max())) {
-        throw std::runtime_error("Point count exceeds the supported HNSW vertex range");
+        throw std::invalid_argument("Point count exceeds the supported HNSW vertex range");
     }
 
     const ResolvedHnswParams hnsw = resolve_hnsw_params(params, static_cast<std::size_t>(X.rows));
     if (params.algorithm == "k*nn" && !(params.density > 0.0)) {
-        throw std::runtime_error("density must be positive for k*nn");
+        throw std::invalid_argument("density must be positive for k*nn");
     }
     RowReader(X, static_cast<std::size_t>(X.cols), false).check_finite(pol);
     return params.algorithm == "k*nn" ? buildNetworkCore_KstarNN(X, params, hnsw, pol)

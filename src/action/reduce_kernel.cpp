@@ -47,21 +47,21 @@ namespace actionet {
         ///   B (cells × p) corresponds to the row-space (U side).
         void validateSVDAndPerturbation(const SVDResult& svd, const arma::mat& A, const arma::mat& B) {
             if (svd.U.n_cols != svd.sigma.n_elem) {
-                throw std::runtime_error("applyKernelPostSVD: U.n_cols != sigma.n_elem");
+                throw std::invalid_argument("applyKernelPostSVD: U.n_cols != sigma.n_elem");
             }
             if (svd.V.n_cols != svd.sigma.n_elem) {
-                throw std::runtime_error("applyKernelPostSVD: V.n_cols != sigma.n_elem");
+                throw std::invalid_argument("applyKernelPostSVD: V.n_cols != sigma.n_elem");
             }
             // A is genes × p → must match V.n_rows (genes)
             if (A.n_rows != svd.V.n_rows) {
-                throw std::runtime_error("applyKernelPostSVD: A.n_rows != V.n_rows (genes)");
+                throw std::invalid_argument("applyKernelPostSVD: A.n_rows != V.n_rows (genes)");
             }
             // B is cells × p → must match U.n_rows (cells)
             if (B.n_rows != svd.U.n_rows) {
-                throw std::runtime_error("applyKernelPostSVD: B.n_rows != U.n_rows (cells)");
+                throw std::invalid_argument("applyKernelPostSVD: B.n_rows != U.n_rows (cells)");
             }
             if (A.n_cols != B.n_cols) {
-                throw std::runtime_error("applyKernelPostSVD: A.n_cols != B.n_cols");
+                throw std::invalid_argument("applyKernelPostSVD: A.n_cols != B.n_cols");
             }
         }
 
@@ -71,7 +71,7 @@ namespace actionet {
             arma::uword m = S.rows();  // cells (obs)
             arma::uword n = S.cols();  // genes (var)
             if (m == 0 || n == 0) {
-                throw std::runtime_error("computeKernelPerturbationTerms: empty matrix");
+                throw std::invalid_argument("The matrix is empty: a kernel reduction needs at least one cell and one gene");
             }
 
             // Gene means (column means of cells × genes) via rmatvec with all-ones over cells.
@@ -85,7 +85,8 @@ namespace actionet {
             const double mu_norm = kernels::norm2(mu.memptr(), static_cast<std::int64_t>(mu.n_elem), engine,
                                                   S.execution_policy());
             if (mu_norm <= std::numeric_limits<double>::epsilon()) {
-                throw std::runtime_error("computeKernelPerturbationTerms: mean vector has zero norm");
+                throw std::invalid_argument("The mean of every gene is zero, so the kernel cannot be centered: "
+                                            "the matrix has only zeros, or its values cancel out");
             }
 
             return mu / mu_norm;                               // genes-length
