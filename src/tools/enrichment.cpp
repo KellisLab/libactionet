@@ -94,7 +94,7 @@ namespace actionet {
     // associations.col(k).
     //
     //   sorted_scores = sort(scores, "descend")             (n_features x n_cols)
-    //   For each association column k with n_k > 1 nonzeros:
+    //   For each association column k with n_k > 0 nonzeros:
     //     For each score column j:
     //       Take the rows of associations.col(k), map them to their
     //       positions in the descending order of scores.col(j) via
@@ -150,7 +150,7 @@ namespace actionet {
         #pragma omp parallel for num_threads(threads_use)
         for (arma::uword k = 0; k < A.n_cols; k++) {
             const int n_k = (int)n_success(k);
-            if (n_k <= 1) continue;
+            if (n_k < 1) continue;
 
             const double p_k = p_success(k);
 
