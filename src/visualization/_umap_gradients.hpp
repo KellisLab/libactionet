@@ -128,13 +128,20 @@ constexpr int row_width(int d) noexcept {
     return D > 0 ? D : d;
 }
 
-/// Delta = y_i - y_t and s = |Delta|^2, accumulated in increasing c.
-template <int D>
-inline float row_difference(const float* yi, const float* yt, int d, float* delta) noexcept {
+/// Reads a coordinate as it is (batch mode, where nothing writes Y while the terms are computed).
+struct PlainLoad {
+    float operator()(const float* p) const noexcept { return *p; }
+};
+
+/// Delta = y_i - y_t and s = |Delta|^2: s = 0, then s += Delta_c^2 in increasing c. The one function that
+/// computes them, in both modes (the in-place mode passes its relaxed atomic load) and in the tests'
+/// replays: a sum written in another shape can be fused differently by the compiler.
+template <int D, class Load = PlainLoad>
+inline float squared_distance(const float* yi, const float* yt, int d, float* delta, Load load = {}) noexcept {
     const int w = row_width<D>(d);
     float s = 0.0f;
     for (int c = 0; c < w; ++c) {
-        delta[c] = yi[c] - yt[c];
+        delta[c] = load(yi + c) - load(yt + c);
         s += delta[c] * delta[c];
     }
     return s;
@@ -145,7 +152,7 @@ inline float row_difference(const float* yi, const float* yt, int d, float* delt
 template <UmapMethod M, int D>
 inline void add_attraction(const float* yi, const float* yt, int d, const TermConstants& k, float scale, float* g,
                            float* delta) noexcept {
-    const float s = row_difference<D>(yi, yt, d, delta);
+    const float s = squared_distance<D>(yi, yt, d, delta);
     if (!(s > 0.0f)) return;
     const float kappa = attraction_coefficient<M>(s, k);
     const int w = row_width<D>(d);
@@ -156,7 +163,7 @@ inline void add_attraction(const float* yi, const float* yt, int d, const TermCo
 template <UmapMethod M, int D>
 inline void add_repulsion(const float* yi, const float* yt, int d, const TermConstants& k, float* g,
                           float* delta) noexcept {
-    const float s = row_difference<D>(yi, yt, d, delta);
+    const float s = squared_distance<D>(yi, yt, d, delta);
     if (!(s > 0.0f)) return;
     const float kappa = repulsion_coefficient<M>(s, k);
     const int w = row_width<D>(d);

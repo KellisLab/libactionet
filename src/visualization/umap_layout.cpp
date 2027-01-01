@@ -237,15 +237,9 @@ inline float load_relaxed(const float* p) noexcept {
 
 inline void store_relaxed(float* p, float v) noexcept { __atomic_store(p, &v, __ATOMIC_RELAXED); }
 
-template <int D>
-inline float shared_difference(const float* yi, const float* yt, int d, float* delta) noexcept {
-    float s = 0.0f;
-    for (int c = 0; c < row_width<D>(d); ++c) {
-        delta[c] = load_relaxed(yi + c) - load_relaxed(yt + c);
-        s += delta[c] * delta[c];
-    }
-    return s;
-}
+struct RelaxedLoad {
+    float operator()(const float* p) const noexcept { return load_relaxed(p); }
+};
 
 template <UmapMethod M, int D>
 void inplace_rows(PreparedEdges& E, float* Y, int d, const EpochContext& ctx, float alpha_e,
@@ -269,7 +263,7 @@ void inplace_rows(PreparedEdges& E, float* Y, int d, const EpochContext& ctx, fl
                 if (!(rec.next_s <= ctx.time)) continue;
                 const unsigned n_draws = schedule_step(rec, ctx.time, ctx.rate);
                 float* yj = Y + static_cast<std::size_t>(rec.tail) * width;
-                const float s = shared_difference<D>(yi, yj, d, delta);
+                const float s = squared_distance<D>(yi, yj, d, delta, RelaxedLoad{});
                 if (s > 0.0f) {
                     const float kappa = attraction_coefficient<M>(s, k);
                     for (int c = 0; c < row_width<D>(d); ++c) {
@@ -281,7 +275,7 @@ void inplace_rows(PreparedEdges& E, float* Y, int d, const EpochContext& ctx, fl
                 for (unsigned sigma = 0; sigma < n_draws; ++sigma) {
                     const std::uint32_t neg = bounded_draw(draw64(ctx.key, draw_counter(ctx.epoch, q, sigma)), n32);
                     const float* yk = Y + static_cast<std::size_t>(neg) * width;
-                    const float sk = shared_difference<D>(yi, yk, d, delta);
+                    const float sk = squared_distance<D>(yi, yk, d, delta, RelaxedLoad{});
                     if (!(sk > 0.0f)) continue;
                     const float kappa = repulsion_coefficient<M>(sk, k);
                     for (int c = 0; c < row_width<D>(d); ++c) {
@@ -421,32 +415,50 @@ std::uint64_t magnitude(std::int64_t v) {
     return v < 0 ? std::uint64_t(0) - static_cast<std::uint64_t>(v) : static_cast<std::uint64_t>(v);
 }
 
-// Address range [lo, hi) of the elements of a strided view, in 128-bit arithmetic.
+// a * b and a + b in uint64, false if they overflow.
+bool mul_fits(std::uint64_t a, std::uint64_t b, std::uint64_t& out) {
+    if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+bool add_fits(std::uint64_t a, std::uint64_t b, std::uint64_t& out) {
+    out = a + b;
+    return out >= a;
+}
+
+// Address range [lo, hi) of the elements of a view or array. ok is false when the range does not fit
+// in the address space, which no view of real memory does.
 struct ByteRange {
-    __int128 lo = 0;
-    __int128 hi = 0;
+    std::uint64_t lo = 0;
+    std::uint64_t hi = 0;
+    bool ok = true;
     bool empty() const { return hi <= lo; }
 };
 
 ByteRange dense_range(const DenseView& v) {
     ByteRange r;
     if (v.size() == 0 || v.data == nullptr) return r;
-    const __int128 last_row = static_cast<__int128>(v.rows - 1) * v.rs;
-    const __int128 last_col = static_cast<__int128>(v.cols - 1) * v.cs;
-    const __int128 lo = std::min<__int128>(0, last_row) + std::min<__int128>(0, last_col);
-    const __int128 hi = std::max<__int128>(0, last_row) + std::max<__int128>(0, last_col) + 1;
-    const auto base = static_cast<__int128>(reinterpret_cast<std::uintptr_t>(v.data));
-    const auto size = static_cast<__int128>(dtype_size(v.dtype));
-    r.lo = base + lo * size;
-    r.hi = base + hi * size;
+    // Element offsets of the last row and column, as magnitudes, split by the sign of the stride.
+    std::uint64_t row_span = 0, col_span = 0, below = 0, above = 0;
+    const std::uint64_t size = dtype_size(v.dtype);
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(v.data));
+    r.ok = mul_fits(static_cast<std::uint64_t>(v.rows - 1), magnitude(v.rs), row_span) &&
+           mul_fits(static_cast<std::uint64_t>(v.cols - 1), magnitude(v.cs), col_span) &&
+           add_fits(v.rs < 0 ? row_span : 0, v.cs < 0 ? col_span : 0, below) &&
+           add_fits(v.rs < 0 ? 0 : row_span, v.cs < 0 ? 0 : col_span, above) && add_fits(above, 1, above) &&
+           mul_fits(below, size, below) && mul_fits(above, size, above) && below <= base &&
+           add_fits(base, above, r.hi);
+    r.lo = r.ok ? base - below : 0;
     return r;
 }
 
 ByteRange array_range(const void* data, std::int64_t count, DType dtype) {
     ByteRange r;
     if (data == nullptr || count <= 0) return r;
-    r.lo = static_cast<__int128>(reinterpret_cast<std::uintptr_t>(data));
-    r.hi = r.lo + static_cast<__int128>(count) * static_cast<__int128>(dtype_size(dtype));
+    std::uint64_t bytes = 0;
+    r.lo = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
+    r.ok = mul_fits(static_cast<std::uint64_t>(count), dtype_size(dtype), bytes) && add_fits(r.lo, bytes, r.hi);
     return r;
 }
 
@@ -475,18 +487,24 @@ void check_out(const DenseView& out, const SparseView& G, const DenseView& init,
     throw_if(out.rows != n || out.cols != d, "layoutUmap: out must be ", n, " x ", d, ", got ", out.rows, " x ",
              out.cols);
     // Distinct elements. The stride of an axis of length 1 is ignored, and an empty view has none.
-    const unsigned __int128 rs = magnitude(out.rs);
-    const unsigned __int128 cs = magnitude(out.cs);
+    // |rs| >= d |cs| and |cs| >= n |rs| are tested as |cs| <= |rs| / d and |rs| <= |cs| / n, exactly.
+    const std::uint64_t rs = magnitude(out.rs);
+    const std::uint64_t cs = magnitude(out.cs);
     const bool distinct = out.size() == 0 ||
                           ((n <= 1 || rs != 0) && (d <= 1 || cs != 0) &&
-                           (n <= 1 || d <= 1 || rs >= static_cast<unsigned __int128>(d) * cs ||
-                            cs >= static_cast<unsigned __int128>(n) * rs));
+                           (n <= 1 || d <= 1 || cs <= rs / static_cast<std::uint64_t>(d) ||
+                            rs <= cs / static_cast<std::uint64_t>(n)));
     throw_if(!distinct, "layoutUmap: the strides (", out.rs, ", ", out.cs, ") of out give elements that overlap");
     const ByteRange written = dense_range(out);
-    throw_if(intersect(written, dense_range(init)), "layoutUmap: out overlaps init");
-    throw_if(intersect(written, array_range(G.indptr, G.outer() + 1, G.indptr_t)) ||
-                 intersect(written, array_range(G.indices, G.nnz, G.index_t)) ||
-                 intersect(written, array_range(G.values, G.nnz, G.value_t)),
+    throw_if(!written.ok, "layoutUmap: the strides (", out.rs, ", ", out.cs, ") of out reach beyond the address space");
+    const ByteRange read = dense_range(init);
+    throw_if(!read.ok, "layoutUmap: the strides (", init.rs, ", ", init.cs, ") of init reach beyond the address space");
+    throw_if(intersect(written, read), "layoutUmap: out overlaps init");
+    const ByteRange indptr = array_range(G.indptr, G.outer() + 1, G.indptr_t);
+    const ByteRange indices = array_range(G.indices, G.nnz, G.index_t);
+    const ByteRange values = array_range(G.values, G.nnz, G.value_t);
+    throw_if(!indptr.ok || !indices.ok || !values.ok, "layoutUmap: the graph's arrays reach beyond the address space");
+    throw_if(intersect(written, indptr) || intersect(written, indices) || intersect(written, values),
              "layoutUmap: out overlaps the graph's arrays");
 }
 
