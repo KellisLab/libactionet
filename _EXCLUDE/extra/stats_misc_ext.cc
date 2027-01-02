@@ -160,28 +160,6 @@ namespace actionet {
         return;
     }
 
-    // Marsaglia algorithm
-    void randN_Marsaglia(double *values, int n, pcg32 rng) {
-        std::uniform_real_distribution<double> uniform_dist(0.0, 1.0);
-
-        for (int i = 0; i < n; i += 2) {
-            double x, y, rsq, f;
-            do {
-                x = 2.0 * uniform_dist(rng) - 1.0;
-                y = 2.0 * uniform_dist(rng) - 1.0;
-                rsq = x * x + y * y;
-            } while (rsq >= 1. || rsq == 0.);
-            f = sqrt(-2.0 * log(rsq) / rsq);
-
-            values[i] = x * f;
-            if (i < (n - 1)) {
-                values[i + 1] = y * f;
-            }
-        }
-
-        return;
-    }
-
     // Box_Muller Algorithm
     void randN_BM(double *values, int n, uint64_t **state) {
         static const double epsilon = std::numeric_limits<double>::min();
