@@ -627,13 +627,16 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 **Decision:**
 
 - These take their inputs by const reference, with no writes and no internal
-  copies: `layoutNetwork` (both overloads), `optimize_layout_uwot`
-  (`getCoords`, `buildEdgeVectors`), `computeCoreness`,
+  copies: `computeCoreness`,
   `computeArchetypeCentrality`, `computeFeatureStats`,
   `computeFeatureStatsVision` (including the backed overloads' `X`),
   `computeFeatureStatsVisionFromStats`, `orthogonalizeBatchEffect` and
   `orthogonalizeBasal` (4 instantiations, including the `_sparse_labels`
   path), `reduceKernel` (2 instantiations) and `MWM_hungarian`.
+- `layoutUmap` reads the graph and the initial coordinates through const views
+  and never writes them; it keeps its own float32 coordinates. (`layoutNetwork`
+  and `optimize_layout_uwot`, const here since P3.7, were removed with uwot in
+  PL Stage 3.)
 - `normalizeGraph` mutates `G` in place by design, as its header documents.
 - The changes are const-only; non-const R arguments still bind, and no
   overload was removed.
@@ -692,21 +695,23 @@ changes left `runACTION` bitwise unchanged for valid input. The changes of 2026-
 - T3 for the colors wherever a vector is flipped, in R too. Decision and evidence: the parent's `context/DECISIONS.md`,
   "Node colors use an oriented SVD".
 
-### A second layout engine beside uwot (D24, 2026-12-31; draft until uwot is removed)
+### UMAP layout implemented in libactionet (D24, 2026-12-31 and 2027-01-01)
 
-- `layoutUmap` (`include/visualization/umap_layout.hpp`, `UmapLayoutParams`) is an independent UMAP, t-UMAP and
-  LargeVis layout, written clean-room from the parent's `plans/core_cleanup/PL_umap_layout_spec.md`. It runs beside
-  the uwot-derived `layoutNetwork`, which is unchanged and stays the default of the Python and R front-ends until it is
-  removed.
-- `LIBACTIONET_WITH_UWOT` (CMake option, default `ON`): `OFF` leaves out `uwot_actionet.cpp`, `find_ab.cpp` and
-  `layout_network.cpp` and defines `LIBACTIONET_NO_UWOT` (public), so `libactionet.hpp` no longer includes
-  `layout_network.hpp`. It rehearses the removal.
+- `layoutUmap` (`include/visualization/umap_layout.hpp`, `UmapLayoutParams`) is the network layout: an independent
+  UMAP, t-UMAP and LargeVis layout, written clean-room from the parent's `plans/core_cleanup/PL_umap_layout_spec.md`.
+  It has a view overload and an arma overload; R calls the arma one.
+- uwot is removed (PL Stage 3, 2027-01-01): `include/extern/uwot/`, `include/extern/pcg/`, the uwot glue
+  (`layoutNetwork` and its headers, `UwotArgs`, `OptimizerArgs`, `find_ab`, `uwot_actionet`, the `_uwot_*` and
+  `_UmapFactory` internals), their `vendor/vendored.toml` entries and the CMake option `LIBACTIONET_WITH_UWOT`. There
+  is no `layoutNetwork` forwarder. uwot's code was treated as GPL-3 (maintainer, 2026-12-10).
 - Contract of `layoutUmap`: batch mode bitwise identical for every thread count, counter-based random numbers (the
   same stream on every platform), the graph read in place through views, float32 state, 64-bit edge offsets,
-  cancellation through the execution policy. Batch mode uses Adam; in-place mode is SGD.
-- R keeps `layoutNetwork` until the removal, when `layoutNetwork(G, init, UmapLayoutParams, ExecutionPolicy)` forwards
-  to `layoutUmap` (`TODO.md`, R follow-ups). Decision and evidence: the parent's `context/DECISIONS.md`, "A second
-  layout engine beside uwot".
+  cancellation through the execution policy. Batch mode uses Adam; in-place mode is SGD. The power comes from tables
+  set up once per call, within one ulp.
+- `THIRD_PARTY_NOTICES.md` lists the remaining third-party code (Armadillo, hnswlib, aarand, colorspace,
+  fastapprox's formula).
+- T3 for R's layouts and colors when it adopts the change (`TODO.md`, R follow-ups). Decision and evidence: the
+  parent's `context/DECISIONS.md`, "UMAP layout implemented in libactionet".
 
 ---
 
@@ -1252,12 +1257,12 @@ copies.
 - Third-party code stays committed in `include/extern` and `src/extern`. `vendor/vendored.toml` records the version,
   source, license, users and upstream hash of each library.
 - Local changes are patch files in `vendor/patches/`, each with its reason and upstream status. No other edits.
-  `vendor/vendor.py check` enforces this offline, and CI runs it. uwot is not checked, because phase PL removes it.
+  `vendor/vendor.py check` enforces this offline, and CI runs it.
 - `vendor/vendor.py update <library>` installs the recorded version and applies the patches. It stops if one no longer
   applies.
 - hnswlib is at 0.9.0 with three patches: a lock around the level generator, the entry point read under its lock, and
   bounds on the x86 prefetches.
-- StatsLib and gcem are removed: nothing used them. pcg goes with phase PL. fastapprox went with P8 (2026-12-29), when the
+- StatsLib and gcem are removed: nothing used them. uwot and pcg went with phase PL (2027-01-01). fastapprox went with P8 (2026-12-29), when the
   backed operators moved to the exact `log1p`.
 - Third-party code that first-party files reimplement, without its files, is listed under `[notices]` in
   `vendor/vendored.toml` with its notice in `vendor/notices/`. `vendor.py check` verifies that the notice exists and that

@@ -40,9 +40,6 @@
 #include "annotation/specificity.hpp"
 
 // visualization: Generate embeddings for visualization
-#ifndef LIBACTIONET_NO_UWOT
-#include "visualization/layout_network.hpp"
-#endif
 #include "visualization/umap_layout.hpp"
 #include "visualization/color_map.hpp"
 

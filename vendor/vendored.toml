@@ -54,21 +54,6 @@ note = "The random streams of Lanczos, Halko and XICOR depend on it (tests/test_
 "include/extern/aarand/aarand.hpp" = "include/aarand/aarand.hpp"
 "include/extern/aarand/LICENSE" = "LICENSE"
 
-[pcg]
-version = "b1e0797 (2014-12-02)"
-url = "https://github.com/imneme/pcg-cpp"
-archive = "https://github.com/imneme/pcg-cpp/archive/b1e0797e0a3ac7b548826cf6a4b954f0c3d25b1d.tar.gz"
-license = "Apache-2.0"
-sha256 = "e4f4f3749d2ce36e030220e66869548159e8601cfba52cbc0be79a3196887533"
-used_by = ["src/visualization/_uwot_rng.hpp"]
-note = "Not upgraded: only the uwot layout uses it, and both go with phase PL."
-
-[pcg.files]
-"include/extern/pcg/pcg_extras.hpp" = "include/pcg_extras.hpp"
-"include/extern/pcg/pcg_random.hpp" = "include/pcg_random.hpp"
-"include/extern/pcg/pcg_uint128.hpp" = "include/pcg_uint128.hpp"
-"include/extern/pcg/LICENSE.txt" = "LICENSE.txt"
-
 [colorspace]
 version = "2010, reformatted"
 url = "https://getreuer.info/posts/colorspace/"
@@ -80,17 +65,6 @@ note = "No archive to update from: the files were reformatted, and their license
 [colorspace.files]
 "include/extern/colorspace.h" = ""
 "src/extern/colorspace.cpp" = ""
-
-[uwot]
-version = "0.2.4, modified"
-url = "https://github.com/jlmelville/uwot"
-license = "GPL-3.0"
-unchecked = true
-used_by = ["src/visualization/uwot_actionet.cpp"]
-note = "GPL-3 and removed by phase PL; not checked."
-
-[uwot.files]
-"include/extern/uwot/" = ""
 
 [notices.fastapprox]
 version = "259f553"

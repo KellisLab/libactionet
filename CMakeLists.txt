@@ -13,11 +13,6 @@ include(ConfigureOpenMP)
 ## and runtime dependency entirely.
 option(LIBACTIONET_ENABLE_HDF5 "Build backed-h5ad IO code (requires HDF5)" ON)
 
-## The uwot-based layout is treated as GPL-3 and is removed in phase PL, Stage 3
-## (plans/core_cleanup/PL_umap_layout.md in actionet-python). OFF leaves it out of
-## the build; the independent layout is always built.
-option(LIBACTIONET_WITH_UWOT "Build the uwot-based network layout (treated as GPL-3)" ON)
-
 if (LIBACTIONET_ENABLE_HDF5)
     find_package(HDF5 REQUIRED COMPONENTS C)
 
@@ -106,9 +101,6 @@ endif()
 file(GLOB_RECURSE SOURCES_TOOLS CONFIGURE_DEPENDS src/tools/*.cpp)
 file(GLOB_RECURSE SOURCES_UTILS_INT CONFIGURE_DEPENDS src/utils_internal/*.cpp)
 file(GLOB_RECURSE SOURCES_VISUALIZATION CONFIGURE_DEPENDS src/visualization/*.cpp)
-if (NOT LIBACTIONET_WITH_UWOT)
-    list(FILTER SOURCES_VISUALIZATION EXCLUDE REGEX "/src/visualization/(uwot_actionet|find_ab|layout_network)\\.cpp$")
-endif()
 
 add_library(actionet STATIC
         ${SOURCES_ACTION}
@@ -222,12 +214,6 @@ else()
     # downstream consumer that includes public headers can compile-guard the
     # backed-h5ad symbols.
     target_compile_definitions(actionet PUBLIC LIBACTIONET_NO_HDF5)
-endif()
-
-if (NOT LIBACTIONET_WITH_UWOT)
-    # Public, like LIBACTIONET_NO_HDF5: headers and front ends guard the uwot
-    # layout with it. A build that does not use this file keeps uwot.
-    target_compile_definitions(actionet PUBLIC LIBACTIONET_NO_UWOT)
 endif()
 
 ## Add included headers

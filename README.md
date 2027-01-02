@@ -158,7 +158,7 @@ All public symbols are exposed under the `actionet` namespace via `include/libac
 - **Backed I/O**: `createBackedOperator` (auto-detects sparse/dense from HDF5), `BackedSparseMatrixOperator`, `BackedDenseMatrixOperator`
 - **Network**: `buildNetwork`, `computeNetworkDiffusion`, `runLPA`, `computeCoreness`, `computeArchetypeCentrality`
 - **Annotation / specificity**: `computeFeatureSpecificity`, `computeFeatureStats`, `computeFeatureStatsVision`, `computeFeatureStatsVisionFromStats` (with backed-operator overloads)
-- **Visualization**: `layoutNetwork`, `computeNodeColors`
+- **Visualization**: `layoutUmap`, `computeNodeColors`
 - **Tools**: `normalizeMatrix`, `scaleMatrix`, `normalizeGraph`, `normalize_scores`, `computeGroupedSums/Means/Vars`, `autocorrelation_Moran/Moran_parametric/Geary`, `assess_enrichment`, `computeGraphLabelEnrichment`, `MWM_hungarian`, `MWM_rank1`, `xicor`, `XICOR`, `fitGuidesSharedVarianceGMM`, `deriveGuideThresholdsQuantile`, `deriveGuideThresholdsEqualDensity`, `deriveGuideThresholdsValley`, `sweepGuideThresholdsQuantile`, `applyGuideThresholds`
 
 Guide-calling API details: `docs/guide_calling_api.md`

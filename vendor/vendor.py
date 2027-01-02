@@ -136,9 +136,6 @@ def check_notices(notices):
 def check(catalog, notices):
     problems = []
     for name, lib in catalog.items():
-        if lib.get("unchecked"):
-            print(f"skip  {name}: {lib['note']}")
-            continue
         try:
             digest = tree_hash(apply_patches(name, lib, committed_files(lib), reverse=True))
             if digest != lib["sha256"]:
