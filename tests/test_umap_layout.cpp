@@ -414,6 +414,61 @@ void test_u2_terms() {
                          ui::clip_component(-inf, 4.0f) == -4.0f && ui::clip_component(3.0f, 4.0f) == 3.0f &&
                          ui::clip_component(-5.0f, 4.0f) == -4.0f && ui::clip_component(4.5f, 4.0f) == 4.0f;
     report(clip_ok, "U2(4) the clip maps NaN to 0 and +-infinity to +-4");
+
+    // U2(5): the power Q = s^(b-1) (spec §5.5), against std::pow in double rounded to float. Exponents of
+    // fitted b (0.79 .. 3.89) and of given b (1e-3 .. 16); squared distances of a layout, and floats over
+    // the whole normal range.
+    const double bs[] = {0.79, 0.8, 0.895, 1.0, 1.334, 1.929, 2.5, 3.891, 1e-3, 0.5, 6.0, 16.0};
+    std::uniform_real_distribution<double> layout_s(std::log(1e-6), std::log(1e4));
+    std::uniform_int_distribution<std::uint32_t> normal_bits(0x00800000u, 0x7f7fffffu);
+    const float flt_min = std::numeric_limits<float>::min();
+    bool power_ok = true;
+    std::int64_t worst_ulp = 0;
+    std::string power_details;
+    for (const double b : bs) {
+        const ui::TermConstants k = ui::make_term_constants(UmapMethod::Umap, 1.0, b, 1.0);
+        const float e = static_cast<float>(b) - 1.0f;
+        for (int t = 0; t < 40000; ++t) {
+            float s;
+            if (t % 2 == 0) {
+                s = static_cast<float>(std::exp(layout_s(rng)));
+            } else {
+                const std::uint32_t bits = normal_bits(rng);
+                std::memcpy(&s, &bits, sizeof(s));
+            }
+            const float q = ui::umap_power(s, k);
+            const double ref = std::pow(static_cast<double>(s), static_cast<double>(e));
+            const auto rounded = static_cast<float>(ref);
+            bool ok;
+            if (std::isinf(rounded)) {
+                ok = std::isinf(q) && q > 0.0f;
+            } else if (rounded < flt_min) {
+                ok = std::fabs(static_cast<double>(q) - ref) <= std::ldexp(1.0, -149);  // below FLT_MIN
+            } else {
+                worst_ulp = std::max(worst_ulp, ulp_distance(q, rounded));
+                ok = ulp_distance(q, rounded) <= 1;
+            }
+            if (!ok && power_details.size() < 400) {
+                power_details += "b=" + std::to_string(b) + " s=" + std::to_string(s) + " q=" + std::to_string(q) +
+                                 " ref=" + std::to_string(ref) + "; ";
+            }
+            power_ok &= ok;
+        }
+        // Exact points; zero, subnormal, infinite, NaN and negative s take std::pow's value.
+        power_ok &= ui::umap_power(1.0f, k) == 1.0f;
+        const float specials[] = {0.0f, -0.0f, 1e-40f, std::numeric_limits<float>::denorm_min(),
+                                  std::numeric_limits<float>::infinity(), -2.0f, std::nanf("")};
+        for (const float s : specials) {
+            const float q = ui::umap_power(s, k), p = std::pow(s, e);
+            power_ok &= (std::isnan(q) && std::isnan(p)) || q == p;
+        }
+    }
+    const ui::TermConstants k0 = ui::make_term_constants(UmapMethod::Umap, 1.0, 1.0, 1.0);  // b = 1: e = 0
+    for (const float s : {1e-30f, 0.37f, 1.0f, 5.5f, 3e30f}) power_ok &= ui::umap_power(s, k0) == 1.0f;
+    report(power_ok,
+           "U2(5) the power s^(b-1) is within 1 ulp of std::pow in double for b in [1e-3, 16], 1 at s = 1 or b = 1, "
+           "and std::pow's value for zero, subnormal, infinite, NaN and negative s",
+           power_details.empty() ? "largest distance " + std::to_string(worst_ulp) + " ulp" : power_details);
 }
 
 // ---- U3: finite differences through batch_gradient --------------------------------------------

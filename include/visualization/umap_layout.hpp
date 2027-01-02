@@ -77,7 +77,8 @@ UmapLayoutResolved resolveUmapLayout(const UmapLayoutParams& params, std::int64_
 ///             identical for every thread count. `seed` is not used: see UmapLayoutParams::seed.
 ///
 /// Batch mode takes one Adam step per epoch; the in-place mode is plain SGD. The power s^(b-1) of
-/// the umap terms is computed exactly (std::pow in float).
+/// the umap terms is within one unit in the last place of the correctly rounded float power, from
+/// tables set up once per call.
 ///
 /// Throws std::invalid_argument for invalid input, Cancelled when cancelled, and
 /// std::runtime_error when the optimization diverged (non-finite coordinates; lower alpha or
