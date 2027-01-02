@@ -97,6 +97,14 @@ target_include_directories(test_umap_layout
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/visualization)
 add_test(NAME umap_layout COMMAND test_umap_layout)
 
+# Benchmark, not a test: the engine's power s^(b-1) against std::pow. ./bench_umap_power [b] [reps]
+add_executable(bench_umap_power bench_umap_power.cpp)
+target_link_libraries(bench_umap_power PRIVATE actionet)
+target_include_directories(bench_umap_power
+    PRIVATE
+        $<TARGET_PROPERTY:actionet,INCLUDE_DIRECTORIES>
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/visualization)
+
 # Benchmark, not a test: ./bench_sparse_kernels --help
 add_executable(bench_sparse_kernels bench_sparse_kernels.cpp)
 target_link_libraries(bench_sparse_kernels PRIVATE actionet)

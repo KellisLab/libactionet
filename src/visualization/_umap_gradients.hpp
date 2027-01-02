@@ -8,7 +8,7 @@
 // kappa = -2 l'(s) for the term's potential l, so h is the negative gradient of l(|y_i - y_t|^2)
 // with respect to y_i. All arithmetic is in float.
 //
-//   umap:     Q = s^(b-1) (std::pow in float), P = Q s, D = 1 + a P;
+//   umap:     Q = s^(b-1) (PowerTable, within one ulp), P = Q s, D = 1 + a P;
 //             kappa_att = -(2ab Q) / D,   kappa_rep = 2 gamma b / ((eps + s) D),  eps = 0.001
 //   tumap:    umap with a = b = 1: kappa_att = -2 / (1 + s), kappa_rep = 2 gamma / ((eps + s)(1 + s))
 //   largevis: kappa_att = -2 / (1 + s),  kappa_rep = 2 gamma / ((1 + s)(eps + s)),  eps = 0.1
@@ -21,8 +21,57 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 
 namespace actionet::umap_internal {
+
+/// s^e for one exponent e and every float s > 0: the power Q = s^(b-1) of the umap terms (spec §5.5).
+///
+/// A normal float s is 2^(E-127) (c_i + x 2^-23), with E its exponent field, c_i = 1 + (i + 1/2) / 256 the
+/// centre of the cell of its top 8 mantissa bits i, and x its low 15 mantissa bits minus 2^14. So
+///     s^e = 2^((E-127) e) * c_i^e * (1 + r)^e,   r = x 2^-23 / c_i,   |r| <= 2^-9,
+/// and the binomial series of (1 + r)^e is cut after r^3. The constructor tabulates 2^((E-127) e), and
+/// for each cell the cubic in x that is c_i^e times the series. A power is then two table reads, the cubic
+/// and one product, in double, rounded to float once: within one unit in the last place of s^e for every
+/// e in [-1, 15] (tests/umap_power_check.py), the same code for every s. Zero, subnormal, infinite, NaN and
+/// negative s go to std::pow.
+class PowerTable {
+public:
+    explicit PowerTable(float e) : e_(e) {
+        const double ed = e;
+        // E = 0 and E = 255 are never read: those s go to std::pow.
+        for (int E = 1; E < 255; ++E) scale_[E] = std::exp2(static_cast<double>(E - 127) * ed);
+        const double binom2 = ed * (ed - 1.0) / 2.0;
+        const double binom3 = binom2 * (ed - 2.0) / 3.0;
+        for (int i = 0; i < kCells; ++i) {
+            const double c = 1.0 + (i + 0.5) / kCells;
+            const double q = std::ldexp(1.0, -23) / c;  // r = x q
+            const double ce = std::pow(c, ed);
+            cubic_[i][0] = ce;
+            cubic_[i][1] = ce * ed * q;
+            cubic_[i][2] = ce * binom2 * q * q;
+            cubic_[i][3] = ce * binom3 * q * q * q;
+        }
+    }
+
+    float operator()(float s) const noexcept {
+        std::uint32_t bits;
+        std::memcpy(&bits, &s, sizeof(bits));
+        // Exponent field 0 or 255, or the sign bit set, in one unsigned comparison.
+        if (bits - 0x00800000u >= 0x7f000000u) return std::pow(s, e_);
+        const double* c = cubic_[(bits >> 15) & 0xffu];
+        const double x = static_cast<double>(static_cast<std::int32_t>(bits & 0x7fffu) - 0x4000);
+        const double p = c[0] + x * (c[1] + x * (c[2] + x * c[3]));
+        return static_cast<float>(scale_[bits >> 23] * p);
+    }
+
+private:
+    static constexpr int kCells = 256;
+    float e_;
+    double scale_[256] = {};
+    double cubic_[kCells][4];
+};
 
 /// Regularizer of the repulsive pole: umap and tumap, and largevis.
 constexpr float kUmapPoleOffset = 0.001f;
@@ -35,11 +84,11 @@ constexpr float kTermClip = 4.0f;
 struct TermConstants {
     UmapMethod method = UmapMethod::Umap;
     float a = 1.0f;           // umap: a
-    float b_minus_1 = 0.0f;   // umap: b - 1 (the exponent of Q)
     float c_att = 2.0f;       // umap: 2ab; tumap and largevis: 2
     float c_rep = 2.0f;       // umap: 2 gamma b; tumap and largevis: 2 gamma
     float pole = kUmapPoleOffset;  // eps of the repulsive coefficient (0 in the tests' closed forms)
     float clip = kTermClip;   // +infinity removes the clip (tests)
+    std::shared_ptr<const PowerTable> power;  // umap only: s^(b - 1), the exponent b - 1 in float
 };
 
 /// The constants of a call: a and b as resolved (ignored except for umap), gamma = repulsion_strength.
@@ -49,13 +98,12 @@ inline TermConstants make_term_constants(UmapMethod method, double a, double b, 
     if (method == UmapMethod::Umap) {
         const float b_f = static_cast<float>(b);
         k.a = static_cast<float>(a);
-        k.b_minus_1 = b_f - 1.0f;
         k.c_att = static_cast<float>(2.0 * a * b);
         k.c_rep = static_cast<float>(2.0 * gamma * b);
         k.pole = kUmapPoleOffset;
+        k.power = std::make_shared<const PowerTable>(b_f - 1.0f);
     } else {
         k.a = 1.0f;
-        k.b_minus_1 = 0.0f;
         k.c_att = 2.0f;
         k.c_rep = 2.0f * static_cast<float>(gamma);
         k.pole = method == UmapMethod::LargeVis ? kLargeVisPoleOffset : kUmapPoleOffset;
@@ -71,8 +119,8 @@ inline float clip_component(float x, float bound) noexcept {
     return y;
 }
 
-/// Q = s^(b-1) for umap: the float overload of std::pow.
-inline float umap_power(float s, const TermConstants& k) noexcept { return std::pow(s, k.b_minus_1); }
+/// Q = s^(b-1) for umap.
+inline float umap_power(float s, const TermConstants& k) noexcept { return (*k.power)(s); }
 
 // Coefficients for s > 0, one per method, so the per-row loops can be specialized.
 template <UmapMethod M>
